@@ -2908,3 +2908,357 @@ The pattern is Brenk's **hydroquinone**, and the matched atom list is the first 
 
 The one case where pre-filtering is defensible is a library destined for a high-throughput assay with a readout that these compounds are known to interfere with directly — a fluorescence or redox readout, for instance. There the alert is predicting an artefact in *that specific assay*, which is a much narrower and much better-supported claim than "this compound is not worth testing".
 
+
+## Chapter 11 · Fingerprints, Similarity and Activity Cliffs
+
+**Setup.**
+
+```python
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import (AllChem, Descriptors, Draw, MACCSkeys,
+                        rdFingerprintGenerator, rdMolDescriptors)
+from sklearn.model_selection import train_test_split
+
+RDLogger.DisableLog("rdApp.*")
+rng = np.random.default_rng(1111)
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+# the chapter's synthetic amide library
+acids = ["OC(=O)c1ccccc1", "OC(=O)c1ccc(F)cc1", "OC(=O)c1ccc(OC)cc1", "OC(=O)C1CC1",
+         "OC(=O)c1cccnc1", "OC(=O)CCc1ccccc1", "OC(=O)C1CCCCC1", "OC(=O)CC(C)C"]
+amines = ["NCc1ccccc1", "C1COCCN1", "NC1CCCCC1", "Nc1ccccc1", "CN", "NCCO",
+          "NCCc1ccccc1", "C1CCNCC1", "NCC(F)(F)F", "NCCN1CCOCC1"]
+coupling = AllChem.ReactionFromSmarts(
+    "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]")
+lib_smiles = sorted({Chem.MolToSmiles(ps[0])
+                     for a in acids for n in amines
+                     for ps in coupling.RunReactants((Chem.MolFromSmiles(a),
+                                                      Chem.MolFromSmiles(n)))
+                     if not Chem.SanitizeMol(ps[0], catchErrors=True)})
+lib_mols = [Chem.MolFromSmiles(s) for s in lib_smiles]
+morgan = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+print(f"{len(lib_mols)} compounds in the synthetic library")
+```
+
+**★ 1. Six Morgan bits of caffeine.**
+
+```python
+caffeine = Chem.MolFromSmiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+
+for radius in (1, 2):
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=2048)
+    output = rdFingerprintGenerator.AdditionalOutput()
+    output.AllocateBitInfoMap()
+    fingerprint = generator.GetFingerprint(caffeine, additionalOutput=output)
+    info = output.GetBitInfoMap()
+    at_this_radius = sorted(b for b, envs in info.items()
+                            if any(r == radius for _, r in envs))
+    print(f"radius {radius}: {fingerprint.GetNumOnBits()} bits set, "
+          f"{len(at_this_radius)} of them describe a radius-{radius} environment")
+    for bit in at_this_radius[:6]:
+        atom_index, bit_radius = info[bit][0]
+        atom = caffeine.GetAtomWithIdx(atom_index)
+        print(f"   bit {bit:>5}  centred on atom {atom_index} ({atom.GetSymbol()}, "
+              f"aromatic={atom.GetIsAromatic()}, degree={atom.GetDegree()}) "
+              f"at radius {bit_radius}")
+
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+output = rdFingerprintGenerator.AdditionalOutput()
+output.AllocateBitInfoMap()
+generator.GetFingerprint(caffeine, additionalOutput=output)
+bits = sorted(output.GetBitInfoMap())[:6]
+Draw.DrawMorganBits([(caffeine, b, output.GetBitInfoMap()) for b in bits],
+                    legends=[f"bit {b}" for b in bits], molsPerRow=3,
+                    subImgSize=(230, 200))
+```
+
+```
+radius 1: 16 bits set, 10 of them describe a radius-1 environment
+   bit   314  centred on atom 7 (O, aromatic=False, degree=1) at radius 1
+   bit   504  centred on atom 6 (C, aromatic=True, degree=3) at radius 1
+   bit   564  centred on atom 8 (N, aromatic=True, degree=3) at radius 1
+   bit   771  centred on atom 10 (C, aromatic=True, degree=3) at radius 1
+   bit   932  centred on atom 2 (C, aromatic=True, degree=2) at radius 1
+   bit  1145  centred on atom 0 (C, aromatic=False, degree=1) at radius 1
+radius 2: 25 bits set, 9 of them describe a radius-2 environment
+```
+
+Sixteen bits at radius 1, twenty-five at radius 2 — the larger radius keeps everything the smaller one found and adds nine new, bigger environments on top. That nesting is why ECFP6 is never *less* informative than ECFP4, and why the two are so highly correlated.
+
+In words, the six radius-1 bits are:
+
+- **314** — the carbonyl oxygen of one of the two ring ketones, with its single aromatic-carbon neighbour. A terminal doubly-bonded oxygen on a ring carbon.
+- **504** — a three-connected aromatic carbon of the pyrimidinedione ring, with its three ring/substituent neighbours.
+- **564** — a three-connected aromatic nitrogen, which in caffeine means one of the *N*-methylated ring nitrogens: aromatic, no hydrogen, bearing a methyl.
+- **771** — another three-connected aromatic carbon, in the other ring. It gets a different bit from 504 because its neighbour set differs.
+- **932** — the two-connected aromatic carbon, which is the lone C–H of the imidazole ring. The only aromatic CH in the whole molecule.
+- **1145** — a terminal, non-aromatic, one-connected carbon: a methyl group, with its aromatic-nitrogen neighbour.
+
+Two observations worth carrying forward. First, each bit is a *statement about a neighbourhood*, not about an atom — bit 1145 does not mean "caffeine has a methyl", it means "caffeine has a methyl attached to an aromatic nitrogen". Second, the three *N*-methyls of caffeine do not produce three separate bits, because two of them have identical radius-1 environments and collapse onto the same bit. A binary fingerprint then records that environment once. This is precisely the information that the count fingerprint of Exercise 4 keeps and the binary one throws away.
+
+**★ 2. Morphine against codeine.**
+
+```python
+morphine = "CN1CC[C@]23c4c5ccc(O)c4O[C@H]2[C@@H](O)C=C[C@H]3[C@H]1C5"
+codeine = "COc1ccc2C[C@H]3N(C)CC[C@@]45[C@@H](Oc1c24)[C@H](O)C=C[C@H]35"
+m1, m2 = Chem.MolFromSmiles(morphine), Chem.MolFromSmiles(codeine)
+
+print(f"MACCS  {DataStructs.TanimotoSimilarity(MACCSkeys.GenMACCSKeys(m1), MACCSkeys.GenMACCSKeys(m2)):.3f}")
+for radius, label in ((2, "ECFP4"), (3, "ECFP6")):
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=2048)
+    f1, f2 = generator.GetFingerprint(m1), generator.GetFingerprint(m2)
+    print(f"{label}  {DataStructs.TanimotoSimilarity(f1, f2):.3f}   "
+          f"(bits set: {f1.GetNumOnBits()} and {f2.GetNumOnBits()})")
+```
+
+```
+MACCS  0.940
+ECFP4  0.759   (bits set: 46 and 49)
+ECFP6  0.701   (bits set: 64 and 67)
+```
+
+Three numbers for the same pair of molecules, and they fall in a strict order: **MACCS 0.94 > ECFP4 0.76 > ECFP6 0.70**. Codeine is morphine with the phenolic hydroxyl methylated, a change of one carbon.
+
+**MACCS is highest** because its 166 keys ask yes/no questions about the *presence* of features — is there an aromatic ring, a tertiary amine, an ether, at least three oxygens. Methylating a phenol leaves almost every one of those answers unchanged; it switches off "phenol" and switches on "aryl ether", and nothing else. With 48 or so keys set, changing two of them costs very little similarity.
+
+**ECFP4 is lower** because it describes environments rather than features. Every environment within two bonds of the methylated oxygen changes: the oxygen's own environment, the aromatic carbon it is attached to, and the ring carbons adjacent to that. One structural edit propagates to a whole neighbourhood of bits.
+
+**ECFP6 is lowest** because the radius is larger, so the same edit perturbs environments three bonds out instead of two — a bigger sphere around the change, and therefore a larger fraction of the fingerprint. The bit counts show the mechanism directly: ECFP6 sets about 65 bits against ECFP4's 47, and the extra bits are large environments, which are exactly the ones most likely to differ between any two molecules.
+
+The practical reading is that similarity is not a property of a molecular pair. It is a property of a pair *and a representation*, and "these two compounds are 94 % similar" is a meaningless sentence without naming the fingerprint. For finding analogues in a catalogue, MACCS's forgiving view is often what you want; for distinguishing close analogues in a series, ECFP6's harsher view is.
+
+**★★ 3. Collisions at 512 and 4096 bits.**
+
+```python
+frame = pd.read_csv(find_data("esol_delaney.csv"))
+two_hundred = frame["smiles"].head(200).tolist()
+mols = [Chem.MolFromSmiles(s) for s in two_hundred]
+
+unhashed = rdFingerprintGenerator.GetMorganGenerator(radius=2)
+environments = set()
+for mol in mols:
+    environments.update(unhashed.GetSparseCountFingerprint(mol).GetNonzeroElements())
+print(f"{len(environments)} distinct circular environments across 200 molecules")
+for n_bits in (512, 4096):
+    occupied = {identifier % n_bits for identifier in environments}
+    print(f"  {n_bits:>5} bits: {len(occupied)} occupied, "
+          f"collision rate {1 - len(occupied) / len(environments):.1%}, "
+          f"{len(environments) / len(occupied):.2f} environments per occupied bit")
+
+small = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=512)
+large = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=4096)
+f_small = [small.GetFingerprint(m) for m in mols]
+f_large = [large.GetFingerprint(m) for m in mols]
+worst = None
+for i in range(len(mols)):
+    s_small = DataStructs.BulkTanimotoSimilarity(f_small[i], f_small[i + 1:])
+    s_large = DataStructs.BulkTanimotoSimilarity(f_large[i], f_large[i + 1:])
+    for k, (a, b) in enumerate(zip(s_small, s_large)):
+        if worst is None or a - b > worst[0]:
+            worst = (a - b, i, i + 1 + k, a, b)
+print(f"\nlargest inflation: 512-bit {worst[3]:.3f} against 4096-bit {worst[4]:.3f}")
+print(f"  {two_hundred[worst[1]]}  and  {two_hundred[worst[2]]}")
+Draw.MolsToGridImage([mols[worst[1]], mols[worst[2]]],
+                     legends=[two_hundred[worst[1]], two_hundred[worst[2]]],
+                     molsPerRow=2, subImgSize=(300, 230))
+```
+
+```
+1482 distinct circular environments across 200 molecules
+    512 bits: 489 occupied, collision rate 67.0%, 3.03 environments per occupied bit
+   4096 bits: 1248 occupied, collision rate 15.8%, 1.19 environments per occupied bit
+
+largest inflation: 512-bit 0.238 against 4096-bit 0.040
+  C1OC(O)C(O)C(O)C1O  and  c1ccccc1O
+```
+
+Two hundred ordinary small molecules generate 1,482 distinct environments. Folded into 512 bits, 67 % of them land on a bit that something else already occupies — three environments share each used bit on average. At 4096 bits the rate falls to 16 %, about one in six.
+
+Note that collisions do not vanish even at 4096. With 1,482 items in 4,096 slots, the birthday arithmetic alone predicts that a few hundred will share, and that is what happens. The right question is never "is my fingerprint collision-free" but "is the collision rate low enough that it does not change my conclusions".
+
+The pair the search found makes the consequence concrete: a cyclic pentose and phenol, which share nothing but a hydroxyl and a six-membered ring, score **0.238** at 512 bits and **0.040** at 4096. Six times the apparent similarity, entirely manufactured by folding. Both molecules are small, so each sets few bits, and Tanimoto's denominator is small — which is exactly when a single spurious shared bit moves the score a lot. Small molecules are where collisions do the most damage, and a screening library of fragments at 512 bits is a bad idea for that reason.
+
+**★★ 4. Counts against binary.**
+
+```python
+binary = [morgan.GetFingerprint(m) for m in lib_mols]
+counted = [morgan.GetCountFingerprint(m) for m in lib_mols]
+
+def all_pairs(fps):
+    rows = []
+    for i in range(len(fps)):
+        for k, s in enumerate(DataStructs.BulkTanimotoSimilarity(fps[i], fps[i + 1:])):
+            rows.append((s, i, i + 1 + k))
+    return pd.DataFrame(rows, columns=["similarity", "i", "j"])
+
+pairs_binary, pairs_counted = all_pairs(binary), all_pairs(counted)
+for label, table in [("binary", pairs_binary), ("counts", pairs_counted)]:
+    print(f"{label}: median {table.similarity.median():.3f}  "
+          f"mean {table.similarity.mean():.3f}  "
+          f"99th pct {table.similarity.quantile(0.99):.3f}  "
+          f"max {table.similarity.max():.3f}")
+
+top_binary = set(map(tuple, pairs_binary.nlargest(10, "similarity")[["i", "j"]].to_numpy()))
+top_counted = set(map(tuple, pairs_counted.nlargest(10, "similarity")[["i", "j"]].to_numpy()))
+print(f"\ntop-10 pairs in common: {len(top_binary & top_counted)} of 10")
+print(f"Spearman correlation over all {len(pairs_binary)} pairs: "
+      f"{pairs_binary.similarity.corr(pairs_counted.similarity, method='spearman'):.4f}")
+
+fig, ax = plt.subplots(figsize=(6.4, 4.2))
+ax.hist(pairs_binary.similarity, bins=40, alpha=0.6, color=OCEAN, label="binary")
+ax.hist(pairs_counted.similarity, bins=40, alpha=0.6, color=CORAL, label="counts")
+ax.set(xlabel="Tanimoto similarity", ylabel="pairs",
+       title="Random-pair similarity: binary against counts")
+ax.legend(frameon=False)
+plt.tight_layout()
+```
+
+```
+binary: median 0.212  mean 0.245  99th pct 0.688  max 0.905
+counts: median 0.215  mean 0.241  99th pct 0.684  max 0.817
+
+top-10 pairs in common: 2 of 10
+Spearman correlation over all 3160 pairs: 0.9653
+```
+
+The *distributions* are nearly identical — medians of 0.212 and 0.215, 99th percentiles of 0.688 and 0.684 — so a similarity cut-off chosen on one works on the other. The overall ranking agrees too, at a Spearman correlation of 0.965.
+
+And yet **only two of the ten most similar pairs are the same**. That is the answer to the question as asked, and it is a case worth remembering: a correlation of 0.97 across three thousand pairs is entirely compatible with an 80 % disagreement at the extreme top of the ranking, because the top ten are separated by hundredths and a small perturbation reshuffles them.
+
+The mechanism shows in the maxima. Binary reaches 0.905; counts only 0.817. Two compounds from the same acid with different amines share most of their environments but not the *multiplicities* — one may have two benzyl groups where the other has one — and counts penalise that difference where binary cannot see it. Counts are the stricter measure, and they are stricter precisely where it matters for a close analogue series.
+
+Which to use depends on what the top of the ranking is for. If it feeds a human who will look at ten structures, the reshuffling is harmless. If it feeds an automated nearest-neighbour step — the model in Exercise 5, or a scaffold-hopping search — then the identity of the single nearest neighbour changes, and with it the prediction. Report which you used.
+
+**★★★ 5. A nearest-neighbour model, on and off the cliffs.**
+
+```python
+def pseudo_activity(mol):
+    return (4.0 + 0.45 * Descriptors.MolLogP(mol)
+            + 0.8 * len(mol.GetSubstructMatches(Chem.MolFromSmarts("[F]")))
+            - 0.02 * rdMolDescriptors.CalcTPSA(mol))
+
+activity = np.array([pseudo_activity(m) for m in lib_mols])
+activity += rng.normal(0, 0.12, len(activity))
+
+rows = []
+for i in range(len(binary)):
+    for k, s in enumerate(DataStructs.BulkTanimotoSimilarity(binary[i], binary[i + 1:])):
+        j = i + 1 + k
+        rows.append((s, abs(activity[i] - activity[j]), i, j))
+pairs = pd.DataFrame(rows, columns=["similarity", "delta", "i", "j"])
+cliffs = pairs[(pairs.similarity > 0.6) & (pairs.delta > 1.0)]
+print(f"{len(cliffs)} activity cliffs among {len(pairs)} pairs")
+
+train, test = train_test_split(np.arange(len(lib_mols)), test_size=0.3, random_state=42)
+
+def nearest_neighbour(query):
+    sims = np.array(DataStructs.BulkTanimotoSimilarity(binary[query],
+                                                       [binary[t] for t in train]))
+    return activity[train[int(sims.argmax())]], sims.max()
+
+predicted = np.array([nearest_neighbour(q) for q in test])
+truth = activity[test]
+overall = np.sqrt(np.mean((predicted[:, 0] - truth) ** 2))
+print(f"test set of {len(test)}: RMSE {overall:.3f}, "
+      f"median similarity to the chosen neighbour {np.median(predicted[:, 1]):.3f}")
+
+cliff_members = set(cliffs.i) | set(cliffs.j)
+on_cliff = np.array([q in cliff_members for q in test])
+for label, mask in [("in a cliff pair", on_cliff), ("not in one", ~on_cliff)]:
+    rmse = np.sqrt(np.mean((predicted[mask, 0] - truth[mask]) ** 2))
+    print(f"  {label:<16} {mask.sum():>2} compounds, RMSE {rmse:.3f}")
+```
+
+```
+21 activity cliffs among 3160 pairs
+test set of 24: RMSE 0.787, median similarity to the chosen neighbour 0.703
+  in a cliff pair   5 compounds, RMSE 1.313
+  not in one       19 compounds, RMSE 0.573
+```
+
+The model is one line of logic — copy the activity of the most similar training compound — and it reaches an RMSE of 0.787 on a dataset whose noise floor is 0.12. Split by cliff membership, the same model scores **0.573** off the cliffs and **1.313** on them: a factor of 2.3 in error, from the same model, the same features and the same data.
+
+The gap is not a defect of the nearest-neighbour method; it is the definition of an activity cliff restated as a prediction error. A cliff *is* a pair of compounds that a fingerprint calls similar and the assay calls different. Any method whose prediction is a smooth function of fingerprint similarity — nearest neighbour, kernel regression, a Tanimoto-kernel SVM, and to a large extent a random forest on fingerprint bits — must get these pairs wrong, because the input it is given does not contain the information that separates them. Doubling the training set does not help. A better model class does not help. Only a representation that captures whatever the cliff turns on can help.
+
+The practical consequence is for reporting. An aggregate RMSE of 0.787 averages a model that is good at the easy 80 % with one that is poor at the interesting 20 %, and for medicinal chemistry the interesting 20 % is the point. Report the split, as above, and report the similarity to the nearest training neighbour alongside every prediction — Chapter 16 builds exactly that into an applicability domain, and Chapter 22 turns it into a calibrated interval.
+
+**★★★ 6. SALI on a public dataset.**
+
+The dataset is Delaney's aqueous-solubility set, the same one the modelling chapters use. It records a measured property rather than a target activity, so "cliff" here means a pair of structurally similar compounds with very different solubility; the SALI arithmetic is identical.
+
+```python
+measured = pd.read_csv(find_data("esol_delaney.csv"))
+column = [c for c in measured.columns if "measured" in c.lower()][0]
+measured["mol"] = [Chem.MolFromSmiles(s) for s in measured.smiles]
+measured = measured[measured.mol.notna()].reset_index(drop=True)
+measured["key"] = [Chem.MolToInchiKey(m) for m in measured.mol]
+
+fps = [morgan.GetFingerprint(m) for m in measured.mol]
+y = measured[column].to_numpy()
+
+rows = []
+for i in range(len(fps)):
+    sims = np.array(DataStructs.BulkTanimotoSimilarity(fps[i], fps[i + 1:]))
+    deltas = np.abs(y[i] - y[i + 1:])
+    for t in np.where(sims > 0.5)[0]:
+        rows.append((sims[t], deltas[t], i, i + 1 + t))
+sali = pd.DataFrame(rows, columns=["similarity", "delta", "i", "j"])
+sali["SALI"] = sali.delta / (1 - sali.similarity + 1e-9)
+
+identical = sali[sali.similarity >= 0.9999]
+same_compound = sum(measured.key[int(r.i)] == measured.key[int(r.j)]
+                    for _, r in identical.iterrows())
+print(f"pairs with identical ECFP4: {len(identical)}, "
+      f"of which genuinely the same compound: {same_compound}")
+print(f"largest solubility gap between identical-fingerprint pairs: "
+      f"{identical.delta.max():.2f} log units\n")
+
+for _, row in sali[sali.similarity < 0.9999].nlargest(10, "SALI").iterrows():
+    i, j = int(row.i), int(row.j)
+    print(f"SALI {row.SALI:7.1f}  similarity {row.similarity:.3f}  "
+          f"delta {row.delta:5.2f}")
+    print(f"   {measured.smiles[i]:<40} {y[i]:7.2f}")
+    print(f"   {measured.smiles[j]:<40} {y[j]:7.2f}")
+```
+
+```
+pairs with identical ECFP4: 120, of which genuinely the same compound: 11
+largest solubility gap between identical-fingerprint pairs: 7.16 log units
+
+SALI   101.4  similarity 0.923  delta  7.80
+   CCCCCO                                     -0.60
+   CCCCCCCCCCCCCCCCCCO                        -8.40
+SALI    83.2  similarity 0.923  delta  6.40
+   CCCCCCCCCCCCCCCCO                          -7.00
+   CCCCCO                                     -0.60
+...
+SALI    56.4  similarity 0.950  delta  2.82
+   CCCCCC(=O)OC                               -1.87
+   CCCCCCCCCCCC(=O)OC                         -4.69
+SALI    36.5  similarity 0.875  delta  4.56
+   CCCCCC                                     -3.84
+   CCCCCCCCCCCCCCCC                           -8.40
+```
+
+**The report.** Of the top ten SALI pairs, **none is a genuine activity cliff, none is a measurement disagreement, and none is a standardisation problem.** All ten are the same artefact, and it is one the exercise did not anticipate: ECFP4 cannot count chain length.
+
+1-Pentanol and 1-octadecanol score 0.923 similar. Every circular environment in a linear alcohol — terminal methyl, interior methylene, the carbinol carbon, the hydroxyl — is present in both; the only difference is *how many times* each occurs, and a binary fingerprint does not record that. Their solubilities differ by 7.8 log units, which is not a cliff at all but the most predictable trend in all of physical chemistry. The same pattern repeats for the methyl and ethyl esters and for the *n*-alkanes.
+
+Above those, the list of pairs with Tanimoto **exactly 1.000** is even starker: hexanol and hexadecanol have byte-identical ECFP4 fingerprints, and the largest solubility gap inside that group is **7.16 log units**. There are **120** such pairs in this dataset, and only eleven of them are the same compound recorded twice — Chapter 22's duplicate measurements. The rest are different molecules that the representation cannot distinguish.
+
+So the honest conclusion is that a SALI ranking is a diagnostic of the *representation* at least as much as of the chemistry. Before reading a top-SALI list as a list of interesting structure–activity relationships, check what the high-similarity pairs actually are. Here the fix is immediate and known: use the **count** fingerprint of Exercise 4, which records multiplicity, or add a size descriptor. With counts, hexanol and hexadecanol are no longer identical, and the top of the SALI list is free to show something informative.
+
+The genuine cliffs, the measurement disagreements and the standardisation problems are all in this dataset — Chapter 22 finds the duplicate pairs and Chapter 4 the salt and tautomer records — but they sit *below* a hundred pairs of homologues, and a ranking that does not account for the representation will never reach them.
+
