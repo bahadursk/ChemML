@@ -9,7 +9,8 @@ scikit-learn
 matplotlib
 seaborn
 plotly
-umap-learn
+umap-learn>=0.6
 shap
 py3Dmol
 ipykernel
+ipywidgets
