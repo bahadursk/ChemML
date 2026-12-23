@@ -7861,7 +7861,8 @@ print(MODEL_CARD[:400] + "...")
 ```
 
 ```
-written: 48 lines, 439 words, 2946 characters
+written: 44 lines, 425 words, 2920 characters
+# Model card: aqueous solubility (log S), ESOL-trained gradient boosting
 ...
 ```
 
