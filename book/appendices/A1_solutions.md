@@ -2571,3 +2571,340 @@ Eighteen of twenty, and both failures are steroids.
 
 The lesson is the one the exercise is for. A descriptor table is enough to recover classes that differ in composition and size, and it is not enough to recover classes that differ in *connectivity* — which is precisely the gap that fingerprints (Chapter 11) and graph models (Chapter 17) exist to fill. Also worth noting: **glucose and fructose have byte-identical rows** in this table. No descriptor-based method of any sophistication can tell them apart, because on these nine numbers they are the same molecule.
 
+
+## Chapter 10 · Drug-likeness, Filters and Alerts
+
+**Setup.** The chapter's profile helpers, alert catalogue and twelve-by-ten amide library.
+
+```python
+from collections import Counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Descriptors, Draw, FilterCatalog, QED, rdMolDescriptors
+from rdkit.Chem.FilterCatalog import FilterCatalogParams
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+params = FilterCatalogParams()
+for catalogue in [FilterCatalogParams.FilterCatalogs.PAINS,
+                  FilterCatalogParams.FilterCatalogs.BRENK,
+                  FilterCatalogParams.FilterCatalogs.NIH]:
+    params.AddCatalog(catalogue)
+catalog = FilterCatalog.FilterCatalog(params)
+
+def alerts(mol):
+    return [(m.GetProp("FilterSet"), m.GetDescription()) for m in catalog.GetMatches(mol)]
+
+def profile(mol):
+    return {"MW": Descriptors.MolWt(mol), "cLogP": Descriptors.MolLogP(mol),
+            "HBD": rdMolDescriptors.CalcNumHBD(mol), "HBA": rdMolDescriptors.CalcNumHBA(mol),
+            "TPSA": rdMolDescriptors.CalcTPSA(mol),
+            "RotB": rdMolDescriptors.CalcNumRotatableBonds(mol), "QED": QED.qed(mol)}
+
+def rule_of_five(p):
+    return int(p["MW"] > 500) + int(p["cLogP"] > 5) + int(p["HBD"] > 5) + int(p["HBA"] > 10)
+
+acids = ["OC(=O)c1ccccc1", "OC(=O)c1ccc(F)cc1", "OC(=O)c1ccc(OC)cc1", "OC(=O)C1CC1",
+         "OC(=O)c1cccnc1", "OC(=O)CCc1ccccc1", "OC(=O)C1CCCCC1", "OC(=O)CC(C)C",
+         "OC(=O)c1ccc(Cl)cc1", "OC(=O)c1cc(C)ccc1O", "OC(=O)c1ccc(O)c(O)c1",
+         "OC(=O)C=Cc1ccccc1"]
+amines = ["NCc1ccccc1", "C1COCCN1", "NC1CCCCC1", "Nc1ccccc1", "CN", "NCCO",
+          "NCCc1ccccc1", "C1CCNCC1", "NCC(F)(F)F", "NCCN1CCOCC1"]
+coupling = AllChem.ReactionFromSmarts(
+    "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]")
+
+library = set()
+for acid in acids:
+    for amine in amines:
+        for product_set in coupling.RunReactants(
+                (Chem.MolFromSmiles(acid), Chem.MolFromSmiles(amine))):
+            product = product_set[0]
+            if not Chem.SanitizeMol(product, catchErrors=True):
+                library.add(Chem.MolToSmiles(product))
+library = sorted(library)
+
+lib = pd.DataFrame([profile(Chem.MolFromSmiles(s)) for s in library])
+lib["smiles"] = library
+lib["alerts"] = [len(alerts(Chem.MolFromSmiles(s))) for s in library]
+print(f"{len(lib)} compounds")
+```
+
+**★ 1. Rules passed, QED low.**
+
+```python
+ten = {"aspirin": "CC(=O)Oc1ccccc1C(=O)O", "metformin": "CN(C)C(=N)NC(=N)N",
+       "glucose": "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O", "glycerol": "OCC(O)CO",
+       "hexane": "CCCCCC", "benzene": "c1ccccc1", "acetic acid": "CC(=O)O",
+       "ethanol": "CCO", "urea": "NC(N)=O", "dimethyl sulfoxide": "CS(C)=O",
+       "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+       "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"}
+rows = []
+for name, smiles in ten.items():
+    p = profile(Chem.MolFromSmiles(smiles))
+    p["Ro5 violations"] = rule_of_five(p)
+    p["compound"] = name
+    rows.append(p)
+print(pd.DataFrame(rows).set_index("compound")
+      [["MW", "cLogP", "HBD", "HBA", "RotB", "TPSA", "QED", "Ro5 violations"]]
+      .round(2).to_string())
+```
+
+```
+                        MW  cLogP  HBD  HBA  RotB    TPSA   QED  Ro5 violations
+aspirin             180.16   1.31    1    3     2   63.60  0.55               0
+metformin           129.17  -1.03    4    2     0   88.99  0.25               0
+glucose             180.16  -3.22    5    6     1  110.38  0.29               0
+glycerol             92.09  -1.67    3    3     2   60.69  0.38               0
+hexane               86.18   2.59    0    0     3    0.00  0.46               0
+benzene              78.11   1.69    0    0     0    0.00  0.44               0
+...
+ibuprofen           206.28   3.07    1    1     4   37.30  0.82               0
+caffeine            194.19  -1.03    0    3     0   61.82  0.54               0
+```
+
+Every one of the twelve has **zero** rule-of-five violations, including hexane, benzene and ethanol. QED, on the same molecules, ranges from 0.25 to 0.82.
+
+**Metformin** is the compound the exercise asks for: no violations at all and a QED of 0.25, the lowest in the set — and it is a genuine, widely prescribed drug. Glucose is nearly as striking at 0.29.
+
+What QED sees is that the rule of five is a set of *one-sided* bounds. It asks whether a molecule is too big, too greasy or too hydrogen-bonded, and says nothing about a molecule being too small, too polar or too simple. Metformin is 129 Da with a cLogP of −1.03 and no rotatable bonds: it violates no upper bound because it is nowhere near any of them. QED, by contrast, is built from desirability functions with a *preferred range* for each of eight properties, so a molecular weight of 129 scores poorly for being below the range in which oral drugs mostly sit, and a cLogP of −1 scores poorly for the same reason at the other end.
+
+This is also why QED should not be read as a probability of success. Metformin's 0.25 says it is unlike the median oral drug, which is true and uninteresting; it is prescribed to hundreds of millions of people. Both measures describe where a molecule sits relative to a historical distribution, and neither says anything about whether it works.
+
+**★ 2. Which catalogue bites hardest.**
+
+```python
+by_catalogue = Counter()
+by_pattern = Counter()
+for smiles in library:
+    hits = alerts(Chem.MolFromSmiles(smiles))
+    for catalogue_name, description in hits:
+        by_pattern[(catalogue_name, description)] += 1
+    for catalogue_name in {c for c, _ in hits}:
+        by_catalogue[catalogue_name] += 1
+
+print("molecules flagged, by catalogue:", dict(by_catalogue))
+for (catalogue_name, description), count in by_pattern.most_common(3):
+    print(f"  {count:>3}  {catalogue_name:<8} {description}")
+
+examples = []
+for (catalogue_name, description), _ in by_pattern.most_common(3):
+    for smiles in library:
+        if description in [d for _, d in alerts(Chem.MolFromSmiles(smiles))]:
+            examples.append((description, smiles))
+            break
+Draw.MolsToGridImage([Chem.MolFromSmiles(s) for _, s in examples],
+                     legends=[d for d, _ in examples], molsPerRow=3,
+                     subImgSize=(260, 200))
+```
+
+```
+molecules flagged, by catalogue: {'Brenk': 20, 'PAINS_B': 10}
+   10  Brenk    Michael_acceptor_1
+   10  PAINS_B  catechol_A(92)
+   10  Brenk    catechol
+```
+
+**Brenk** flags the most: 20 of the 120 compounds, against 10 for PAINS and **none at all** for NIH.
+
+The reason is visible in the three patterns, and it is structural rather than statistical. The library was built from twelve acids, and exactly two of them carry the offending groups: 3,4-dihydroxybenzoic acid gives the ten catechols (flagged twice over, once by Brenk and once by PAINS, which is why Brenk's 20 and PAINS's 10 overlap completely), and cinnamic acid gives the ten Michael acceptors. One building block in, ten flagged compounds out — a 10 % alert rate traceable to a single line in a reagent list.
+
+This is the most practical lesson in the chapter. Alerts in an enumerated library are a property of the *building blocks*, not of the enumeration, so the cheapest place to apply them is to the reagent catalogue before any enumeration happens. Filtering 120 products to find a problem that two of 22 reagents caused is doing twelve times the work for the same answer.
+
+That NIH contributes nothing is also worth noting: its patterns target reactive and promiscuous functionality that a simple amide coupling does not produce. A catalogue that flags nothing is not a catalogue that approves of your library — it is a catalogue that was built for a different problem.
+
+**★★ 3. The rule of three.**
+
+```python
+fragment = ((lib.MW <= 300) & (lib.cLogP <= 3) & (lib.HBD <= 3)
+            & (lib.HBA <= 3) & (lib.RotB <= 3))
+print(f"fragments: {fragment.sum()} of {len(lib)} ({fragment.mean():.0%})")
+
+comparison = pd.concat(
+    [lib[["MW", "cLogP", "HBD", "HBA", "RotB", "TPSA", "QED"]].median().rename("whole library"),
+     lib.loc[fragment, ["MW", "cLogP", "HBD", "HBA", "RotB", "TPSA", "QED"]].median().rename("fragments")],
+    axis=1)
+print(comparison.round(2).to_string())
+for column, limit in [("MW", 300), ("cLogP", 3), ("HBD", 3), ("HBA", 3), ("RotB", 3)]:
+    print(f"  fails on {column}: {int((lib[column] > limit).sum())}")
+```
+
+```
+fragments: 75 of 120 (62%)
+       whole library  fragments
+MW            215.26     199.64
+cLogP           1.99       1.81
+HBD             1.00       1.00
+HBA             2.00       2.00
+RotB            3.00       2.00
+TPSA           29.54      29.54
+QED             0.76       0.71
+  fails on MW: 0
+  fails on cLogP: 13
+  fails on HBD: 1
+  fails on HBA: 6
+  fails on RotB: 35
+```
+
+Sixty-two per cent of the library qualifies as fragments, which is extraordinarily high and says more about the library than about the rule. These are small amides built from small building blocks; the median member is 215 Da, well inside a 300 Da bound.
+
+The per-criterion breakdown is where the answer is. **Not one compound fails on molecular weight** — the headline criterion of the rule of three does no work at all here. The binding constraint is **rotatable bonds**, which eliminates 35, followed by cLogP at 13 and hydrogen-bond acceptors at 6. A rule advertised as "keep it small" is, on this library, a rule that keeps it rigid.
+
+The property distributions barely move, and that is the honest finding: median weight drops by 16 Da, cLogP by 0.18, TPSA not at all, and QED actually *falls* slightly, from 0.76 to 0.71, because QED prefers compounds nearer typical drug size. A filter that removes 38 % of a library while shifting its medians by a few per cent is not selecting a different kind of chemistry — it is trimming a tail. If you wanted a genuine fragment library you would build it from fragment-sized reagents, not filter a lead-sized library down.
+
+**★★ 4. Four stages, two orders.**
+
+```python
+rng = np.random.default_rng(1023)
+feature = (lib.cLogP.clip(0, 4) / 4
+           + 0.5 * lib.smiles.str.contains("F").astype(float)
+           - 0.4 * (lib.TPSA > 60).astype(float))
+probability = 1 / (1 + np.exp(-(3 * (feature - feature.mean()) / feature.std())))
+lib["active"] = rng.random(len(lib)) < 0.25 * probability / probability.mean() * 0.4
+print(f"{lib.active.sum()} actives among {len(lib)}")
+
+stages = {"MW <= 350": lib.MW <= 350, "cLogP 0-3": (lib.cLogP >= 0) & (lib.cLogP <= 3),
+          "RotB <= 5": lib.RotB <= 5, "no alerts": lib.alerts == 0}
+
+def cascade(order):
+    mask = pd.Series(True, index=lib.index)
+    points = [(100.0, 100.0)]
+    for name in order:
+        mask = mask & stages[name]
+        points.append((100 * mask.mean(),
+                       100 * lib.active[mask].sum() / lib.active.sum()))
+    return points, mask
+
+forward = ["MW <= 350", "cLogP 0-3", "RotB <= 5", "no alerts"]
+backward = forward[::-1]
+for label, order in [("forward ", forward), ("reversed", backward)]:
+    points, mask = cascade(order)
+    path = "  ".join(f"({kept:.0f}%, {recall:.0f}%)" for kept, recall in points)
+    print(f"{label}  {path}   final: {int(mask.sum())} kept, "
+          f"{int(lib.active[mask].sum())} actives")
+print(f"identical final set: {bool((cascade(forward)[1] == cascade(backward)[1]).all())}")
+
+fig, ax = plt.subplots(figsize=(6.4, 4.4))
+for label, order, colour in [("forward", forward, OCEAN), ("reversed", backward, CORAL)]:
+    points, _ = cascade(order)
+    ax.plot([p[0] for p in points], [p[1] for p in points],
+            marker="o", lw=2, color=colour, label=label)
+ax.set(xlabel="compounds kept (%)", ylabel="actives retained (%)",
+       title="Same destination, different road")
+ax.legend(frameon=False)
+plt.tight_layout()
+```
+
+```
+14 actives among 120
+forward    (100%, 100%)  (100%, 100%)  (86%, 79%)  (84%, 79%)  (72%, 79%)   final: 86 kept, 11 actives
+reversed   (100%, 100%)  (83%, 93%)  (82%, 93%)  (72%, 79%)  (72%, 79%)   final: 86 kept, 11 actives
+```
+
+Both orders end at 86 compounds and 11 actives, and the masks are byte-identical, because intersecting four sets is commutative. The paths are completely different.
+
+Reading the forward path: the weight filter removes nothing, the cLogP window costs 14 % of the library and 21 % of the actives in one step, rotatable bonds cost almost nothing, and the alert stage removes a further 12 % for free. Reading the reversed path: the alert stage removes 17 % of the library and only 7 % of the actives — the single most efficient stage in the cascade — and then cLogP does the damage it was always going to do.
+
+Why this matters in practice: a cascade is almost never run to completion. It is run until somebody looks at the count, decides it is small enough and stops. Under the forward order they stop after cLogP, having thrown away a fifth of the actives; under the reversed order they stop after alerts, having thrown away a fourteenth. **Order the stages by how much they remove per active lost**, cheapest first, and the early-stopping decision becomes much harder to get wrong.
+
+**★★★ 5. Three activity models, one cascade.**
+
+```python
+final = ((lib.MW <= 350) & (lib.cLogP >= 0) & (lib.cLogP <= 3)
+         & (lib.RotB <= 5) & (lib.alerts == 0)).values
+greasy = (lib.cLogP > 3).values
+print(f"cascade keeps {final.sum()} of {len(lib)}; compounds with cLogP > 3: {greasy.sum()}")
+
+for label, p in [("drug-like window", np.where(~greasy, 0.40, 0.05)),
+                 ("uniform", np.full(len(lib), 0.25)),
+                 ("greasy end", np.where(greasy, 0.60, 0.05))]:
+    print(f"{label:<18} expected actives {p.sum():5.1f}  "
+          f"recall {100 * p[final].sum() / p.sum():5.1f}%  "
+          f"hit rate {100 * p[final].mean():5.1f}%  "
+          f"enrichment {p[final].mean() / p.mean():.2f}")
+```
+
+```
+cascade keeps 86 of 120; compounds with cLogP > 3: 13
+drug-like window   expected actives  43.5  recall  79.2%  hit rate  40.0%  enrichment 1.10
+uniform            expected actives  30.0  recall  71.7%  hit rate  25.0%  enrichment 1.00
+greasy end         expected actives  13.2  recall  32.7%  hit rate   5.0%  enrichment 0.46
+```
+
+(These are *expected* values computed from the activity probabilities rather than from one random draw. With only 120 compounds a single sampled draw has a recall standard deviation of 5 to 14 percentage points, which is larger than the differences being measured — so sampling would have told us nothing. Reporting the expectation is the right choice when the quantity of interest is a property of the model rather than of one realisation.)
+
+One honest caveat on the set-up: every compound in this library is inside rule-of-five space, so a literal "inside versus outside the rule of five" experiment is impossible here. The three models instead place the actives inside, across, or outside the cascade's own **cLogP window**, which is the stage that does the removing.
+
+The numbers tell a clean story. When the actives sit where the filter expects them, the cascade keeps 79 % of them and enriches the hit rate by 10 %. When they are spread uniformly it keeps 72 % and enriches by nothing at all — a filter with an enrichment of 1.00 is, by definition, a random sample of the library with extra steps. When the actives sit at the greasy end it keeps **33 %** and *de-enriches* to 0.46, meaning you would have been better off not filtering: the filtered set is less than half as likely to contain an active as the library it came from.
+
+**What this implies for published filters on a new target class.** A filter encodes where actives were found for the targets it was derived from, and the rule of five was derived from orally absorbed small molecules at a particular period in pharmaceutical history. Transported to a target class whose actives live somewhere else — and several do, with kinase inhibitors sitting greasier, antibacterials sitting more polar and with higher TPSA, and PROTACs and macrocycles sitting far outside the weight bound — the same filter does not merely stop helping. It actively works against you, discarding the actives preferentially, and it does so invisibly, because the surviving set still looks beautifully drug-like. The only defence is the audit table of this chapter: hold out whatever actives you have, push them through the cascade, and measure recall and enrichment *before* you apply it to the rest. A filter you have not audited on your own target is a hypothesis, not a tool.
+
+**★★★ 6. The paracetamol alert.**
+
+```python
+paracetamol = Chem.MolFromSmiles("CC(=O)Nc1ccc(O)cc1")
+for entry in catalog.GetMatches(paracetamol):
+    print(f"{entry.GetProp('FilterSet')}: {entry.GetDescription()}")
+    for match in entry.GetFilterMatches(paracetamol):
+        atoms = [pair[1] for pair in match.atomPairs]
+        print(f"  matched atoms: {atoms}")
+        print(f"  that is: {Chem.MolFragmentToSmiles(paracetamol, atomsToUse=atoms)}")
+
+approved = {
+    "paracetamol": "CC(=O)Nc1ccc(O)cc1",
+    "amodiaquine": "CCN(CC)Cc1cc(Nc2ccnc3cc(Cl)ccc23)ccc1O",
+    "levodopa": "N[C@@H](Cc1ccc(O)c(O)c1)C(=O)O",
+    "dopamine": "NCCc1ccc(O)c(O)c1",
+    "adrenaline": "CNC[C@H](O)c1ccc(O)c(O)c1",
+    "salbutamol": "CC(C)(C)NC[C@H](O)c1ccc(O)c(CO)c1",
+    "mitoxantrone": "OCCNCCNc1ccc(NCCNCCO)c2c1C(=O)c1c(O)ccc(O)c1C2=O",
+    "doxorubicin": "COc1cccc2c1C(=O)c1c(O)c3c(c(O)c1C2=O)C[C@@](O)(C(=O)CO)"
+                   "C[C@@H]3O[C@H]1C[C@H](N)[C@H](O)[C@H](C)O1",
+    "etoposide": "COc1cc([C@@H]2c3cc4c(cc3[C@@H](O[C@@H]3O[C@@H]5CO[C@@H](C)O[C@H]5"
+                 "[C@H](O)[C@H]3O)[C@H]3COC(=O)[C@@H]23)OCO4)cc(OC)c1O",
+    "raloxifene": "Oc1ccc2sc(-c3ccc(O)cc3)c(C(=O)c3ccc(OCCN4CCCCC4)cc3)c2c1",
+    "estradiol": "C[C@]12CC[C@H]3[C@@H](CCc4cc(O)ccc34)[C@@H]1CC[C@@H]2O",
+    "apomorphine": "CN1CCc2cccc3c2[C@H]1Cc1ccc(O)c(O)c1-3",
+    "tolcapone": "Cc1ccc(C(=O)c2ccc(O)c(O)c2[N+](=O)[O-])cc1",
+    "entacapone": "CCN(CC)C(=O)C(=C/c1cc(O)c(O)c([N+](=O)[O-])c1)/C#N",
+    "metaraminol": "C[C@@H](N)[C@H](O)c1cccc(O)c1",
+    "aspirin": "CC(=O)Oc1ccccc1C(=O)O",
+    "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+    "phenylephrine": "CNC[C@H](O)c1cccc(O)c1",
+    "morphine": "CN1CC[C@]23c4c5ccc(O)c4O[C@H]2[C@@H](O)C=C[C@H]3[C@H]1C5",
+    "propofol": "CC(C)c1cccc(C(C)C)c1O",
+    "tamoxifen": r"CC/C(=C(\c1ccccc1)c1ccc(OCCN(C)C)cc1)c1ccccc1",
+    "acebutolol": "CCCC(=O)Nc1ccc(OCC(O)CNC(C)C)c(C(C)=O)c1",
+    "benserazide": "NNC(=O)[C@@H](N)Cc1ccc(O)c(O)c1O",
+}
+flagged = {name: [d for _, d in alerts(Chem.MolFromSmiles(s))]
+           for name, s in approved.items()}
+hydroquinone = [n for n, d in flagged.items() if "hydroquinone" in d]
+print(f"\napproved drugs carrying any alert: "
+      f"{sum(1 for d in flagged.values() if d)} of {len(flagged)}")
+print(f"matching the hydroquinone pattern specifically: {len(hydroquinone)} "
+      f"-> {hydroquinone}")
+```
+
+```
+Brenk: hydroquinone
+  matched atoms: [8, 7, 6, 5, 4, 3, 10, 9]
+  that is: Nc1ccc(O)cc1
+
+approved drugs carrying any alert: 14 of 23
+matching the hydroquinone pattern specifically: 4 -> ['paracetamol', 'amodiaquine', 'mitoxantrone', 'doxorubicin']
+```
+
+The pattern is Brenk's **hydroquinone**, and the matched atom list is the first thing to notice: it covers the whole aromatic ring plus *both* para substituents — the phenol oxygen and the amide nitrogen. Paracetamol is not a hydroquinone. It is a 4-aminophenol, and the Brenk pattern is written broadly enough to catch a para-substituted ring bearing one oxygen and one nitrogen as well as the two-oxygen case the name describes.
+
+**The argument for removing these compounds** is real and should not be dismissed. 4-Aminophenols and hydroquinones oxidise to quinone and quinone-imine species, which are electrophilic, which react with protein thiols, which produces both assay artefacts and genuine toxicity. Paracetamol itself is the canonical example: its hepatotoxicity in overdose is caused by exactly this oxidation, to *N*-acetyl-*p*-benzoquinone imine. The alert is chemically correct about the liability.
+
+**The argument against removing them** is that the alert cannot distinguish a liability from a mechanism, and the cost is measurable. Four of the 23 approved drugs above match this single pattern: paracetamol, amodiaquine (an antimalarial), and the anthracyclines mitoxantrone and doxorubicin — and the anthracyclines' quinone redox cycling *is* part of how they kill cancer cells. Widen the lens to the whole catalogue and **14 of 23 approved drugs carry at least one alert**: levodopa, dopamine, adrenaline, apomorphine, tolcapone and entacapone for catechol, entacapone additionally for a Michael acceptor and a conjugated nitrile, aspirin for a phenol ester, morphine for an isolated alkene, tamoxifen for stilbene. A filter cascade applied without thought to this set of 23 would discard 61 % of them.
+
+**My position** is the one the chapter's warning box argues for, and this exercise is the evidence. Do not remove these compounds from a screening library; *annotate* them. Screen them, and when one comes up as a hit, let the annotation trigger the follow-up that a quinone-imine liability deserves — a thiol-reactivity counter-screen, a time-dependent-inhibition check, a look for the same scaffold hitting unrelated targets. Removing them before screening buys a slightly cleaner hit list at the cost of never learning what you threw away, and the four drugs above are a reminder that what you throw away is sometimes the answer.
+
+The one case where pre-filtering is defensible is a library destined for a high-throughput assay with a readout that these compounds are known to interfere with directly — a fluorescence or redox readout, for instance. There the alert is predicting an artefact in *that specific assay*, which is a much narrower and much better-supported claim than "this compound is not worth testing".
+
