@@ -7964,3 +7964,607 @@ What I would withhold, in a different project, follows from the same reasoning r
 
 **Conclusion.** Publish the solubility model in full, with the model card, the manifest and the domain analysis of Exercise 5, and state in the paper that the dual-use assessment was performed and what it found. The value of writing an assessment for a model as harmless as this one is that it establishes the *form* of the argument — capability, availability, marginal uplift, specific withholding — so that the assessment for a model that does warrant restriction is a document the field already knows how to read. An assessment written only when the answer is "restrict" is an assessment nobody can calibrate.
 
+## Chapter 24 · Foundation Models and Pretraining
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the substructure count matrix, the `embed`, `quick_rmse` and `probe` helpers, the eight probe targets, the 64-component embedding, the learning curves and the dimension sweep. Its printed output is the chapter's own and is not repeated here.
+
+```python
+from pathlib import Path
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, Draw, rdFingerprintGenerator, rdMolDescriptors
+from rdkit.Chem.Draw import IPythonConsole
+from sklearn.decomposition import TruncatedSVD
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.linear_model import RidgeCV
+from sklearn.metrics import r2_score, root_mean_squared_error
+from sklearn.model_selection import KFold, train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from scipy import sparse
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+RDLogger.DisableLog("rdApp.*")
+IPythonConsole.ipython_useSVG = True
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+rng = np.random.default_rng(24)
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"), logS=("logS", "median"))
+                .reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+print(f"{len(compounds)} structures available")
+gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=4096)
+
+def substructure_counts(mols):
+    """Molecule-by-substructure sparse count matrix (the 'bag of substructures')."""
+    rows, cols, vals = [], [], []
+    for i, m in enumerate(mols):
+        counts = gen.GetSparseCountFingerprint(m).GetNonzeroElements()
+        for identifier, n in counts.items():
+            rows.append(i); cols.append(identifier); vals.append(n)
+    vocabulary = {identifier: j for j, identifier in enumerate(sorted(set(cols)))}
+    cols = [vocabulary[c] for c in cols]
+    matrix = sparse.csr_matrix((vals, (rows, cols)),
+                               shape=(len(mols), len(vocabulary)), dtype=np.float64)
+    return matrix, vocabulary
+
+counts, vocab = substructure_counts(list(compounds.mol))
+print(f"corpus: {counts.shape[0]} molecules x {len(vocab)} distinct substructures")
+print(f"sparsity: {counts.nnz / np.prod(counts.shape):.3%} of entries non-zero")
+print(f"substructures per molecule: median "
+      f"{np.median(np.diff(counts.indptr)):.0f}, max {np.diff(counts.indptr).max()}")
+occurrences = np.asarray((counts > 0).sum(axis=0)).ravel()
+print(f"substructures appearing in only one molecule: "
+      f"{(occurrences == 1).mean():.0%}")
+def embed(matrix, weighting, normalise, n_components=64, seed=0):
+    if weighting == "tf-idf":
+        matrix = TfidfTransformer(sublinear_tf=True).fit_transform(matrix)
+    z = TruncatedSVD(n_components=n_components, random_state=seed).fit_transform(matrix)
+    if normalise:
+        z = z / np.linalg.norm(z, axis=1, keepdims=True)
+    return z
+
+y = compounds.logS.to_numpy()
+idx_train, idx_test = train_test_split(np.arange(len(y)), test_size=0.2, random_state=42)
+
+def quick_rmse(features, n_labels, repeats=8):
+    scores = []
+    for repeat in range(repeats):
+        subset = np.random.default_rng(100 + repeat).permutation(idx_train)[:n_labels]
+        model = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 4, 25)))
+        model.fit(features[subset], y[subset])
+        scores.append(root_mean_squared_error(y[idx_test], model.predict(features[idx_test])))
+    return float(np.mean(scores))
+
+choices = []
+for weighting in ("tf-idf", "raw counts"):
+    for normalise in (True, False):
+        z = embed(counts, weighting, normalise)
+        choices.append({"weighting": weighting, "length-normalised": normalise,
+                        "RMSE @100 labels": quick_rmse(z, 100),
+                        "RMSE @800 labels": quick_rmse(z, 800)})
+print(pd.DataFrame(choices).to_string(index=False, float_format="{:.3f}".format))
+svd = TruncatedSVD(n_components=64, random_state=0)
+embedding = svd.fit_transform(counts)
+print(f"embedding: {embedding.shape[0]} molecules x {embedding.shape[1]} dimensions")
+print(f"variance of the count matrix retained: "
+      f"{svd.explained_variance_ratio_.sum():.1%}")
+print(f"first five components explain: "
+      f"{', '.join(f'{v:.1%}' for v in svd.explained_variance_ratio_[:5])}")
+probe_targets = {
+    "molecular weight":   [Descriptors.MolWt(m) for m in compounds.mol],
+    "logP (calculated)":  [Descriptors.MolLogP(m) for m in compounds.mol],
+    "ring count":         [rdMolDescriptors.CalcNumRings(m) for m in compounds.mol],
+    "H-bond donors":      [rdMolDescriptors.CalcNumHBD(m) for m in compounds.mol],
+    "rotatable bonds":    [rdMolDescriptors.CalcNumRotatableBonds(m) for m in compounds.mol],
+    "aromatic atoms":     [sum(a.GetIsAromatic() for a in m.GetAtoms())
+                           for m in compounds.mol],
+    "halogen atoms":      [sum(a.GetSymbol() in ("F", "Cl", "Br", "I")
+                               for a in m.GetAtoms()) for m in compounds.mol],
+    "fraction sp3":       [Descriptors.FractionCSP3(m) for m in compounds.mol],
+}
+
+morgan_bits = np.array([gen.GetFingerprintAsNumPy(m) for m in compounds.mol],
+                       dtype=np.float64)
+folds = KFold(5, shuffle=True, random_state=0)
+from sklearn.model_selection import cross_val_predict
+
+def probe(features, target):
+    model = make_pipeline(StandardScaler(with_mean=False),
+                          RidgeCV(alphas=np.logspace(-3, 4, 25)))
+    predicted = cross_val_predict(model, features, target, cv=folds)
+    return r2_score(target, predicted)
+
+table = pd.DataFrame({
+    "property": list(probe_targets),
+    "from embedding (64d)": [probe(embedding, np.asarray(v)) for v in probe_targets.values()],
+    "from Morgan bits (4096d)": [probe(morgan_bits, np.asarray(v))
+                                 for v in probe_targets.values()]})
+print(table.to_string(index=False, float_format="{:.3f}".format))
+names = [n for n, _ in Descriptors.descList]
+desc = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                     for m in compounds.mol], columns=names)
+desc = desc.loc[:, np.isfinite(desc.to_numpy()).all(axis=0) & (desc.std() > 0).to_numpy()]
+huge = desc.columns[desc.abs().max() > 1e6]
+desc[huge] = np.log1p(desc[huge].clip(lower=0))
+desc = desc.to_numpy()
+
+representations = {"descriptors (199)": desc,
+                   "Morgan bits (4096)": morgan_bits,
+                   "pretrained embedding (64)": embedding,
+                   "embedding + descriptors": np.hstack([embedding, desc])}
+
+rows = []
+for label, features in representations.items():
+    model = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 4, 25)))
+    model.fit(features[idx_train], y[idx_train])
+    rows.append({"representation": label, "columns": features.shape[1],
+                 "test RMSE": root_mean_squared_error(y[idx_test],
+                                                      model.predict(features[idx_test]))})
+print(pd.DataFrame(rows).to_string(index=False, float_format="{:.3f}".format))
+sizes = [25, 50, 100, 200, 400, 800]
+repeats = 12
+curve = {label: {n: [] for n in sizes} for label in representations}
+for repeat in range(repeats):
+    order = np.random.default_rng(100 + repeat).permutation(idx_train)
+    for n in sizes:
+        subset = order[:n]
+        for label, features in representations.items():
+            model = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 4, 25)))
+            model.fit(features[subset], y[subset])
+            curve[label][n].append(
+                root_mean_squared_error(y[idx_test], model.predict(features[idx_test])))
+
+summary = pd.DataFrame({label: [np.mean(curve[label][n]) for n in sizes]
+                        for label in representations}, index=sizes)
+summary.index.name = "training compounds"
+print(summary.to_string(float_format="{:.3f}".format))
+print("\nspread across the 12 repeats (standard deviation):")
+print(pd.DataFrame({label: [np.std(curve[label][n]) for n in sizes]
+                    for label in representations},
+                   index=sizes).to_string(float_format="{:.3f}".format))
+dims = [16, 32, 64, 128]
+sweep = pd.DataFrame(
+    {d: [quick_rmse(embed(counts, "raw counts", False, n_components=d), n, repeats=10)
+         for n in sizes] for d in dims}, index=sizes)
+sweep.index.name = "training compounds"
+sweep.columns.name = "SVD components"
+print(sweep.to_string(float_format="{:.3f}".format))
+print("\nbest dimension at each budget: " +
+      ", ".join(f"n={n}: {sweep.loc[n].idxmin()}d" for n in sizes))
+def pretrain(mols, n_components=32):
+    matrix, vocabulary = substructure_counts(mols)
+    decomposition = TruncatedSVD(n_components=n_components, random_state=0).fit(matrix)
+    def encode(query_mols):
+        rows, cols, vals = [], [], []
+        for i, m in enumerate(query_mols):
+            for identifier, n in gen.GetSparseCountFingerprint(m).GetNonzeroElements().items():
+                if identifier in vocabulary:          # unseen substructures are dropped
+                    rows.append(i); cols.append(vocabulary[identifier]); vals.append(n)
+        q = sparse.csr_matrix((vals, (rows, cols)),
+                              shape=(len(query_mols), len(vocabulary)), dtype=np.float64)
+        return decomposition.transform(q)
+    return encode
+
+mols = list(compounds.mol)
+encoders = {
+    "corpus includes test molecules": pretrain(mols),
+    "corpus excludes test molecules": pretrain([mols[i] for i in idx_train]),
+}
+rows = []
+for label, encode in encoders.items():
+    z = encode(mols)
+    for n in (25, 100, 800):
+        scores = []
+        for repeat in range(12):
+            subset = np.random.default_rng(100 + repeat).permutation(idx_train)[:n]
+            model = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 4, 25)))
+            model.fit(z[subset], y[subset])
+            scores.append(root_mean_squared_error(y[idx_test], model.predict(z[idx_test])))
+        rows.append({"pretraining corpus": label, "labels used": n,
+                     "test RMSE": np.mean(scores)})
+print(pd.DataFrame(rows).pivot(index="labels used", columns="pretraining corpus",
+                               values="test RMSE").to_string(float_format="{:.3f}".format))
+```
+
+### ★ 1. How the information is distributed across components
+
+```python
+dims = [16, 32, 128, 256]
+embs = {d: TruncatedSVD(n_components=d, random_state=0).fit_transform(counts) for d in dims}
+
+rows = []
+for prop, values in probe_targets.items():
+    row = {"property": prop}
+    for d in dims:
+        row[f"{d}d"] = probe(embs[d], np.asarray(values))
+    row["4096 bits"] = probe(morgan_bits, np.asarray(values))
+    rows.append(row)
+
+probe_table = pd.DataFrame(rows).set_index("property")
+print(probe_table.to_string(float_format="{:.3f}".format))
+print("\nmean R² by size:",
+      {c: round(probe_table[c].mean(), 3) for c in probe_table.columns})
+```
+
+```text
+                    16d   32d  128d  256d  4096 bits
+property
+molecular weight  0.860 0.890 0.962 0.973      0.778
+logP (calculated) 0.881 0.916 0.977 0.981      0.703
+ring count        0.969 0.978 0.989 0.986      0.879
+H-bond donors     0.723 0.857 0.975 0.951      0.800
+rotatable bonds   0.894 0.940 0.978 0.971      0.708
+aromatic atoms    0.967 0.967 0.987 0.979      0.857
+halogen atoms     0.852 0.950 0.988 0.996      0.793
+fraction sp3      0.771 0.801 0.851 0.870      0.869
+
+mean R² by size: {'16d': 0.865, '32d': 0.912, '128d': 0.963, '256d': 0.963, '4096 bits': 0.798}
+```
+
+Two orderings are worth reading off this table. The first is across sizes: the mean probe score climbs from 0.865 at sixteen components to 0.963 at 128 and then stops — 256 components add nothing at all (0.963 again), and four of the eight properties are very slightly worse there than at 128. The matrix has about 128 directions of chemically meaningful variance in this dataset; past that, the extra components are fitting the long tail of substructures that occur in one or two molecules, which carries no generalisable signal. That is a useful thing to know about a representation before spending anything on scale: the ceiling comes from the vocabulary and the corpus, not from the width of the encoder.
+
+The second ordering is across properties, and it is the one the exercise asks about. The properties that survive compression best are **ring count** (0.969 at sixteen components, only 0.020 below its best) and **aromatic atoms** (0.967, 0.020 below). The ones that collapse fastest are **H-bond donors**, which falls from 0.975 at 128 components to 0.723 at sixteen, a loss of 0.252, and **halogen atoms**, which loses 0.136. Molecular weight, logP and rotatable bonds sit in between, losing about 0.08–0.10.
+
+The pattern is not "simple properties survive, complex ones die". Ring count and aromatic atom count are *pervasive* — nearly every molecule in ESOL has some aromatic or aliphatic ring character, so the variation in these properties is spread across thousands of substructure identifiers and lands in the leading singular directions, which is exactly what the first few components capture. Hydroxyl and amine counts and halogen counts are *localised*: they depend on the presence of a handful of specific identifiers (the environment around an -OH, around an -NH2, around a C-Cl), which are each rare enough that their variance sits far down the spectrum. Truncating to sixteen components throws those directions away, and with them the only evidence the model had.
+
+So the ordering tells you that SVD compression is not neutral with respect to chemistry: it preserves *global shape and ring character* and discards *specific functional groups*. If the downstream task is dominated by a functional group — hydrogen-bonding capacity for solubility, a particular halogen for metabolic blocking — a small embedding will quietly lose the feature that matters while the probe table still looks healthy on average. That is a concrete argument for probing per property rather than reporting one mean. Note also that the raw 4,096-bit fingerprint, which keeps every identifier, is *worse* than even the 16-component embedding on six of the eight properties. The exceptions are fraction sp3, where the bits (0.869) beat every embedding except 256d, and H-bond donors (0.800 against 0.723), the two properties Exercise 6 will show to be the most local. Unprocessed sparse bits are not a better representation for a linear probe; they are just a less organised one.
+
+### ★ 2. The length-normalisation penalty against label budget
+
+```python
+budgets = [25, 50, 100, 200, 400, 800]
+
+rows = []
+for weighting in ("tf-idf", "raw counts"):
+    for normalise in (True, False):
+        features = embed(counts, weighting, normalise)
+        rows.append({"weighting": weighting, "normalised": normalise,
+                     **{f"n={n}": quick_rmse(features, n) for n in budgets}})
+
+weight_table = pd.DataFrame(rows)
+print(weight_table.to_string(index=False, float_format="{:.3f}".format))
+
+baseline = weight_table[(weight_table.weighting == "raw counts")
+                        & (~weight_table.normalised)].iloc[0]
+for _, row in weight_table.iterrows():
+    if row.weighting == "raw counts" and not row.normalised:
+        continue
+    penalty = [100 * (row[f"n={n}"] / baseline[f"n={n}"] - 1) for n in budgets]
+    print(f"{row.weighting}, normalised={row.normalised}: "
+          + ", ".join(f"n={n} {p:+.0f}%" for n, p in zip(budgets, penalty)))
+```
+
+```text
+ weighting  normalised  n=25  n=50  n=100  n=200  n=400  n=800
+    tf-idf        True 2.174 1.983  1.808  1.612  1.550  1.459
+    tf-idf       False 2.099 1.938  1.740  1.569  1.483  1.403
+raw counts        True 2.219 2.005  1.686  1.527  1.406  1.294
+raw counts       False 2.136 1.832  1.480  1.238  1.083  0.958
+
+tf-idf, normalised=True: n=25 +2%, n=50 +8%, n=100 +22%, n=200 +30%, n=400 +43%, n=800 +52%
+tf-idf, normalised=False: n=25 -2%, n=50 +6%, n=100 +18%, n=200 +27%, n=400 +37%, n=800 +46%
+raw counts, normalised=True: n=25 +4%, n=50 +9%, n=100 +14%, n=200 +23%, n=400 +30%, n=800 +35%
+```
+
+The penalty **grows**, monotonically and steeply, from about 2–4 % at twenty-five labels to 35–52 % at eight hundred. At the smallest budget the four preprocessing choices are within 0.12 log units of each other — a spread smaller than the run-to-run variation across label draws — and a reader who ran this comparison at n=25 only would conclude, reasonably and wrongly, that the weighting does not matter.
+
+The reason is that the two sources of error are independent and shrink at different rates. Total error is roughly the sum of a *statistical* part, from estimating ridge coefficients on too few labels, and a *representational* part, from information the features no longer contain. At n=25 the statistical part is enormous: every variant is near 2.1 log units, which is barely better than predicting the training mean, and the representation is irrelevant because nothing can be estimated from twenty-five points anyway. As labels accumulate the statistical part falls towards zero and the representational part stops being hidden by it. The best variant keeps improving (2.136 → 0.958, a halving); the normalised TF-IDF variant flattens out (2.174 → 1.459, only a third off). The gap between a floor of 0.958 and a floor of 1.459 is what the preprocessing destroyed, and it becomes visible only once there are enough labels to approach either floor.
+
+What was destroyed is molecular size. Row normalisation divides each molecule's substructure vector by its length, which makes a 40-atom molecule with twenty distinct fragments look like a 10-atom molecule with twenty distinct fragments. Solubility depends strongly on size — larger molecules are generally less soluble — so for this target the normalisation removes a first-order predictor. TF-IDF weighting compounds this by down-weighting the common fragments (aromatic carbon, methylene, hydroxyl) that make up the bulk of a molecule and up-weighting rare ones, which in a 1,117-molecule corpus are mostly singletons. The two effects are roughly additive: normalisation alone costs +35 % at n=800, TF-IDF alone +46 %, both together +52 %.
+
+The transferable lesson is about the shape of a comparison, not about TF-IDF. A representation choice evaluated at one small label budget is being evaluated in the regime where representation matters least. If the eventual deployment will have hundreds of labels, the comparison must be run there, or the measurement will be dominated by a term that will not be present when it counts. The convenient fact that preprocessing comparisons are cheap at small n is precisely why they are so often run where they are least informative.
+
+### ★★ 3. Radius 1 and radius 3
+
+```python
+def counts_at(radius, mols):
+    gen_r = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=4096)
+    rows, cols, vals = [], [], []
+    for i, mol in enumerate(mols):
+        for ident, n in gen_r.GetSparseCountFingerprint(mol).GetNonzeroElements().items():
+            rows.append(i); cols.append(ident); vals.append(n)
+    vocab = {c: j for j, c in enumerate(sorted(set(cols)))}
+    matrix = sparse.csr_matrix((vals, (rows, [vocab[c] for c in cols])),
+                               shape=(len(mols), len(vocab)), dtype=np.float64)
+    return matrix, vocab
+
+mols = list(compounds.mol)
+emb_r = {}
+for r in (1, 2, 3):
+    matrix, vocab = counts_at(r, mols)
+    occ = np.asarray((matrix > 0).sum(axis=0)).ravel()
+    emb_r[r] = TruncatedSVD(n_components=64, random_state=0).fit_transform(matrix)
+    print(f"radius {r}: {len(vocab)} substructures, "
+          f"{np.median(np.diff(matrix.indptr)):.0f} per molecule, "
+          f"{(occ == 1).mean():.0%} appear in only one molecule")
+
+rows = []
+for prop, values in probe_targets.items():
+    rows.append({"property": prop,
+                 **{f"r{r}": probe(emb_r[r], np.asarray(values)) for r in (1, 2, 3)}})
+radius_table = pd.DataFrame(rows).set_index("property")
+print(radius_table.to_string(float_format="{:.3f}".format))
+print("mean probe R²:", {k: round(radius_table[k].mean(), 3) for k in radius_table.columns})
+
+for n in (25, 100, 800):
+    print(f"downstream RMSE at n={n}: "
+          + ", ".join(f"r{r} {quick_rmse(emb_r[r], n):.3f}" for r in (1, 2, 3)))
+```
+
+```text
+radius 1: 1147 substructures, 11 per molecule, 40% appear in only one molecule
+radius 2: 4610 substructures, 19 per molecule, 62% appear in only one molecule
+radius 3: 9144 substructures, 24 per molecule, 71% appear in only one molecule
+                     r1    r2    r3
+property
+molecular weight  0.963 0.955 0.950
+logP (calculated) 0.972 0.968 0.964
+ring count        0.987 0.982 0.983
+H-bond donors     0.975 0.936 0.919
+rotatable bonds   0.974 0.974 0.974
+aromatic atoms    0.982 0.977 0.975
+halogen atoms     0.988 0.983 0.981
+fraction sp3      0.832 0.828 0.821
+
+mean probe R²: {'r1': 0.959, 'r2': 0.951, 'r3': 0.946}
+downstream RMSE at n=25: r1 2.050, r2 2.136, r3 2.138
+downstream RMSE at n=100: r1 1.545, r2 1.480, r3 1.513
+downstream RMSE at n=800: r1 0.942, r2 0.958, r3 0.963
+```
+
+Radius 1 wins, slightly, almost everywhere: mean probe R² 0.959 against 0.951 at radius 2 and 0.946 at radius 3, and the best downstream RMSE at n=25 (2.050) and n=800 (0.942). The differences are small — 0.02 log units at the largest budget — but the direction is consistent and the opposite of the intuition that a larger radius sees more and must therefore be better.
+
+The vocabulary statistics explain it. Going from radius 1 to radius 3 multiplies the vocabulary eightfold, from 1,147 identifiers to 9,144, while the number of identifiers per molecule only doubles, from 11 to 24. The extra identifiers are therefore overwhelmingly rare: 40 % of radius-1 identifiers appear in exactly one molecule, rising to 71 % at radius 3. An identifier seen once contributes a single non-zero entry to the count matrix. It cannot establish a co-occurrence with anything, so the SVD has nothing to learn from it; it adds a dimension of pure noise that the truncation must spend part of its budget suppressing.
+
+This is the vocabulary-coverage trade-off that every pretraining scheme faces, in its simplest form. A radius-1 environment — an atom plus its immediate neighbours — is roughly the granularity of a functional group, and functional groups recur across a chemically diverse corpus. A radius-3 environment is roughly a quarter of a drug-like molecule, and such fragments are nearly unique to the molecule they came from. A co-occurrence model can only learn about things it sees together many times, so the right vocabulary is the coarsest one that still distinguishes the chemistry you care about. The reason the field's real pretrained models use larger contexts is that they are trained on millions of molecules, where a radius-3 environment *does* recur; at 1,117 molecules it does not. Corpus size and vocabulary granularity have to be chosen together, and with a small corpus the correct move is to make the vocabulary coarser rather than to make the model wider.
+
+The one property where the radii genuinely diverge is H-bond donors: 0.975 at radius 1, 0.936 at radius 2, 0.919 at radius 3. A donor is an -OH or an -NH, which is exactly a radius-1 pattern; at larger radius the same donor is split across dozens of distinct identifiers depending on what surrounds it, so counting donors becomes a matter of summing many rare features rather than one common one.
+
+### ★★ 4. The scaffold split
+
+```python
+from rdkit.Chem.Scaffolds import MurckoScaffold
+
+compounds["scaffold"] = [MurckoScaffold.MurckoScaffoldSmiles(mol=m) for m in mols]
+groups = sorted(compounds.groupby("scaffold").indices.values(), key=len, reverse=True)
+target = len(compounds) * 0.8
+scaffold_train, scaffold_test = [], []
+for group in groups:
+    (scaffold_train if len(scaffold_train) + len(group) <= target
+     else scaffold_test).extend(group)
+scaffold_train = np.array(scaffold_train)
+scaffold_test = np.array(scaffold_test)
+
+def rmse_split(features, n_labels, train_idx, test_idx, repeats=8):
+    scores = []
+    for repeat in range(repeats):
+        subset = np.random.default_rng(100 + repeat).permutation(train_idx)[:n_labels]
+        model = make_pipeline(StandardScaler(),
+                              RidgeCV(alphas=np.logspace(-3, 4, 25))).fit(
+            features[subset], y[subset])
+        scores.append(root_mean_squared_error(y[test_idx], model.predict(features[test_idx])))
+    return float(np.mean(scores))
+
+reps = {"descriptors (199)": desc,
+        "Morgan bits (4096)": morgan_bits,
+        "pretrained embedding (64)": embedding}
+sizes = [25, 50, 100, 200, 400, 800]
+
+print(f"scaffold split: train {len(scaffold_train)}, test {len(scaffold_test)}")
+print("\nscaffold split")
+print(pd.DataFrame({k: [rmse_split(f, n, scaffold_train, scaffold_test) for n in sizes]
+                    for k, f in reps.items()},
+                   index=sizes).to_string(float_format="{:.3f}".format))
+print("\nrandom split")
+print(pd.DataFrame({k: [rmse_split(f, n, idx_train, idx_test) for n in sizes]
+                    for k, f in reps.items()},
+                   index=sizes).to_string(float_format="{:.3f}".format))
+```
+
+```text
+scaffold split: train 893, test 224
+
+scaffold split
+     descriptors (199)  Morgan bits (4096)  pretrained embedding (64)
+25               1.474               2.241                      2.312
+50               1.367               2.094                      2.219
+100              1.197               1.979                      2.061
+200              1.034               1.868                      1.718
+400              0.972               1.853                      1.495
+800              0.972               1.948                      1.368
+
+random split
+     descriptors (199)  Morgan bits (4096)  pretrained embedding (64)
+25               1.138               2.095                      2.136
+50               0.972               1.885                      1.832
+100              0.852               1.719                      1.480
+200              0.763               1.546                      1.238
+400              0.719               1.448                      1.083
+800              0.679               1.354                      0.958
+```
+
+The embedding does **not** keep its advantage. Under the random split it overtakes the raw fingerprint at every budget from fifty labels upward and closes most of the gap to descriptors by n=800 (0.958 against 0.679). Under the scaffold split it is the *worst* of the three representations up to a hundred labels — 2.312 against 2.241 for raw bits and 1.474 for descriptors at n=25 — and only overtakes the fingerprint at two hundred labels. It never comes close to descriptors, which are better at n=25 (1.474) than the embedding is at n=800 (1.368).
+
+The scaffold penalty is also distributed very unevenly. Descriptors go from 0.679 to 0.972 at n=800, a 43 % increase. The embedding goes from 0.958 to 1.368, also 43 %. The raw fingerprint goes from 1.354 to 1.948, also 44 %. At a hundred labels, though, the embedding's penalty is 39 % and the descriptors' only 40 %, while at twenty-five labels the embedding is penalised 8 % and the descriptors 30 % — the ranking of penalties is unstable because at small n every representation is near the variance floor. The meaningful comparison is at the large budgets, where all three are penalised almost identically.
+
+That identical penalty is the finding. The scaffold split does not hurt the pretrained representation *more* than the others in relative terms; it hurts everything by about the same proportion, which means the embedding's advantage over raw bits is preserved in relative terms and its deficit against descriptors is preserved too. What changes is the absolute level, and the level is what decides whether a model is usable. A 43 % increase applied to 0.679 gives a model that still resolves a log unit; applied to 0.958 it gives 1.368, which for aqueous solubility is barely better than a size-based rule of thumb.
+
+The reason the embedding cannot rescue a scaffold split is structural. It is built from the co-occurrence statistics of substructures *within this corpus*. A test scaffold absent from the training set is also, in large part, absent from the pretraining corpus — the corpus and the labelled set are the same 1,117 molecules. So its characteristic fragments are rare identifiers that the SVD has already discarded, and it is projected onto a subspace spanned by other chemistry. Descriptors have no such dependence: molecular weight and logP are computed from the molecule itself, so a novel scaffold gets an honest, if less specific, description. This is the mechanism behind the field's repeated finding that pretrained chemical representations help most on the interpolation benchmarks and least on the scaffold-held-out ones, and it is why the next exercise's question — whether a *larger* corpus fixes it — is the right one to ask.
+
+### ★★★ 5. Doubling the pretraining corpus
+
+```python
+from rdkit.Chem import AllChem
+
+# Chapter 21's enumeration, repeated here: 26 acids, 6 sulfonyl chlorides,
+# 4 carbamoyl precursors × 36 amines, sanitised and deduplicated.
+acids = ["OC(=O)c1ccccc1", "OC(=O)c1ccc(F)cc1", "OC(=O)c1cccnc1", "OC(=O)C1CCCCC1",
+         "OC(=O)c1ccc(Cl)cc1", "OC(=O)c1ccc(OC)cc1", "OC(=O)CC1CCCC1",
+         "OC(=O)c1cc2ccccc2s1", "OC(=O)c1ccc(C#N)cc1", "OC(=O)c1ccc(cc1)S(C)(=O)=O",
+         "OC(=O)c1ccc(O)c(O)c1", "OC(=O)c1ccc([N+](=O)[O-])cc1", "OC(=O)CCCCCCCCCCC",
+         "OC(=O)c1ccc(cc1)-c1ccccc1", "OC(=O)c1ccccc1O", "OC(=O)C1CCN(Cc2ccccc2)CC1",
+         "OC(=O)c1ccc2[nH]ccc2c1", "OC(=O)c1ccc(cc1)C(F)(F)F", "OC(=O)C1CC1",
+         "OC(=O)c1ccc(cc1)N1CCOCC1", "OC(=O)c1cc(Cl)cc(Cl)c1",
+         "OC(=O)CCc1ccc(OCc2ccccc2)cc1", "OC(=O)c1ccco1", "OC(=O)c1cnc2ccccc2c1",
+         "OC(=O)CCCCCCCCCCCCCCC", "OC(=O)c1ccc(cc1)N=Nc1ccccc1"]
+amines = ["NCCN1CCCC1", "NCCN(C)C", "NCc1ccccc1", "Nc1ccccc1", "NC1CCCCC1", "NCCO",
+          "NCCc1ccccc1", "NCCN1CCOCC1", "NCCCN(CC)CC", "NC1CCN(C)CC1", "NCC(F)(F)F",
+          "NCc1ccncc1", "NCCSC", "Nc1ccc(F)cc1", "NCC1CC1", "NCCN", "NC(C)Cc1ccccc1",
+          "NCCc1c[nH]c2ccccc12", "NCCOC", "NCc1ccc(O)cc1", "CNCc1ccccc1", "C1CCNCC1",
+          "C1COCCN1", "NCCCO", "Nc1ccc(Cl)cc1", "NCc1cccs1", "NC1CCOCC1", "NCCCCN",
+          "NCc1ccc(F)cc1", "CCCCCCCCN", "Nc1ccc(O)cc1", "NCC(=O)OC",
+          "NCc1ccc(cc1)C#N", "NC1CCCC1", "NCCc1ccc(O)c(O)c1", "Nc1ccc([N+](=O)[O-])cc1"]
+sulfonyls = ["O=S(=O)(O)c1ccccc1", "O=S(=O)(O)c1ccc(C)cc1", "O=S(=O)(O)c1ccc(Cl)cc1",
+             "O=S(=O)(O)c1ccc(cc1)[N+](=O)[O-]", "O=S(=O)(O)C",
+             "O=S(=O)(O)c1ccc2ccccc2c1"]
+carbamates = ["OC(=O)Nc1ccccc1", "OC(=O)NC1CCCCC1", "OC(=O)Nc1ccc(Cl)cc1",
+              "OC(=O)NCc1ccccc1"]
+amide_rxn = AllChem.ReactionFromSmarts(
+    "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]")
+sulfonamide_rxn = AllChem.ReactionFromSmarts(
+    "[S:1](=[O:2])(=[O:4])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]"
+    ">>[S:1](=[O:2])(=[O:4])[N:3]")
+
+product_smiles = set()
+for rxn, left in [(amide_rxn, acids), (sulfonamide_rxn, sulfonyls),
+                  (amide_rxn, carbamates)]:
+    for lhs in left:
+        for amine in amines:
+            for products in rxn.RunReactants((Chem.MolFromSmiles(lhs),
+                                              Chem.MolFromSmiles(amine))):
+                product = products[0]
+                if Chem.SanitizeMol(product, catchErrors=True):
+                    continue
+                product_smiles.add(Chem.MolToSmiles(product))
+
+extra = [m for m in (Chem.MolFromSmiles(s) for s in sorted(product_smiles))
+         if m is not None]
+print(f"extra corpus: {len(extra)} synthetic amides, sulfonamides and carbamates")
+
+def embed_from(corpus, target_mols, n_components=64):
+    gen_c = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=4096)
+    def sparse_counts(molecules, vocab=None):
+        rows, cols, vals = [], [], []
+        for i, mol in enumerate(molecules):
+            items = gen_c.GetSparseCountFingerprint(mol).GetNonzeroElements().items()
+            for ident, n in items:
+                rows.append(i); cols.append(ident); vals.append(n)
+        if vocab is None:
+            vocab = {c: j for j, c in enumerate(sorted(set(cols)))}
+        keep = [(r, vocab[c], v) for r, c, v in zip(rows, cols, vals) if c in vocab]
+        return sparse.csr_matrix(
+            ([k[2] for k in keep], ([k[0] for k in keep], [k[1] for k in keep])),
+            shape=(len(molecules), len(vocab)), dtype=np.float64), vocab
+    corpus_matrix, vocab = sparse_counts(corpus)
+    svd_c = TruncatedSVD(n_components=n_components, random_state=0).fit(corpus_matrix)
+    target_matrix, _ = sparse_counts(target_mols, vocab)
+    return svd_c.transform(target_matrix), len(vocab)
+
+z_small, v_small = embed_from(mols, mols)
+z_big, v_big = embed_from(mols + extra, mols)
+print(f"vocabulary: ESOL only {v_small}, ESOL + synthetic {v_big}")
+for n in [25, 50, 100, 200, 400, 800]:
+    print(f"  n={n:>3}: ESOL-only corpus {quick_rmse(z_small, n):.3f}"
+          f"  doubled corpus {quick_rmse(z_big, n):.3f}")
+```
+
+```text
+extra corpus: 1290 synthetic amides, sulfonamides and carbamates
+vocabulary: ESOL only 4610, ESOL + synthetic 4903
+  n= 25: ESOL-only corpus 2.136  doubled corpus 2.098
+  n= 50: ESOL-only corpus 1.832  doubled corpus 2.124
+  n=100: ESOL-only corpus 1.480  doubled corpus 1.366
+  n=200: ESOL-only corpus 1.238  doubled corpus 1.171
+  n=400: ESOL-only corpus 1.083  doubled corpus 1.092
+  n=800: ESOL-only corpus 0.958  doubled corpus 1.013
+```
+
+Doubling the corpus buys **nothing systematic**. Three budgets improve (n=25 by 0.038, n=100 by 0.114, n=200 by 0.067), three get worse (n=50 by 0.292, n=400 by 0.009, n=800 by 0.055), and there is no trend with label budget. Against the run-to-run spread of `quick_rmse`, which averages only eight label draws, most of these differences are noise; the n=50 result, where the doubled corpus is 0.29 log units worse, is almost certainly a single unlucky draw interacting with a slightly rotated subspace rather than a real effect.
+
+The diagnostic line is the vocabulary count. The corpus grew by 115 % — 1,117 molecules to 2,407 — and the vocabulary grew by **6 %**, from 4,610 identifiers to 4,903. The 1,290 synthetic compounds are combinatorial products of 36 amines and 36 acid-like partners, so they contain almost no substructure that was not already present in their own building blocks, and the building blocks are ordinary medicinal-chemistry fragments that ESOL already covers. What the enumeration added was 1,290 *re-combinations* of known fragments, which changes the co-occurrence statistics a little — hence the small rotation of the subspace, visible as noise in both directions — and adds essentially no new chemical knowledge.
+
+This is the scaling question in miniature, and the answer it gives is the one that matters for anyone deciding whether to spend on a larger corpus. The axis that helps is **diversity**, not **count**. A corpus that doubles the number of molecules while adding 6 % to the vocabulary is, from the representation's point of view, barely larger at all. It is the same reason that the published scaling studies on chemical pretraining find diminishing returns far earlier than language-model scaling laws would suggest: the accessible chemical vocabulary saturates, and once a corpus contains most of the fragments that recur, additional molecules are additional samples of a distribution that is already well estimated.
+
+There is also a lesson about what the exercise *cannot* show, which is worth stating plainly. The scaffold-split result of Exercise 4 was that the embedding fails on novel chemistry. A corpus enlargement that adds no new chemistry cannot fix that, so this experiment does not test the interesting hypothesis. Testing it properly would require a corpus drawn from a genuinely different source — ChEMBL, ZINC, a set of natural products — and the honest conclusion here is that a combinatorial enumeration is the wrong instrument for the question, however convenient it is to have 1,290 extra molecules already on hand.
+
+### ★★★ 6. A masked-substructure objective
+
+```python
+from sklearn.linear_model import Ridge
+
+occurrences = np.asarray((counts > 0).sum(axis=0)).ravel()
+common = np.argsort(-occurrences)[:300]
+binary = (counts > 0).astype(float).toarray()
+
+predictions = np.zeros((len(mols), len(common)))
+for j, col in enumerate(common):
+    keep = np.ones(binary.shape[1], bool)
+    keep[col] = False
+    ridge = Ridge(alpha=5.0).fit(binary[:, keep], binary[:, col])
+    predictions[:, j] = ridge.predict(binary[:, keep])
+
+z_masked = TruncatedSVD(n_components=64, random_state=0).fit_transform(predictions)
+
+accuracy = np.mean([((predictions[:, j] > 0.5).astype(int) == binary[:, col]).mean()
+                    for j, col in enumerate(common)])
+majority = np.mean([max(binary[:, col].mean(), 1 - binary[:, col].mean())
+                    for col in common])
+print(f"predicting 300 common substructures from the rest: "
+      f"mean accuracy {accuracy:.3f} (majority-class baseline {majority:.3f})")
+
+rows = []
+for prop, values in probe_targets.items():
+    rows.append({"property": prop,
+                 "co-occurrence": probe(embedding, np.asarray(values)),
+                 "masked-substructure": probe(z_masked, np.asarray(values))})
+masked_table = pd.DataFrame(rows).set_index("property")
+print(masked_table.to_string(float_format="{:.3f}".format))
+print("mean probe R²:", {k: round(masked_table[k].mean(), 3)
+                         for k in masked_table.columns})
+for n in (25, 100, 800):
+    print(f"downstream RMSE at n={n}: co-occurrence {quick_rmse(embedding, n):.3f}, "
+          f"masked {quick_rmse(z_masked, n):.3f}")
+```
+
+```text
+predicting 300 common substructures from the rest: mean accuracy 1.000 (majority-class baseline 0.956)
+                   co-occurrence  masked-substructure
+property
+molecular weight           0.955                0.715
+logP (calculated)          0.968                0.677
+ring count                 0.982                0.821
+H-bond donors              0.936                0.778
+rotatable bonds            0.974                0.711
+aromatic atoms             0.977                0.842
+halogen atoms              0.983                0.752
+fraction sp3               0.828                0.890
+
+mean probe R²: {'co-occurrence': 0.951, 'masked-substructure': 0.773}
+downstream RMSE at n=25: co-occurrence 2.136, masked 2.159
+downstream RMSE at n=100: co-occurrence 1.480, masked 1.770
+downstream RMSE at n=800: co-occurrence 0.958, masked 1.433
+```
+
+The masked objective is **solved perfectly and learns almost nothing**. Mean accuracy at predicting a held-out substructure from the remaining 4,609 is 1.000, against a majority-class baseline of 0.956, and the representation built from those predictions is worse than the co-occurrence embedding on seven of eight probes — mean R² 0.773 against 0.951 — and worse downstream at every budget above twenty-five labels, by 0.48 log units at n=800.
+
+The explanation is the most important thing in this exercise, and it is a property of the vocabulary rather than of the model. Morgan identifiers at radius 2 are *nested*: the radius-2 environment around an atom is computed from the radius-1 environments of its neighbours, which are themselves identifiers in the same vocabulary. Masking one identifier therefore leaves its own sub-environments, its parent environments, and the identifiers of every neighbouring atom completely intact. A model asked to predict "is the radius-2 environment of this aromatic carbon present?" can read the answer off the radius-1 environments that generated it. The pretext task has a shortcut, and a linear model finds it immediately.
+
+A pretext task that is perfectly solvable by a shortcut teaches the encoder exactly the shortcut and nothing else. The co-occurrence objective has no such escape: factorising the count matrix forces the representation to find the directions along which molecules actually differ, because there is no local evidence that makes a molecule's full fragment profile predictable from part of itself. The two objectives differ in what they capture because one has a global constraint and the other has a local one that is trivially satisfied.
+
+That the masked representation is *better* on fraction sp3 (0.890 against 0.828) is consistent with this reading rather than a counterexample. Saturation is precisely a local property — whether a carbon's immediate environment is sp3 — so a representation built entirely from local consistency relations carries it well. Everything that requires counting or aggregating across the molecule (weight, logP, rotatable bonds, halogens, donors) is lost.
+
+The general lesson is the one the chemical pretraining literature learned expensively. A masked objective is only informative if the mask removes information that the remaining context does not contain, which in language is enforced by tokenisation and in chemistry is not. Masking a single atom's identifier, a single bond, or a single fragment from a molecular graph usually leaves the answer recoverable from its neighbours, which is why the objectives that work in practice mask contiguous subgraphs, whole functional groups, or entire molecular fragments, and why a researcher's first diagnostic should always be the accuracy on the pretext task itself. An accuracy of 1.000 is not a success; it is a warning that the task is not teaching anything, and it costs one line of code to check before a single downstream experiment is run.
