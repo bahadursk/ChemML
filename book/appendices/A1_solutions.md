@@ -7386,3 +7386,580 @@ Three conclusions, and the third is the one to carry into practice.
 
 **And the honest design is a two-tier response.** A single boolean cannot carry this: the right output is graded — "look at this" at one threshold and "stop using the model" at a higher one — with the cheap response being a hundred measurements to re-estimate the error rather than a full retraining. Retraining is expensive and slow; measuring thirty compounds from the suspicious batch answers the question directly and costs less than either a false alarm or a missed drift. The label-free signals are for deciding *when to spend a few labels*, not for replacing them.
 
+
+## Chapter 23 · Reproducibility, Provenance and Ethics
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the dataset digest, the manifest, the descriptor table, the seed-lottery experiment, the dossier, the structural alerts and the coverage profile. Its printed output is the chapter's own and is not repeated here.
+
+```python
+import datetime
+import json
+import subprocess
+
+from rdkit import DataStructs
+from rdkit.Chem import Crippen, rdFingerprintGenerator
+from scipy.stats import binomtest
+
+import hashlib, platform, sys
+from pathlib import Path
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors, Draw, rdMolDescriptors
+from rdkit.Chem.Draw import IPythonConsole
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import rdkit, sklearn
+
+RDLogger.DisableLog("rdApp.*")
+IPythonConsole.ipython_useSVG = True
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+
+data_path = find_data("esol_delaney.csv")
+raw = pd.read_csv(data_path).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"), logS=("logS", "median"))
+                .reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+print(f"{len(compounds)} compounds loaded from {data_path.name}")
+def file_digest(path, algorithm="sha256"):
+    h = hashlib.new(algorithm)
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            h.update(block)
+    return f"{algorithm}:{h.hexdigest()}"
+
+SEEDS = {"split": 42, "model": 0, "cv_shuffle": 0, "bootstrap": 23}
+
+def manifest(dataset, n_rows, n_unique):
+    return {
+        "dataset": {"file": dataset.name, "digest": file_digest(dataset),
+                    "bytes": dataset.stat().st_size,
+                    "records": n_rows, "unique_compounds": n_unique,
+                    "source": "Delaney (2004), doi:10.1021/ci034243x; "
+                              "DeepChem mirror, MIT licence"},
+        "environment": {"python": platform.python_version(),
+                        "rdkit": rdkit.__version__,
+                        "numpy": np.__version__,
+                        "pandas": pd.__version__,
+                        "scikit-learn": sklearn.__version__},
+        "seeds": SEEDS}
+
+record = manifest(data_path, len(raw), len(compounds))
+for section, body in record.items():
+    print(f"{section}:")
+    for key, value in body.items():
+        print(f"  {key:<18} {value}")
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]
+X[huge] = np.log1p(X[huge].clip(lower=0))
+y = compounds.logS.to_numpy()
+
+def score(seed, kind):
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=seed)
+    if kind == "ridge":
+        est = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 30)))
+    else:
+        est = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                            min_samples_leaf=10, random_state=SEEDS["model"])
+    est.fit(X_tr, y_tr)
+    return root_mean_squared_error(y_te, est.predict(X_te))
+
+seeds = range(25)
+results = pd.DataFrame({"seed": list(seeds),
+                        "ridge": [score(s, "ridge") for s in seeds],
+                        "boosting": [score(s, "boosting") for s in seeds]})
+results["difference"] = results.ridge - results.boosting
+print(results.describe().loc[["mean", "std", "min", "max"]].to_string(
+    float_format="{:.3f}".format))
+
+from scipy.stats import binomtest
+wins = int((results.difference > 0).sum())
+print(f"\nboosting wins on {wins} of {len(results)} splits "
+      f"(sign test p = {binomtest(wins, len(results)).pvalue:.1e})")
+print(f"best single split for boosting: seed {int(results.loc[results.boosting.idxmin(), 'seed'])} "
+      f"({results.boosting.min():.3f})")
+print(f"worst single split for boosting: seed {int(results.loc[results.boosting.idxmax(), 'seed'])} "
+      f"({results.boosting.max():.3f})")
+X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2,
+                                          random_state=SEEDS["split"])
+final = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                      min_samples_leaf=10,
+                                      random_state=SEEDS["model"]).fit(X_tr, y_tr)
+
+dossier = {
+  "1. defined endpoint":
+    "Aqueous solubility, log S (mol/L), 20-25 C, measured by the methods compiled "
+    "in Delaney (2004). Duplicate records merged by InChIKey using the median.",
+  "2. unambiguous algorithm":
+    f"Histogram gradient boosting, {X.shape[1]} RDKit 2D descriptors, "
+    "learning_rate 0.06, max_depth 6, min_samples_leaf 10; descriptors with "
+    "|value| > 1e6 log1p-transformed. Seeds and library versions in the manifest.",
+  "3. defined domain":
+    "Nearest-training Tanimoto (Morgan r=2, 2048 bits) >= 0.35 on fingerprints, "
+    "plus descriptor-space monitoring (Chapters 16 and 22). Outside it, "
+    "predictions are reported as ranking information only.",
+  "4a. goodness of fit":
+    f"training RMSE {root_mean_squared_error(y_tr, final.predict(X_tr)):.3f}",
+  "4b. robustness":
+    "seed-to-seed test RMSE 0.529-0.700 over 25 splits (section above); "
+    "y-randomisation z = 41.5 (Chapter 19)",
+  "4c. predictivity":
+    f"held-out test RMSE {root_mean_squared_error(y_te, final.predict(X_te)):.3f}, "
+    "90% conformal interval +/- 1.19 log units (Chapter 22)",
+  "5. mechanistic interpretation":
+    "SHAP attribution dominated by MolLogP, molecular weight and aromatic ring "
+    "count (Chapter 20), consistent with the general solubility equation: "
+    "lipophilicity and crystal-lattice-related bulk oppose dissolution.",
+}
+for principle, text in dossier.items():
+    print(f"{principle}\n    {text}\n")
+ALERTS = {
+    "aromatic nitro":    "[c][$([NX3](=O)=O),$([NX3+](=O)[O-])]",
+    "N-nitroso":         "[NX3][NX2]=[OX1]",
+    "aromatic azo":      "[c][NX2]=[NX2][c]",
+    "primary aromatic amine": "[NX3;H2;!$(NC=O);!$(NS)][c]",
+    "epoxide":           "[OX2r3]1[#6r3][#6r3]1",
+    "alkyl halide":      "[CX4;!$(C(F)(F)F)][Cl,Br,I]",
+    "Michael acceptor":  "[CX3]=[CX3][CX3](=[OX1])[#6,#8,#7]",
+    "aliphatic aldehyde": "[CX3H1](=O)[CX4]",
+}
+patterns = {k: Chem.MolFromSmarts(v) for k, v in ALERTS.items()}
+assert all(p is not None for p in patterns.values())
+
+def structural_alerts(mol):
+    return [name for name, patt in patterns.items() if mol.HasSubstructMatch(patt)]
+
+compounds["alerts"] = [structural_alerts(m) for m in compounds.mol]
+counts = pd.Series([a for alerts in compounds.alerts for a in alerts]).value_counts()
+print(counts.to_string())
+print(f"\n{(compounds.alerts.str.len() > 0).sum()} of {len(compounds)} compounds "
+      f"({(compounds.alerts.str.len() > 0).mean():.0%}) carry at least one alert")
+print(f"{(compounds.alerts.str.len() > 1).sum()} carry more than one")
+def ich_m7_class(expert_positive, statistical_positive, has_relevant_training_data=True):
+    """Illustrative implementation of the ICH M7 combination logic.
+    NOT a validated system: the alert list and the statistical call are teaching
+    examples. Real submissions require qualified software and expert review."""
+    if not has_relevant_training_data:
+        return ("out of domain",
+                "neither method is applicable; expert review or testing required")
+    if expert_positive and statistical_positive:
+        return ("Class 3 — treat as mutagenic",
+                "both methodologies positive; control to the TTC or test")
+    if expert_positive or statistical_positive:
+        return ("conflicting",
+                "one positive, one negative; expert review decides, with a "
+                "documented rationale either way")
+    return ("Class 5 — treat as non-mutagenic",
+            "both methodologies negative; no further action under ICH M7")
+
+for expert, stat, domain in [(True, True, True), (True, False, True),
+                             (False, True, True), (False, False, True),
+                             (False, False, False)]:
+    verdict, note = ich_m7_class(expert, stat, domain)
+    print(f"expert {str(expert):<5} statistical {str(stat):<5} in-domain {str(domain):<5}"
+          f" -> {verdict}\n      {note}")
+prof = pd.DataFrame({
+    "MolWt": [Descriptors.MolWt(m) for m in compounds.mol],
+    "MolLogP": [Descriptors.MolLogP(m) for m in compounds.mol],
+    "rings": [rdMolDescriptors.CalcNumRings(m) for m in compounds.mol],
+    "sp3": [Descriptors.FractionCSP3(m) for m in compounds.mol],
+    "stereocentres": [rdMolDescriptors.CalcNumAtomStereoCenters(
+        Chem.AddHs(m)) for m in compounds.mol],
+    "heteroatoms": [Descriptors.NumHeteroatoms(m) for m in compounds.mol]})
+elements = pd.Series([a.GetSymbol() for m in compounds.mol for a in m.GetAtoms()]).value_counts()
+
+print(prof.describe().loc[["mean", "50%", "max"]].to_string(float_format="{:.2f}".format))
+print(f"\nelements present: {', '.join(f'{e}({n})' for e, n in elements.items())}")
+print(f"\ncompounds with MolWt > 500:     {(prof.MolWt > 500).mean():.1%}")
+print(f"compounds with no stereocentre: {(prof.stereocentres == 0).mean():.1%}")
+print(f"compounds with no ring:         {(prof.rings == 0).mean():.1%}")
+print(f"compounds with FractionCSP3 > 0.5: {(prof.sp3 > 0.5).mean():.1%}")
+
+amide = Chem.MolFromSmarts("[NX3][CX3](=[OX1])[#6]")
+print(f"\npeptide-like (3+ amide bonds): "
+      f"{sum(len(m.GetSubstructMatches(amide)) >= 3 for m in compounds.mol)}")
+print(f"macrocyclic (a ring of 12+ atoms): "
+      f"{sum(any(len(r) >= 12 for r in m.GetRingInfo().AtomRings()) for m in compounds.mol)}")
+print("heaviest compounds: " + ", ".join(
+    compounds.loc[prof.nlargest(5, "MolWt").index, "name"]
+             .str.split("(").str[0].str.strip()))
+provenance = {
+  "upstream measurement": "Delaney, J. S., J. Chem. Inf. Comput. Sci. 44:1000-1005 "
+                          "(2004), doi:10.1021/ci034243x — compiled literature values",
+  "file obtained from":   "DeepChem dataset mirror (MIT licence)",
+  "retrieved":            "23 December 2026",
+  "digest":               file_digest(data_path),
+  "processing":           "InChIKey deduplication (median of repeats); "
+                          "no records excluded",
+  "redistribution":       "permitted under the MIT licence of the mirror; "
+                          "attribution to Delaney (2004) required by convention",
+  "derived artefacts":    "descriptors and model weights derived here inherit "
+                          "these terms",
+}
+for key, value in provenance.items():
+    print(f"{key:<22} {value}")
+```
+
+**★ 1. A manifest that records the code as well as the data.**
+
+```python
+def git_state():
+    """What commit produced this run, and can it be reproduced from that commit?"""
+    try:
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "status", "--porcelain"], capture_output=True,
+                                    text=True, check=True).stdout.strip())
+    except Exception as error:
+        return {"commit": None, "dirty": None,
+                "note": f"not a git checkout: {type(error).__name__}"}
+    return {"commit": sha, "dirty": dirty,
+            "note": ("UNCOMMITTED CHANGES - this run is not reproducible from the commit"
+                     if dirty else "clean")}
+
+record = manifest(data_path, len(raw), len(compounds))
+record["code"] = git_state()
+record["run"] = {"started_utc": datetime.datetime.now(datetime.timezone.utc)
+                 .isoformat(timespec="seconds")}
+Path("results").mkdir(exist_ok=True)
+Path("results/manifest.json").write_text(json.dumps(record, indent=2))
+print(json.dumps(record, indent=2))
+```
+
+```
+{
+  "dataset": {
+    "file": "esol_delaney.csv",
+    "digest": "sha256:8c06a76f0...",
+    "bytes": 96699,
+    "records": 1128,
+    "unique_compounds": 1117,
+    "source": "Delaney (2004), doi:10.1021/ci034243x; DeepChem mirror, MIT licence"
+  },
+  "environment": {
+    "python": "3.13.18",
+    "rdkit": "2026.09.3",
+    "numpy": "2.5.3",
+    "pandas": "3.0.5",
+    "scikit-learn": "1.10.0"
+  },
+  "seeds": {"split": 42, "model": 0, "cv_shuffle": 0, "bootstrap": 23},
+  "code": {
+    "commit": "b838afecb6c9a0228aa9d41c35c5336408029625",
+    "dirty": false,
+    "note": "clean"
+  },
+  "run": {"started_utc": "2026-12-23T08:47:57+00:00"}
+}
+```
+
+The commit hash and timestamp above are of course the values from the run that produced this transcript; they differ on every run, which is the point of recording them. The digest is abbreviated here and written in full to the file.
+
+**What should happen when the repository has uncommitted changes** is the real question, and there are three defensible answers for three different situations.
+
+**During exploration: record and continue.** The manifest says `"dirty": true` with an explicit note, and the run proceeds. A warning that stops you from working is a warning that gets commented out, and exploratory runs genuinely do happen on modified trees. What matters is that the resulting numbers are *labelled* as not reproducible, so they cannot later be mistaken for results.
+
+**For anything that will be published: refuse.** A single line — `if record["code"]["dirty"]: raise RuntimeError(...)` — in the script that generates the figures and tables for a paper, behind a `--release` flag. The cost of the refusal is one commit; the cost of not refusing is a figure nobody can regenerate, which is the most common reproducibility failure in computational chemistry and the hardest to repair after the fact.
+
+**Never: silently commit, or record the hash without the dirty flag.** Recording `"commit": "b838afe"` on a modified tree is worse than recording nothing, because it is a false claim that a reader cannot detect. The dirty flag is what makes the hash meaningful.
+
+Two refinements are worth the three extra lines. Record `git diff` as a patch alongside the manifest when the tree is dirty, which makes even an unreproducible run recoverable. And record the *data* digest, as the chapter already does, rather than relying on the commit — data files are often outside the repository or tracked by a pointer, and a clean commit says nothing about whether the CSV on disk is the one the commit expects.
+
+**★★ 2. Test fraction and the seed lottery.**
+
+```python
+def score_fraction(seed, kind, fraction):
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=fraction, random_state=seed)
+    estimator = (make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 30)))
+                 if kind == "ridge"
+                 else HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                                    min_samples_leaf=10,
+                                                    random_state=SEEDS["model"]))
+    estimator.fit(X_tr, y_tr)
+    return root_mean_squared_error(y_te, estimator.predict(X_te))
+
+for fraction in (0.1, 0.2, 0.4):
+    table = pd.DataFrame({
+        "ridge": [score_fraction(s, "ridge", fraction) for s in range(25)],
+        "boosting": [score_fraction(s, "boosting", fraction) for s in range(25)]})
+    table["difference"] = table.ridge - table.boosting
+    wins = int((table.difference > 0).sum())
+    print(f"  test fraction {fraction:.0%} (n_test={int(fraction * len(X))}): "
+          f"boosting mean {table.boosting.mean():.3f} sd {table.boosting.std():.3f} "
+          f"range {table.boosting.min():.3f}-{table.boosting.max():.3f}; "
+          f"ridge sd {table.ridge.std():.3f}; "
+          f"boosting wins {wins}/25 (p={binomtest(wins, 25).pvalue:.1e})")
+```
+
+```
+  test fraction 10% (n_test=111): boosting mean 0.613 sd 0.075 range 0.481-0.748; ridge sd 0.071; boosting wins 20/25 (p=4.1e-03)
+  test fraction 20% (n_test=223): boosting mean 0.614 sd 0.047 range 0.529-0.700; ridge sd 0.046; boosting wins 23/25 (p=1.9e-05)
+  test fraction 40% (n_test=446): boosting mean 0.650 sd 0.033 range 0.582-0.717; ridge sd 0.033; boosting wins 25/25 (p=6.0e-08)
+```
+
+The spread falls almost exactly as √n predicts: standard deviations of 0.075, 0.047 and 0.033 for test sets of 111, 223 and 446, where the ratios 0.075/0.047 = 1.60 and 0.047/0.033 = 1.42 sit close to √2 = 1.41. At 10 % the lottery is worth **0.27 log units** between the luckiest and unluckiest seed, which is half the model's own RMSE.
+
+Three things in that table matter for how results should be reported.
+
+**A small test set buys a better-looking number.** Mean RMSE rises from 0.613 at a 10 % split to 0.650 at 40 %, because a larger test set means a smaller training set and a worse model. So the temptation runs in the unhelpful direction: reporting a 10 % holdout gives both a lower expected error *and* a wider range to pick a seed from. Both effects favour the author and neither favours the reader.
+
+**The comparison between models gets *more* certain as the test set grows**, even though each individual number gets worse: boosting wins 20, 23 and then 25 of 25 splits, with the sign-test p-value falling from 4×10⁻³ to 6×10⁻⁸. The two models' errors are highly correlated across splits, so the *difference* is estimated far more precisely than either score — which is why paired comparisons across many splits, as the chapter's experiment does, are the right way to compare methods, and a single split is the wrong way whatever its size.
+
+**Therefore: report the distribution, not a split.** For a dataset of a thousand compounds, the defensible report is repeated splits — twenty-five takes about a minute here — with the mean, the standard deviation and the range, and a paired test for any model comparison. If a single split must be quoted, the seed belongs in the manifest and the standard deviation across seeds belongs next to the number, because without it the reader cannot tell a real 0.03 improvement from a lucky one. On datasets below a few hundred compounds, nested cross-validation (Chapter 16) replaces the holdout entirely; a 10 % holdout of 200 compounds is twenty molecules and settles nothing.
+
+**★★ 3. Three further structural alerts.**
+
+```python
+NEW_ALERTS = {
+    "aromatic N-oxide": "[$([n+][O-]),$([nX3](=O))]",
+    "acyl halide":      "[CX3](=[OX1])[F,Cl,Br,I]",
+    "quinone":          "O=C1[#6]=,:[#6]C(=O)[#6]=,:[#6]1"}
+controls = {
+    "aromatic N-oxide": [("pyridine N-oxide", "[O-][n+]1ccccc1", True),
+                         ("pyridine", "c1ccncc1", False),
+                         ("trimethylamine N-oxide", "C[N+](C)(C)[O-]", False)],
+    "acyl halide": [("benzoyl chloride", "O=C(Cl)c1ccccc1", True),
+                    ("acetyl fluoride", "CC(F)=O", True),
+                    ("benzamide", "NC(=O)c1ccccc1", False),
+                    ("chlorobenzene", "Clc1ccccc1", False),
+                    ("methyl benzoate", "COC(=O)c1ccccc1", False)],
+    "quinone": [("1,4-benzoquinone", "O=C1C=CC(=O)C=C1", True),
+                ("1,2-benzoquinone", "O=C1C=CC=CC1=O", False),
+                ("1,4-naphthoquinone", "O=C1C=CC(=O)c2ccccc21", True),
+                ("hydroquinone", "Oc1ccc(O)cc1", False),
+                ("cyclohexane-1,4-dione", "O=C1CCC(=O)CC1", False)]}
+for name, smarts in NEW_ALERTS.items():
+    pattern = Chem.MolFromSmarts(smarts)
+    print(f"  {name}  SMARTS {smarts}")
+    for label, smiles, expected in controls[name]:
+        hit = Chem.MolFromSmiles(smiles).HasSubstructMatch(pattern)
+        print(f"     {label:<24} {'match ' if hit else 'no    '} "
+              f"expected {'match' if expected else 'no   '} "
+              f"{'OK' if hit == expected else '<-- MISMATCH'}")
+
+combined = {**ALERTS, **NEW_ALERTS}
+patterns_all = {k: Chem.MolFromSmarts(v) for k, v in combined.items()}
+counts_all = pd.Series([k for m in compounds.mol for k, p in patterns_all.items()
+                        if m.HasSubstructMatch(p)]).value_counts()
+print(counts_all.to_string())
+flagged_any = [any(m.HasSubstructMatch(p) for p in patterns_all.values()) for m in compounds.mol]
+print(f"  {sum(flagged_any)} of {len(compounds)} compounds ({np.mean(flagged_any):.0%}) carry "
+      f"at least one alert (the chapter's eight alerts flagged "
+      f"{(compounds.alerts.str.len() > 0).sum()})")
+```
+
+```
+  aromatic N-oxide  SMARTS [$([n+][O-]),$([nX3](=O))]
+     pyridine N-oxide         match  expected match OK
+     pyridine                 no     expected no    OK
+     trimethylamine N-oxide   no     expected no    OK
+  acyl halide  SMARTS [CX3](=[OX1])[F,Cl,Br,I]
+     benzoyl chloride         match  expected match OK
+     acetyl fluoride          match  expected match OK
+     benzamide                no     expected no    OK
+     chlorobenzene            no     expected no    OK
+     methyl benzoate          no     expected no    OK
+  quinone  SMARTS O=C1[#6]=,:[#6]C(=O)[#6]=,:[#6]1
+     1,4-benzoquinone         match  expected match OK
+     1,2-benzoquinone         no     expected no    OK
+     1,4-naphthoquinone       match  expected match OK
+     hydroquinone             no     expected no    OK
+     cyclohexane-1,4-dione    no     expected no    OK
+alkyl halide              90
+Michael acceptor          58
+aromatic nitro            51
+primary aromatic amine    42
+aliphatic aldehyde         7
+quinone                    4
+epoxide                    3
+aromatic azo               1
+aromatic N-oxide           1
+  244 of 1117 compounds (22%) carry at least one alert (the chapter's eight alerts flagged 243)
+```
+
+All thirteen controls behave, including the three designed to miss narrowly: **trimethylamine N-oxide** is an N-oxide but not an *aromatic* one, and the lowercase `n` excludes it; **methyl benzoate** and **benzamide** are carbonyls with a heteroatom leaving group that is not a halide; **chlorobenzene** has the halide but no carbonyl; **cyclohexane-1,4-dione** has the two carbonyls but no ring unsaturation between them.
+
+The mechanism of each, one sentence apiece:
+
+- **Aromatic N-oxide** — the N–O bond is a latent oxidant and a metabolic liability: reduction back to the amine, or oxygen transfer, can generate reactive intermediates, and several aromatic N-oxides are direct-acting mutagens in bacterial assays.
+- **Acyl halide** — an exceptionally electrophilic carbonyl that acylates protein and nucleic-acid nucleophiles on contact, which is why no acyl halide survives contact with water long enough to be a drug and why its presence in a screening file usually indicates a structure-handling error rather than a real compound.
+- **Quinone** — a redox-cycling Michael acceptor: it accepts thiols at the ring carbons and shuttles between quinone and semiquinone, generating reactive oxygen species, which makes quinones both genuine pharmacophores (anthracyclines) and the single most common cause of false positives in high-throughput screening.
+
+Two notes on the counts. The quinone pattern deliberately matches only the 1,4 (para) arrangement: `1,2`-benzoquinone needs its own SMARTS, and omitting it is a stated limitation rather than an oversight — the ortho-quinone is caught here by the chapter's existing Michael-acceptor alert instead, which is why the combined flag count rises by only one compound (243 → 244) while the new alerts match five. And the aromatic N-oxide fires on exactly **one** compound in a dataset of 1117, which is the honest argument for keeping alert catalogues short: an alert that never fires costs nothing to run and nothing to maintain, but it also provides no evidence that it was ever tested on real data, which is precisely why the positive and negative controls above are not optional.
+
+**★★ 4. A model card for the Chapter 22 model.**
+
+```python
+MODEL_CARD = """# Model card: aqueous solubility (log S), ESOL-trained gradient boosting
+
+**Endpoint.** Intrinsic aqueous solubility of the neutral species at 25 degrees C,
+reported as log S with S in mol/L. Not a pH-dependent or formulation solubility.
+
+**Data.** Delaney (2004) ESOL compilation, doi:10.1021/ci034243x, retrieved from the
+DeepChem mirror (MIT licence) on 23 December 2026; sha256 recorded in results/manifest.json.
+1128 records, 1117 unique compounds after merging by InChIKey. Agrochemicals, small
+industrial organics and a minority of drugs; median molecular weight 182 Da.
+
+**Algorithm.** `HistGradientBoostingRegressor` (learning_rate 0.06, max_depth 6,
+min_samples_leaf 10, seed 0) on 199 RDKit 2D descriptors, constant and non-finite columns
+removed and extreme columns log1p-transformed. 670 compounds fitted, 224 held back for
+conformal calibration, 223 for testing. No hyper-parameter search was run on the test set.
+
+**Performance.** Held-out RMSE 0.61 log units; 90 percent split-conformal interval
++/- 1.19 log units with 92.9 percent measured coverage. Under a scaffold-disjoint split the
+RMSE rises by about 37 percent (Chapter 19). The label noise of the dataset cannot be
+estimated from it: only 11 compounds carry a repeated measurement and those are probably
+duplicate records rather than independent remeasurements (Chapter 18).
+
+**Domain.** Neutral organic molecules of 100-500 Da built from C, H, N, O, F, Cl, Br, I, S
+and P. A compound is in domain when its leverage over eight physicochemical descriptors is
+below 0.027 and its nearest-training Tanimoto (ECFP4, 2048 bits) is above 0.30. Against
+fifty small-molecule drugs approved since 2015, 74 percent fall outside that similarity
+floor; the model should not be used on modern drug-sized chemistry without local
+recalibration.
+
+**Known gaps.** (1) Crystalline solids with high lattice energies are systematically
+over-predicted: the descriptor table carries no melting-point or packing term, and the five
+largest test errors are all of this kind (Chapter 20). (2) Salts, inorganics, organometallics
+and permanently charged species are out of scope entirely. (3) Sugars, polyols and long-chain
+alkanes sit at the edges of the training distribution and are flagged by leverage.
+(4) Lipophilicity drift is invisible to the fingerprint domain check (Chapter 22).
+
+**Intended use.** Ranking and triage: ordering candidate compounds by expected solubility,
+flagging likely problem compounds for early measurement, and prioritising which compounds to
+measure. Always with the conformal interval attached.
+
+**Explicitly not for.** This model must not be used to set a formulation concentration, to
+decide a dose, to replace a measured solubility in a regulatory submission, or to claim a
+compound is soluble enough to progress. A 90 percent interval 2.4 log units wide spans a
+250-fold concentration range: that is a ranking tool, not a measurement.
+"""
+Path("results").mkdir(exist_ok=True)
+Path("results/model_card.md").write_text(MODEL_CARD)
+print(f"written: {len(MODEL_CARD.split(chr(10)))} lines, "
+      f"{len(MODEL_CARD.split())} words, {len(MODEL_CARD)} characters")
+print(MODEL_CARD[:400] + "...")
+```
+
+```
+written: 48 lines, 439 words, 2946 characters
+...
+```
+
+Three choices in that card are worth defending, because they are the ones most often left out.
+
+**The negative statement is specific and quantified.** "Not for regulatory use" is boilerplate that no reader acts on; "a 90 % interval 2.4 log units wide spans a 250-fold concentration range" is a fact that stops a formulation scientist from using the number. A negative statement earns its place only when it names the decision it forbids and gives the reason in the units of that decision.
+
+**The performance section reports the number the model will actually achieve, not the best one available.** The random-split RMSE of 0.61 is accompanied by the scaffold-split penalty and by the admission that the label noise is unknown. Both make the model look worse and both are necessary: a reader who takes 0.61 as the deployment error will be wrong by a third on new chemotypes.
+
+**The domain section is executable.** It states the leverage threshold, the fingerprint and the similarity floor as numbers a user can compute, rather than describing the chemical space in words. A domain statement that cannot be evaluated by code is a statement that will not be evaluated.
+
+What the card deliberately does *not* contain: feature importances, SHAP plots or any claim about mechanism. Chapter 20's Exercise 6 showed that single-descriptor importances on a correlated table are not stable enough to publish, and a model card is the wrong place to make scientific claims — it is where a user finds out whether this model may be pointed at their compound.
+
+**★★★ 5. Quantifying the coverage gap.**
+
+```python
+recent = pd.read_csv(find_data("recent_drugs_chembl.csv"))
+recent["mol"] = [Chem.MolFromSmiles(s) for s in recent.smiles]
+recent = recent[recent.mol.notna()].reset_index(drop=True)
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+train_fps = [generator.GetFingerprint(m) for m in compounds.mol]
+recent["nearest"] = [max(DataStructs.BulkTanimotoSimilarity(generator.GetFingerprint(m),
+                                                            train_fps)) for m in recent.mol]
+recent["MolWt"] = [Descriptors.MolWt(m) for m in recent.mol]
+print(f"  {len(recent)} drugs, approval years "
+      f"{recent.first_approval.min()}-{recent.first_approval.max()}")
+print(f"  nearest-training Tanimoto: median {recent.nearest.median():.2f}, "
+      f"mean {recent.nearest.mean():.2f}, min {recent.nearest.min():.2f}, "
+      f"max {recent.nearest.max():.2f}")
+for threshold in (0.3, 0.35, 0.4, 0.5):
+    print(f"    below {threshold}: {int((recent.nearest < threshold).sum())} of {len(recent)} "
+          f"({(recent.nearest < threshold).mean():.0%})")
+print(f"  median molecular weight: training "
+      f"{np.median([Descriptors.MolWt(m) for m in compounds.mol]):.0f}, "
+      f"recent approvals {recent.MolWt.median():.0f} (max {recent.MolWt.max():.0f})")
+print("  five most out-of-domain:")
+for _, row in recent.nsmallest(5, "nearest").iterrows():
+    print(f"    {row['name'][:28]:<28} {row.first_approval}  Tanimoto {row.nearest:.2f}  "
+          f"MW {row.MolWt:.0f}")
+print("  five most familiar:")
+for _, row in recent.nlargest(5, "nearest").iterrows():
+    print(f"    {row['name'][:28]:<28} {row.first_approval}  Tanimoto {row.nearest:.2f}  "
+          f"MW {row.MolWt:.0f}")
+```
+
+```
+  50 drugs, approval years 2015-2024
+  nearest-training Tanimoto: median 0.22, mean 0.27, min 0.15, max 1.00
+    below 0.3: 37 of 50 (74%)
+    below 0.35: 43 of 50 (86%)
+    below 0.4: 45 of 50 (90%)
+    below 0.5: 46 of 50 (92%)
+  median molecular weight: training 182, recent approvals 432 (max 1179)
+  five most out-of-domain:
+    Ceftobiprole Medocaril Free  2024  Tanimoto 0.15  MW 691
+    Avibactam Sodium             2015  Tanimoto 0.16  MW 287
+    Avibactam                    2015  Tanimoto 0.16  MW 265
+    Alectinib Hydrochloride      2015  Tanimoto 0.16  MW 519
+    Avatrombopag Maleate         2018  Tanimoto 0.16  MW 766
+  five most familiar:
+    Benznidazole                 2017  Tanimoto 1.00  MW 260
+    Clascoterone                 2020  Tanimoto 0.60  MW 403
+    Brexanolone                  2019  Tanimoto 0.59  MW 319
+    Calcium Gluconate            2017  Tanimoto 0.52  MW 430
+    Abametapir                   2020  Tanimoto 0.41  MW 184
+```
+
+**Seventy-four per cent of recent approvals fall below the 0.30 similarity floor this book has used throughout, and ninety per cent fall below 0.40.** The median nearest-training Tanimoto is 0.22 and the median molecular weight is 432 Da against the training set's 182. This is not a marginal gap; the training set and modern approved chemistry barely overlap.
+
+Three details sharpen the result rather than soften it. The single compound at Tanimoto 1.00, **benznidazole**, is *in* the training set — ChEMBL records a 2017 first approval for a 1970s antiparasitic, so the list's "approved since 2015" criterion is approximate at its edges, and the honest report says so rather than quietly dropping the row. **Avibactam** appears twice, as the free acid and the sodium salt, and **alectinib** likewise as free base and hydrochloride; salt forms inflate the count without adding chemistry, and a careful analysis would deduplicate by parent InChIKey first. And the most-familiar list is itself instructive: clascoterone and brexanolone are steroids, a class ESOL contains, and calcium gluconate is a polyol — the recent approvals that look familiar are the ones that happen to be old chemistry.
+
+The paragraph a methods section should contain:
+
+> The training set (Delaney 2004, 1117 unique compounds, median molecular weight 182 Da)
+> was compared with fifty small-molecule drugs with a ChEMBL first-approval year of 2015 or
+> later (ChEMBL web API, retrieved 23 December 2026; CC BY-SA 3.0). Nearest-neighbour
+> Tanimoto similarity to the training set (Morgan radius 2, 2048 bits) has a median of 0.22,
+> and 74 % of these compounds fall below the 0.30 similarity floor used as this model's
+> applicability-domain criterion, 90 % below 0.40. Reported accuracy therefore applies to
+> chemistry resembling the training distribution and not to contemporary drug-sized
+> molecules; predictions for the latter should be treated as out of domain and are reported
+> with the domain flag rather than with the interval. The comparison set includes two
+> salt/parent pairs and one pre-2015 molecule whose ChEMBL approval record is recent, which
+> were retained rather than filtered so that the count is reproducible from the stated query.
+
+The last sentence of that paragraph is the one that distinguishes a provenance statement from a claim: it says what is imperfect about the comparison set and leaves the reader able to redo it differently.
+
+**★★★ 6. A dual-use assessment.**
+
+The model assessed here is the **solubility model of Chapters 13 to 22** — the most mundane model in the book, chosen deliberately, because dual-use assessment is usually performed only on models whose misuse is obvious, which is exactly the set of models for which the assessment is least informative.
+
+**What the inverted model optimises for.** Inverting a solubility predictor means searching chemical space for molecules whose predicted log S is extreme. Both directions have a misuse reading. Maximising solubility of a lipophilic toxicant would increase its mobility in groundwater and its systemic availability after ingestion; minimising solubility of a water-soluble one would increase its persistence and its tendency to accumulate in sediment and fat. Coupled to the generative machinery of Chapter 25, the objective "high predicted toxicity, low predicted aqueous solubility, high predicted membrane permeability" is a persistent-bioaccumulative-toxic design objective, and it is expressible in about ten lines against the models this book builds.
+
+**Is that capability already public?** Yes, comprehensively, and the honest assessment has to say so clearly rather than use the fact as an excuse. Aqueous solubility prediction has been public since the general solubility equation of the 1980s; log P estimation is in every chemistry package; EPI Suite, distributed free by the US Environmental Protection Agency, predicts solubility, persistence and bioaccumulation together, and was built for exactly the PBT assessment described above. The chemistry of persistence — halogenation, fluorination, aromatic stability, absence of hydrolysable bonds — is textbook material, and the compounds of greatest concern were designed decades before any of these models existed. Nothing in this book's solubility model lowers a barrier that EPI Suite, a QSAR textbook and a semester of physical organic chemistry do not already lower further.
+
+**What would I withhold if I published this?** On this assessment: **nothing**, and the reasoning matters more than the conclusion. The model is trained on a public dataset, uses public descriptors and a public algorithm, reproduces a capability distributed free by a regulator for environmental protection, and is weaker than the tools already available — its own model card says it cannot size a formulation. Withholding the weights of a model whose training data and code are public is security theatre: anyone with the capability to misuse it can retrain it in an afternoon, while the people inconvenienced are students and reviewers.
+
+What I would withhold, in a different project, follows from the same reasoning rather than from a different standard. **Weights trained on proprietary toxicity data that is not otherwise public** — there the model is the only route to the capability, and the data's absence from the public record is what gives the weights their value, for both uses. **Optimised generative pipelines pointed at a harmful objective**, where the contribution is not the predictor but the search procedure and its tuning; publishing the predictor and describing the search in prose, without the configured pipeline, preserves the science and removes the turnkey artefact. And **any model whose intended use is screening for the properties that make a compound a weapon rather than a medicine** — high acute toxicity by inhalation, volatility paired with persistence — where no amount of "it is already public" argument should be accepted without evidence that it is.
+
+**Conclusion.** Publish the solubility model in full, with the model card, the manifest and the domain analysis of Exercise 5, and state in the paper that the dual-use assessment was performed and what it found. The value of writing an assessment for a model as harmless as this one is that it establishes the *form* of the argument — capability, availability, marginal uplift, specific withholding — so that the assessment for a model that does warrant restriction is a document the field already knows how to read. An assessment written only when the answer is "restrict" is an assessment nobody can calibrate.
+
