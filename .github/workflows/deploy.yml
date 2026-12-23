@@ -1,0 +1,40 @@
+name: Build and deploy the book
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Draw the cover and logo
+        run: python tools/make_art.py
+      - name: Convert chapter sources to notebooks
+        run: python tools/build_book.py
+      - name: Build the website
+        run: jupyter-book build book
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: book/_build/html
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

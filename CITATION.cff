@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use this book, please cite it as below."
+type: software
+title: "Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery"
+abstract: >-
+  An open, interactive Jupyter Book on cheminformatics and molecular machine
+  learning: molecular representation and chemical data, RDKit and featurisation,
+  descriptors, fingerprints and chemical space, QSAR/QSPR modelling, modern
+  machine learning and rigorous validation, applied screening and ADMET,
+  reliability, reproducibility and ethics, and current research.
+authors:
+  - family-names: "Sk"
+    given-names: "Bahadur"
+    orcid: "https://orcid.org/0000-0002-7098-5429"
+    affiliation: "Koneru Lakshmaiah Education Foundation (Deemed to be University), Green Fields, Vaddeswaram, Guntur District, Andhra Pradesh 522302, India"
+version: "0.1"
+date-released: "2026-12-23"
+license: CC-BY-4.0
+repository-code: "https://github.com/bahadursk/ChemML"
+url: "https://bahadursk.github.io/ChemML/"
+keywords:
+  - cheminformatics
+  - machine learning
+  - QSAR
+  - RDKit
+  - molecular descriptors
+  - drug discovery
+  - jupyter book
+# Zenodo mints the DOI on the first GitHub release; paste the concept DOI here afterwards.

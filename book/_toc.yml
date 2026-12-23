@@ -1,0 +1,55 @@
+format: jb-book
+root: intro
+parts:
+  - caption: Start Here
+    chapters:
+      - file: front/preface
+      - file: front/how_to_use
+      - file: front/setup
+  - caption: "Module 1 · Molecular Representation and Chemical Data"
+    chapters:
+      - file: m1_representation/01_molecules_as_text
+      - file: m1_representation/02_identifiers_smarts
+      - file: m1_representation/03_file_formats
+      - file: m1_representation/04_databases_standardisation
+  - caption: "Module 2 · Cheminformatics Toolkits and Molecular Featurisation"
+    chapters:
+      - file: m2_toolkits/05_rdkit_fundamentals
+      - file: m2_toolkits/06_descriptors_conformers
+      - file: m2_toolkits/07_substructure_reactions
+      - file: m2_toolkits/08_featurisation_pipelines
+  - caption: "Module 3 · Descriptors, Fingerprints and Chemical Space"
+    chapters:
+      - file: m3_chemical_space/09_descriptor_families
+      - file: m3_chemical_space/10_druglikeness_filters
+      - file: m3_chemical_space/11_fingerprints_similarity
+      - file: m3_chemical_space/12_clustering_maps
+  - caption: "Module 4 · QSAR and QSPR Modelling"
+    chapters:
+      - file: m4_qsar/13_first_qsar
+      - file: m4_qsar/14_feature_selection_linear
+      - file: m4_qsar/15_nonlinear_ensembles
+      - file: m4_qsar/16_validation_domain
+  - caption: "Module 5 · Modern ML and Validation for Molecules"
+    chapters:
+      - file: m5_modern_ml/17_graph_models
+      - file: m5_modern_ml/18_when_deep_helps
+      - file: m5_modern_ml/19_rigorous_validation
+      - file: m5_modern_ml/20_metrics_interpretability
+  - caption: "Module 6 · Applied Cheminformatics, Reliability and Ethics"
+    chapters:
+      - file: m6_applied/21_virtual_screening
+      - file: m6_applied/22_admet_reliability
+      - file: m6_applied/23_reproducibility_ethics
+  - caption: "Module 7 · Research Frontiers"
+    chapters:
+      - file: m7_frontiers/24_foundation_models
+      - file: m7_frontiers/25_generative_active_learning
+      - file: m7_frontiers/26_open_science
+  - caption: Appendices
+    chapters:
+      - file: appendices/A1_solutions
+      - file: appendices/A2_datasets
+      - file: appendices/A3_cheatsheets
+      - file: appendices/A4_glossary
+      - file: appendices/A5_references

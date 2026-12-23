@@ -1,0 +1,8 @@
+book/_build/
+build_out/
+__pycache__/
+.ipynb_checkpoints/
+.jupyter_cache/
+*.pdf
+kdp/
+.venv/

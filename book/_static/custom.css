@@ -1,0 +1,31 @@
+/* Molecules into Models - colour theme
+   ocean blue, coral, sage and plum; deliberately distinct from any other book. */
+:root {
+  --mim-ocean: #0b5d8a;
+  --mim-coral: #ef6a4c;
+  --mim-sage:  #5a9e6f;
+  --mim-plum:  #7a3b6e;
+  --mim-ink:   #10212b;
+}
+h1 { color: var(--mim-ocean); }
+h2 { color: var(--mim-plum); }
+
+/* reader tracks */
+.admonition.track-1 { border-color: var(--mim-ocean); }
+.admonition.track-1 > .admonition-title { background: #e3f0f7; }
+.admonition.track-2 { border-color: var(--mim-coral); }
+.admonition.track-2 > .admonition-title { background: #fdece7; }
+.admonition.track-3 { border-color: var(--mim-plum); }
+.admonition.track-3 > .admonition-title { background: #f4e9f1; }
+
+/* recurring boxes */
+.admonition.chem-note { border-color: var(--mim-sage); }
+.admonition.chem-note > .admonition-title { background: #e8f3ec; }
+.admonition.ml-corner { border-color: var(--mim-ocean); }
+.admonition.ml-corner > .admonition-title { background: #e3f0f7; }
+.admonition.data-note { border-color: var(--mim-coral); }
+.admonition.data-note > .admonition-title { background: #fdece7; }
+html[data-theme="dark"] .admonition > .admonition-title { background: #22303a !important; }
+
+/* tables of molecules get room to breathe */
+div.cell_output table { font-size: 0.92em; }

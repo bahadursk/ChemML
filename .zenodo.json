@@ -1,0 +1,17 @@
+{
+  "title": "Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery",
+  "upload_type": "publication",
+  "publication_type": "book",
+  "description": "An open, interactive Jupyter Book on cheminformatics and molecular machine learning, from molecular representation and RDKit featurisation through descriptors, fingerprints and chemical space to QSAR/QSPR modelling, modern machine learning, rigorous validation, applied virtual screening and ADMET, reliability and ethics, and current research. Every chapter is a runnable notebook.",
+  "creators": [
+    {
+      "name": "Sk, Bahadur",
+      "orcid": "0000-0002-7098-5429",
+      "affiliation": "Koneru Lakshmaiah Education Foundation (Deemed to be University), Vaddeswaram, Andhra Pradesh, India"
+    }
+  ],
+  "license": "cc-by-4.0",
+  "access_right": "open",
+  "language": "eng",
+  "keywords": ["cheminformatics", "machine learning", "QSAR", "RDKit", "molecular descriptors", "drug discovery", "jupyter book", "open educational resource"]
+}

@@ -1,0 +1,15 @@
+jupyter-book>=1.0,<2
+jupytext
+nbclient
+rdkit
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+seaborn
+plotly
+umap-learn
+shap
+py3Dmol
+ipykernel
