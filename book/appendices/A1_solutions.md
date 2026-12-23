@@ -4297,3 +4297,336 @@ A note on the overall fit: recomputing the published equation with RDKit descrip
 
 **The case where the data is not sufficient.** This exercise worked only because the ESOL paper publishes a closed-form equation *and* its dataset is in open circulation. The common case is the opposite. A typical QSAR paper reports an R², a list of descriptor names, and a model class — often a random forest or a neural network, for which there are no coefficients to check at all — and either no dataset or a dataset behind a supplementary-information wall as a PDF table. For such a paper the check cannot be attempted: you cannot recompute descriptors without structures, and you cannot bootstrap coefficients that do not exist. What you *can* do, and should, is ask for the compound table as a machine-readable file with SMILES and measured values. If it does not arrive, the paper's numbers are an assertion rather than a result, and the only honest way to use the model is to refit your own on your own data and compare.
 
+
+## Chapter 15 · Nonlinear Models and Ensembles
+
+**Setup.** The same 199-descriptor matrix, split and folds as Chapter 14.
+
+```python
+import warnings
+from pathlib import Path
+from time import perf_counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors
+from scipy.stats import loguniform, wilcoxon
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import RidgeCV
+from sklearn.metrics import r2_score, root_mean_squared_error
+from sklearn.model_selection import (KFold, RandomizedSearchCV, cross_val_predict,
+                                     cross_val_score, train_test_split)
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVR
+from sklearn.tree import DecisionTreeRegressor
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+merged = (raw.groupby("inchikey")
+             .agg(name=("name", "first"), smiles=("smiles", "first"),
+                  logS=("logS", "median")).reset_index())
+merged["mol"] = [Chem.MolFromSmiles(s) for s in merged.smiles]
+
+names = [n for n, _ in Descriptors.descList]
+all_desc = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                         for m in merged.mol], columns=names)
+all_desc = all_desc.drop(columns=all_desc.columns[
+    ~np.isfinite(all_desc.to_numpy()).all(axis=0)])
+all_desc = all_desc.drop(columns=all_desc.columns[all_desc.std() == 0])
+huge = all_desc.columns[all_desc.abs().max() > 1e6]
+all_desc[huge] = np.log1p(all_desc[huge].clip(lower=0))
+
+y = merged.logS.to_numpy()
+X_train, X_test, y_train, y_test = train_test_split(all_desc, y, test_size=0.2,
+                                                    random_state=42)
+folds = KFold(5, shuffle=True, random_state=0)
+print(f"{all_desc.shape[1]} descriptors, train {X_train.shape}")
+```
+
+**★ 1. One tree, with and without a depth limit.**
+
+```python
+for depth in (None, 4, 8):
+    tree = DecisionTreeRegressor(max_depth=depth, random_state=0)
+    cv = -cross_val_score(tree, X_train, y_train, cv=folds,
+                          scoring="neg_root_mean_squared_error")
+    tree.fit(X_train, y_train)
+    print(f"  max_depth={str(depth):<5}: train RMSE "
+          f"{root_mean_squared_error(y_train, tree.predict(X_train)):.3f}, "
+          f"CV RMSE {cv.mean():.3f} (sd {cv.std():.3f}), "
+          f"{tree.get_n_leaves()} leaves")
+```
+
+```
+  max_depth=None : train RMSE 0.000, CV RMSE 0.946 (sd 0.081), 865 leaves
+  max_depth=4    : train RMSE 0.781, CV RMSE 0.939 (sd 0.063), 16 leaves
+  max_depth=8    : train RMSE 0.349, CV RMSE 0.922 (sd 0.049), 195 leaves
+```
+
+**The sentence.** An unlimited tree grows until every leaf holds a single compound — 865 leaves for 893 training compounds — so it reproduces the training labels exactly (RMSE 0.000) while learning nothing that generalises, and its cross-validated error of 0.946 is the result.
+
+Limiting the depth to 4 changes both numbers in the expected directions: the training error rises from 0.000 to 0.781 and the cross-validated error falls, but only from 0.946 to **0.939**. That is a 0.007 improvement against a fold-to-fold standard deviation of 0.063 — no improvement at all.
+
+The honest conclusion is the one the exercise is really about: **pruning does not rescue a single tree.** A depth of 8 does slightly better (0.922) and the whole range 0.92 to 0.95 is worse than ridge on the same data (0.707) and much worse than the forest (0.673). A tree partitions the descriptor space into axis-parallel boxes and predicts a constant in each; for a smooth physical property like solubility, which depends on cLogP roughly linearly over four log units, that is the wrong functional form, and no depth setting makes it the right one.
+
+What a tree is good for is being averaged. The random forest's 0.673 comes from 400 of these poor models, each overfitted in a different direction, and the averaging cancels the overfitting while keeping the flexibility. The right reading of the 0.000 training error is not "this model is broken" but "this model has the variance we are about to average away".
+
+**★ 2. Nine descriptors instead of 199.**
+
+```python
+nine = ["MolLogP", "MolWt", "TPSA", "NumRotatableBonds", "NumHDonors",
+        "NumHAcceptors", "RingCount", "FractionCSP3"]
+nine = [c for c in nine if c in X_train.columns]
+aromatic = pd.Series([sum(a.GetIsAromatic() for a in m.GetAtoms())
+                      / max(m.GetNumHeavyAtoms(), 1) for m in merged.mol],
+                     index=merged.index, name="AromaticProportion")
+X_nine = pd.concat([all_desc[nine], aromatic], axis=1)
+
+models = {
+    "Ridge": make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 60))),
+    "k-nearest neighbours": make_pipeline(StandardScaler(),
+                                          KNeighborsRegressor(n_neighbors=5)),
+    "Random forest": RandomForestRegressor(n_estimators=400, random_state=0, n_jobs=1),
+    "Gradient boosting": HistGradientBoostingRegressor(random_state=0),
+    "SVR (RBF)": make_pipeline(StandardScaler(), SVR(C=10, gamma="scale", epsilon=0.1)),
+}
+for label, estimator in models.items():
+    full = -cross_val_score(estimator, X_train, y_train, cv=folds,
+                            scoring="neg_root_mean_squared_error").mean()
+    small = -cross_val_score(estimator, X_nine.loc[X_train.index], y_train, cv=folds,
+                             scoring="neg_root_mean_squared_error").mean()
+    print(f"  {label:<22} all 199 {full:.3f}   nine {small:.3f}   "
+          f"change {small - full:+.3f}")
+```
+
+```
+  Ridge                  all 199 0.707   nine 0.978   change +0.271
+  k-nearest neighbours   all 199 0.961   nine 0.807   change -0.155
+  Random forest          all 199 0.673   nine 0.713   change +0.041
+  Gradient boosting      all 199 0.651   nine 0.710   change +0.060
+  SVR (RBF)              all 199 0.689   nine 0.695   change +0.007
+```
+
+**Ridge loses most**, by a wide margin: 0.271 log units, more than four times the next largest loss.
+
+That is the opposite of what the question seems to invite, and the reason is illuminating. Ridge is the model best able to *exploit* 190 extra weakly informative, heavily correlated columns, because a penalised linear combination of many noisy measurements of the same quantity is a less noisy measurement of that quantity — averaging, in effect. Strip the 190 away and ridge has nothing to average; its nine-descriptor score of 0.978 is essentially Chapter 13's linear model again (0.977).
+
+The tree ensembles lose little (0.041 and 0.060), because a tree uses one descriptor per split and the extra 190 mostly offer alternative, highly correlated ways to make the same cut. The SVR loses almost nothing (0.007): an RBF kernel on standardised features is dominated by the leading directions of the data, which the nine descriptors already span.
+
+**k-nearest neighbours *gains* 0.155 by losing 190 descriptors**, which is the most interesting number in the table. In 199 dimensions, Euclidean distances between standardised points concentrate — every compound is roughly equidistant from every other — so the "five nearest neighbours" are barely nearer than anyone else, and the method breaks down. In 9 dimensions the neighbourhood means something. This is the curse of dimensionality, visible in one line, and it is why Chapter 11 reaches for Tanimoto on fingerprints rather than Euclidean distance on descriptors when similarity is the question.
+
+So where does each model's advantage come from? Boosting's and the forest's advantage over ridge is **mostly nonlinearity, not features** — at nine descriptors they still lead ridge by 0.27. Ridge's respectable full-matrix score is **mostly features, not model** — it needs the redundancy. And k-NN's problem is neither: it is geometry.
+
+**★★ 3. Out-of-bag error against the number of trees.**
+
+```python
+previous, timings = None, []
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", UserWarning)   # 10 trees leaves some rows unbagged
+    for n_trees in (10, 25, 50, 100, 200, 400, 700, 1000):
+        start = perf_counter()
+        forest = RandomForestRegressor(n_estimators=n_trees, oob_score=True,
+                                       random_state=0, n_jobs=1).fit(X_train, y_train)
+        elapsed = perf_counter() - start
+        oob = root_mean_squared_error(y_train, forest.oob_prediction_)
+        timings.append((n_trees, oob, elapsed))
+        change = f"  change {oob - previous:+.4f}" if previous else ""
+        print(f"  {n_trees:>5} trees: OOB RMSE {oob:.3f}  fit {elapsed:5.1f}s{change}")
+        previous = oob
+
+fig, ax = plt.subplots(figsize=(6.8, 4.2))
+ax.semilogx([t[0] for t in timings], [t[1] for t in timings], marker="o",
+            color=OCEAN, lw=2)
+ax.set(xlabel="trees in the forest", ylabel="out-of-bag RMSE")
+twin = ax.twinx()
+twin.semilogx([t[0] for t in timings], [t[2] for t in timings], marker="s",
+              color=CORAL, lw=2)
+twin.set_ylabel("fitting time (s)", color=CORAL)
+plt.tight_layout()
+```
+
+```
+     10 trees: OOB RMSE 0.920  fit   0.4s
+     25 trees: OOB RMSE 0.707  fit   0.8s  change -0.2127
+     50 trees: OOB RMSE 0.683  fit   1.6s  change -0.0247
+    100 trees: OOB RMSE 0.666  fit   3.0s  change -0.0171
+    200 trees: OOB RMSE 0.666  fit   6.0s  change +0.0000
+    400 trees: OOB RMSE 0.667  fit  11.9s  change +0.0019
+    700 trees: OOB RMSE 0.667  fit  22.2s  change -0.0007
+   1000 trees: OOB RMSE 0.665  fit  29.7s  change -0.0018
+```
+
+**It stops improving at about 100 trees.** Going from 10 to 100 buys 0.254 log units; going from 100 to 1000 buys 0.001, and the curve is not even monotonic — 200 and 400 trees are marginally *worse* than 100, which is sampling noise in the out-of-bag estimate rather than a real effect.
+
+Against that, fitting time is almost exactly linear in the number of trees: 3 s at 100 and 30 s at 1000 on this machine, a tenfold cost for a 0.15 % improvement. The chapter's default of 400 trees costs four times a 100-tree forest and is indistinguishable from it. (The absolute times depend on the machine; the linearity does not.)
+
+The shape is what ensemble theory predicts. Averaging *T* independent models reduces the variance of the average by a factor of *T*, so the gain from each additional tree falls as 1/*T*, and the residual error floor is set by the trees' shared bias, which averaging cannot touch. In practice that gives a sharp elbow: nearly all of the benefit arrives in the first few dozen trees.
+
+Two practical notes. The OOB estimate at 10 trees is unreliable and scikit-learn warns about it, because with only 10 bootstrap samples some training rows are in every bag and get no out-of-bag prediction at all — the 0.920 figure should be read as "bad" rather than as a measurement. And OOB error is free, whereas 5-fold cross-validation costs five refits; for a forest, OOB is the right tool for exactly this kind of sweep.
+
+**★★ 4. The same search twice.**
+
+```python
+GRID = {"max_depth": [None, 3, 5, 8],
+        "learning_rate": loguniform(0.01, 0.4),
+        "max_iter": [150, 300, 600],
+        "min_samples_leaf": [5, 10, 20, 40],
+        "l2_regularization": loguniform(1e-4, 1.0)}
+
+searches = []
+for seed in (0, 1):
+    search = RandomizedSearchCV(
+        HistGradientBoostingRegressor(random_state=0), GRID, n_iter=30, cv=folds,
+        scoring="neg_root_mean_squared_error", random_state=seed, n_jobs=1
+    ).fit(X_train, y_train)
+    searches.append(search)
+    print(f"  search seed {seed}: best CV {-search.best_score_:.3f}, "
+          f"test {root_mean_squared_error(y_test, search.predict(X_test)):.3f}")
+    print("    ", {k: (round(v, 4) if isinstance(v, float) else v)
+                   for k, v in search.best_params_.items()})
+
+first = pd.DataFrame(searches[0].cv_results_)
+print(f"  spread of the 30 settings in search 0: "
+      f"{-first.mean_test_score.max():.3f} to {-first.mean_test_score.min():.3f}")
+print(f"  settings in search 0 that beat search 1's best: "
+      f"{int((-first.mean_test_score < -searches[1].best_score_).sum())}")
+```
+
+```
+  search seed 0: best CV 0.622, test 0.546
+     {'l2_regularization': 0.0003, 'learning_rate': 0.0574, 'max_depth': 5, 'max_iter': 600, 'min_samples_leaf': 40}
+  search seed 1: best CV 0.626, test 0.568
+     {'l2_regularization': 0.0047, 'learning_rate': 0.1426, 'max_depth': 8, 'max_iter': 300, 'min_samples_leaf': 40}
+  spread of the 30 settings in search 0: 0.622 to 0.789
+  settings in search 0 that beat search 1's best: 2
+```
+
+The two searches reach **CV scores of 0.622 and 0.626** — a difference of 0.004, which is nothing — from **completely different settings**. The learning rate differs by a factor of 2.5 (0.057 against 0.143), the depth by 5 against 8, and the iteration count by 600 against 300. Only `min_samples_leaf` agrees, at 40 in both.
+
+That combination is the signature of a **flat optimum with a compensating structure**. A small learning rate with many iterations and a shallower tree does the same work as a larger learning rate with fewer iterations and a deeper tree: both end up fitting a similar total amount of structure. The search is not finding "the best settings"; it is finding one of many equivalent points on a plateau.
+
+Two further observations sharpen the conclusion. Across the 30 settings of one search, scores run from 0.622 to 0.789 — so the *range* of the search is 0.167, forty times the difference between the two winners, which means the search is doing real work even though its winner is arbitrary. And only **2 of search 0's 30 settings** beat search 1's best, so the plateau is narrow in parameter space even if it is flat in score: a randomly chosen setting is usually much worse, and the search is worth running.
+
+**The obvious conclusion about reporting a single best setting:** don't. Report the settings you used, so the work can be reproduced, but do not present them as discovered optima or reason about them physically ("the model prefers shallow trees, which suggests the structure–property relationship is simple" — a sentence this experiment refutes). Where the settings matter, report the top five and their scores, so a reader can see the plateau. And note that the test scores, 0.546 and 0.568, differ by 0.022 — more than five times the CV difference — which is a reminder that the single test number is the noisiest quantity in the whole procedure.
+
+**★★★ 5. A model of the error.**
+
+```python
+tuned = HistGradientBoostingRegressor(random_state=0, **searches[0].best_params_)
+out_of_fold = cross_val_predict(tuned, X_train, y_train, cv=folds)
+absolute_error = np.abs(out_of_fold - y_train)
+
+error_model = HistGradientBoostingRegressor(random_state=1)
+predicted_error = cross_val_predict(error_model, X_train, absolute_error, cv=folds)
+print(f"  |error|: mean {absolute_error.mean():.3f}, sd {absolute_error.std():.3f}")
+print(f"  error model CV RMSE "
+      f"{-cross_val_score(error_model, X_train, absolute_error, cv=folds, scoring='neg_root_mean_squared_error').mean():.3f}"
+      f" against {absolute_error.std():.3f} for predicting the mean; "
+      f"R2 {r2_score(absolute_error, predicted_error):.3f}")
+print(f"  Spearman(predicted, actual) "
+      f"{pd.Series(predicted_error).corr(pd.Series(absolute_error), method='spearman'):.3f}")
+quartile = pd.qcut(predicted_error, 4, labels=False)
+for k in range(4):
+    print(f"    quartile {k + 1} of predicted error: "
+          f"actual mean |error| {absolute_error[quartile == k].mean():.3f}")
+
+error_model.fit(X_train, absolute_error)
+importance = permutation_importance(error_model, X_train, absolute_error, n_repeats=5,
+                                    random_state=0,
+                                    scoring="neg_root_mean_squared_error")
+print("  descriptors that most predict the error:")
+print(pd.Series(importance.importances_mean, index=X_train.columns)
+      .sort_values(ascending=False).head(6).round(4).to_string())
+```
+
+```
+  |error|: mean 0.454, sd 0.426
+  error model CV RMSE 0.402 against 0.426 for predicting the mean; R2 0.104
+  Spearman(predicted, actual) 0.350
+    quartile 1 of predicted error: actual mean |error| 0.267
+    quartile 2 of predicted error: actual mean |error| 0.380
+    quartile 3 of predicted error: actual mean |error| 0.522
+    quartile 4 of predicted error: actual mean |error| 0.647
+  descriptors that most predict the error:
+Chi4v                0.0792
+Phi                  0.0570
+BalabanJ             0.0454
+MinAbsEStateIndex    0.0448
+Chi3v                0.0341
+MolLogP              0.0287
+```
+
+**It works, weakly but genuinely.** An R² of 0.104 is poor as a regression, but the quartile table is unambiguous and monotonic: compounds in the top quartile of predicted error have a mean absolute error of **0.647** against **0.267** in the bottom quartile, a factor of 2.4, and the rank correlation is 0.350. The model has found real structure in its predecessor's mistakes.
+
+**What the structure is.** The descriptors that predict the error are `Chi4v`, `Phi`, `BalabanJ` and `Chi3v` — all connectivity and flexibility indices — plus `MinAbsEStateIndex` and cLogP. Read together, they describe **molecular complexity and size**: higher-order chi indices grow with branching and ring fusion, `Phi` is a flexibility index, `BalabanJ` summarises the distance matrix. The prediction, in words, is that the boosting model is least reliable on large, complex, highly branched or fused molecules, and most reliable on small simple ones. That matches Chapter 13's error analysis exactly, where the worst-predicted compounds were fused aromatics and polyhydroxylated heterocycles.
+
+**Can a feature fix it?** Partly no, and this is the important part of the answer. The error model is built from *the same 199 descriptors* as the original model. If the error were fully explainable by those descriptors, the original model — a flexible gradient-boosting ensemble with access to all of them — would have used them and the error would not exist. So what the error model is detecting cannot be a missing nonlinearity in the given features; it is a region of descriptor space where the features are *insufficient*, which is a different thing. The complexity indices are acting as a proxy for "this compound is in the sparse, hard part of the space", not as a mechanism.
+
+What would actually fix it is a feature that measures the missing physics — the solid state, as Chapter 13 established, which would need a melting point, a crystal-packing estimate or a lattice-energy calculation, none of which is a 2D descriptor. Failing that, the right use of the error model is not to fix the prediction but to **report it**: a per-compound expected error is exactly the input that Chapter 22's normalised conformal prediction needs to turn a point estimate into an honest interval, and it is a more informative applicability-domain signal than a distance-to-training-set measure because it is calibrated against observed errors.
+
+One caution on method. The absolute errors must come from out-of-fold predictions (`cross_val_predict`), not from the model's fit to its own training data — training residuals of a boosted ensemble are near zero and carry no information about generalisation. Getting that wrong produces an error model that appears to work and predicts nothing.
+
+**★★★ 6. Boosting against ridge, five outer splits.**
+
+```python
+ridge = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 60)))
+boosting = HistGradientBoostingRegressor(random_state=0)
+wins = total = 0
+averages = []
+for seed in (1, 2, 3, 4, 5):
+    repeated = KFold(10, shuffle=True, random_state=seed)
+    a = -cross_val_score(ridge, X_train, y_train, cv=repeated,
+                         scoring="neg_root_mean_squared_error")
+    b = -cross_val_score(boosting, X_train, y_train, cv=repeated,
+                         scoring="neg_root_mean_squared_error")
+    difference = a - b
+    wins += int((difference > 0).sum())
+    total += len(difference)
+    averages.append(difference.mean())
+    print(f"  split seed {seed}: ridge {a.mean():.3f}, boosting {b.mean():.3f}, "
+          f"paired difference {difference.mean():+.3f} +/- {difference.std():.3f}, "
+          f"boosting wins {int((difference > 0).sum())}/10, "
+          f"Wilcoxon p {wilcoxon(difference).pvalue:.4f}")
+print(f"  overall: boosting wins {wins}/{total} folds; "
+      f"mean advantage {np.mean(averages):.3f} "
+      f"(sd across splits {np.std(averages, ddof=1):.3f})")
+```
+
+```
+  split seed 1: ridge 0.692, boosting 0.654, paired difference +0.038 +/- 0.070, boosting wins 7/10, Wilcoxon p 0.2754
+  split seed 2: ridge 0.694, boosting 0.662, paired difference +0.033 +/- 0.118, boosting wins 4/10, Wilcoxon p 0.6953
+  split seed 3: ridge 0.711, boosting 0.641, paired difference +0.071 +/- 0.091, boosting wins 7/10, Wilcoxon p 0.0488
+  split seed 4: ridge 0.704, boosting 0.650, paired difference +0.054 +/- 0.066, boosting wins 8/10, Wilcoxon p 0.0195
+  split seed 5: ridge 0.697, boosting 0.644, paired difference +0.053 +/- 0.085, boosting wins 8/10, Wilcoxon p 0.0488
+  overall: boosting wins 34/50 folds; mean advantage 0.050 (sd across splits 0.015)
+```
+
+Boosting wins **34 of 50 folds**, and its mean advantage is **0.050 ± 0.015** log units across the five splits.
+
+The per-split results are a lesson in their own right. Three of the five splits give a Wilcoxon *p* below 0.05, one gives 0.28 and one gives 0.70 — the same two models, the same data, the same procedure, and *p* ranging from 0.02 to 0.70 depending only on how the ten folds were drawn. Split 2 shows boosting winning just 4 of 10 folds while its mean advantage is still positive (+0.033), because its losses are small and its wins are large; the fold-to-fold standard deviation of 0.118 swamps everything. Any of these five splits, reported alone, would have been a defensible analysis, and they support conclusions ranging from "significantly better" to "no difference".
+
+**The sentence I would put in a paper:**
+
+> Across five independent ten-fold cross-validations, gradient boosting reduced RMSE relative to ridge regression by 0.050 ± 0.015 log units (mean ± standard deviation over the five repeats), winning 34 of 50 folds; the advantage is consistent in sign but is smaller than the fold-to-fold spread within any single cross-validation, so we report it as a modest and reproducible improvement rather than a decisive one.
+
+Three things make that sentence defensible. It reports the *paired* difference, which cancels the fold-to-fold difficulty that dominates the raw scores. It reports a spread over repeats, not within one repeat, because the repeat-to-repeat variation (sd 0.015) is the right error bar for a claim about the models. And it states the comparison with the noise rather than hiding behind a *p*-value, which — as the five *p*-values above show — is the least stable quantity in the table.
+
+For context on magnitude: 0.050 log units is about one eighth of the gap between ridge and the mean-prediction baseline, and roughly a tenth of the ~0.5 log unit cross-laboratory disagreement that Chapter 22 estimates for solubility data. On that scale, the honest summary is that both models are doing about equally well and the choice between them should be made on interpretability, speed or uncertainty estimation rather than on accuracy.
+
