@@ -3956,3 +3956,344 @@ There is a legitimate version of this move. If the decision you are supporting g
 
 The questions I would put to the authors, in order: can you send the training and test sets as a file with SMILES and values; was any part of the reported test set used in feature or hyperparameter selection; and what is the standard deviation of your reported metric across resplits. If the answers to the first two are "no" and "yes", there is nothing to discuss. If the third is unknown, I would treat any difference under 0.1 log units between their model and mine as no difference at all.
 
+
+## Chapter 14 · Feature Selection and Linear Models
+
+**Setup.** The full descriptor matrix, tamed and split as in the chapter.
+
+```python
+import time
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors
+from sklearn.feature_selection import RFECV, SelectKBest, f_regression
+from sklearn.linear_model import LinearRegression, Ridge, RidgeCV
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import KFold, cross_val_score, train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+merged = (raw.groupby("inchikey")
+             .agg(name=("name", "first"), smiles=("smiles", "first"),
+                  logS=("logS", "median")).reset_index())
+merged["mol"] = [Chem.MolFromSmiles(s) for s in merged.smiles]
+
+names = [n for n, _ in Descriptors.descList]
+all_desc = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                         for m in merged.mol], columns=names)
+all_desc = all_desc.drop(columns=all_desc.columns[
+    ~np.isfinite(all_desc.to_numpy()).all(axis=0)])
+all_desc = all_desc.drop(columns=all_desc.columns[all_desc.std() == 0])
+huge = all_desc.columns[all_desc.abs().max() > 1e6]
+all_desc[huge] = np.log1p(all_desc[huge].clip(lower=0))
+
+y = merged.logS.to_numpy()
+X_train, X_test, y_train, y_test = train_test_split(all_desc, y, test_size=0.2,
+                                                    random_state=42)
+folds = KFold(5, shuffle=True, random_state=0)
+rng = np.random.default_rng(0)
+print(f"{all_desc.shape[1]} descriptors, train {X_train.shape}")
+```
+
+**★ 1. A fourth weight synonym.**
+
+```python
+def bootstrap_coefficients(columns, draws=200):
+    rows = []
+    for _ in range(draws):
+        take = rng.choice(len(X_train), len(X_train), replace=True)
+        fitted = make_pipeline(StandardScaler(), LinearRegression()).fit(
+            X_train[columns].iloc[take], y_train[take])
+        rows.append(fitted[-1].coef_)
+    return pd.DataFrame(rows, columns=columns)
+
+three = ["MolLogP", "MolWt", "HeavyAtomMolWt", "ExactMolWt", "TPSA",
+         "NumRotatableBonds", "RingCount", "NumHDonors"]
+four = three[:4] + ["MolMR"] + three[4:]
+
+for label, columns in [("three weight-like columns", three),
+                       ("four weight-like columns", four)]:
+    boot = bootstrap_coefficients(columns)
+    weighty = [c for c in columns if "Wt" in c or c == "MolMR"]
+    flips = 100 * boot[weighty].apply(lambda c: min((c > 0).mean(), (c < 0).mean()))
+    print(f"{label}:")
+    print(pd.DataFrame({"mean": boot[weighty].mean(), "sd": boot[weighty].std(),
+                        "sign flips (%)": flips}).round(2).to_string())
+```
+
+```
+three weight-like columns:
+                 mean     sd  sign flips (%)
+MolWt           21.17  10.38             2.0
+HeavyAtomMolWt  -3.16   0.92             0.0
+ExactMolWt     -18.10   9.87             4.5
+
+four weight-like columns:
+                mean     sd  sign flips (%)
+MolWt           9.07  11.20            20.5
+HeavyAtomMolWt -3.94   1.05             0.0
+ExactMolWt     -4.82  10.89            29.5
+MolMR          -0.67   0.25             0.0
+```
+
+The instability gets worse, and **not in the way the exercise invites you to predict.**
+
+The naïve prediction is that the new column joins the unstable group and takes its share of an unstable coefficient. What actually happens is the opposite: `MolMR` behaves itself, taking a small coefficient (−0.67 ± 0.25) that **never** changes sign, while the *existing* pair gets markedly worse — `MolWt` jumps from 2.0 % sign flips to **20.5 %** and `ExactMolWt` from 4.5 % to **29.5 %**, with their standard deviations rising from 10.4 and 9.9 to 11.2 and 10.9.
+
+Look at the means to see the mechanism. With three weight-like columns the fit puts **+21.17** on `MolWt` and **−18.10** on `ExactMolWt`: two enormous coefficients of opposite sign that almost cancel, on standardised features, for a label that spans four log units. That is a see-saw — the fit cannot tell the two columns apart (they correlate above 0.9999, differing only by isotope averaging) so it is free to put any large equal-and-opposite pair on them. Adding `MolMR` gives the size term a third outlet; the see-saw's amplitude drops to +9.07 and −4.82 and its *direction* becomes unstable, which is what the sign-flip percentages record. Neither configuration is more right than the other, and that is the problem.
+
+Molar refractivity is not quite another weight synonym — it measures polarisability, which correlates strongly with size but is not the same quantity — so it takes a small, stable coefficient of its own rather than joining the see-saw.
+
+The predictable part, which is the useful part, is that **instability concentrates on the most nearly identical columns**. `MolWt` and `ExactMolWt` differ only by isotope averaging and correlate at better than 0.9999, so the fit has essentially no information with which to apportion their coefficients, and that is exactly where the sign flips appear. `HeavyAtomMolWt`, which differs from `MolWt` by the hydrogen mass and so carries a little independent information, never flips sign at all in either configuration. The rule to take away: before reading a coefficient, check how correlated its column is with its neighbours, and if any pair exceeds about 0.99, do not read either coefficient at all.
+
+**★ 2. The ridge path.**
+
+```python
+alphas = np.logspace(-2, 4, 10)
+cv_rmse, coefficient_mass = [], []
+for alpha in alphas:
+    scores = cross_val_score(make_pipeline(StandardScaler(), Ridge(alpha=alpha)),
+                             X_train, y_train, cv=folds,
+                             scoring="neg_root_mean_squared_error")
+    fitted = make_pipeline(StandardScaler(), Ridge(alpha=alpha)).fit(X_train, y_train)
+    cv_rmse.append(-scores.mean())
+    coefficient_mass.append(np.abs(fitted[-1].coef_).sum())
+    print(f"  alpha {alpha:9.3f}: CV RMSE {-scores.mean():.3f} (sd {scores.std():.3f}), "
+          f"sum|coef| {coefficient_mass[-1]:8.2f}, "
+          f"max|coef| {np.abs(fitted[-1].coef_).max():6.2f}")
+
+fig, ax = plt.subplots(figsize=(6.8, 4.4))
+ax.semilogx(alphas, cv_rmse, marker="o", color=OCEAN, lw=2)
+ax.set(xlabel="ridge alpha", ylabel="cross-validated RMSE")
+twin = ax.twinx()
+twin.loglog(alphas, coefficient_mass, marker="s", color=CORAL, lw=2)
+twin.set_ylabel("sum of |coefficients|", color=CORAL)
+ax.set_title("Error has a minimum; coefficient mass does not")
+plt.tight_layout()
+```
+
+```
+  alpha     0.010: CV RMSE 0.763 (sd 0.068), sum|coef|    97.10, max|coef|   5.13
+  alpha     0.046: CV RMSE 0.758 (sd 0.066), sum|coef|    65.94, max|coef|   2.96
+  alpha     0.215: CV RMSE 0.757 (sd 0.065), sum|coef|    44.00, max|coef|   1.44
+  alpha     1.000: CV RMSE 0.747 (sd 0.067), sum|coef|    27.82, max|coef|   0.74
+  alpha     4.642: CV RMSE 0.726 (sd 0.068), sum|coef|    18.67, max|coef|   0.43
+  alpha    21.544: CV RMSE 0.708 (sd 0.063), sum|coef|    13.22, max|coef|   0.27
+  alpha   100.000: CV RMSE 0.707 (sd 0.058), sum|coef|     9.61, max|coef|   0.21
+  alpha   464.159: CV RMSE 0.753 (sd 0.051), sum|coef|     7.08, max|coef|   0.16
+  alpha  2154.435: CV RMSE 0.894 (sd 0.052), sum|coef|     4.95, max|coef|   0.12
+  alpha 10000.000: CV RMSE 1.258 (sd 0.076), sum|coef|     2.77, max|coef|   0.07
+```
+
+**The error curve is U-shaped** with a broad minimum between α = 21 and α = 100 (0.708 and 0.707, indistinguishable). To the left, the penalty is too weak to control 199 correlated columns and the model overfits: at α = 0.01 some coefficient reaches 5.13, which on standardised features means a descriptor claiming to move solubility by five log units per standard deviation. To the right, the penalty crushes every coefficient towards zero and the model underfits: at α = 10,000 the largest coefficient is 0.07 and the RMSE of 1.258 is barely better than predicting from cLogP alone. The minimum is where the two effects balance, and it is *broad* — a factor of five in α changes nothing — which is why a coarse logarithmic grid is the right way to search.
+
+**The coefficient-mass curve is monotonically decreasing**, from 97.1 to 2.8, and it has no minimum at all. It cannot have one: ridge minimises squared error *plus* α times the squared coefficient norm, so increasing α can only shrink the coefficients. The curve is close to a straight line on log–log axes because, for a fixed design matrix, ridge coefficients shrink roughly as 1/(1 + α/λ) in each eigendirection of the feature covariance.
+
+The two curves together are the whole argument for regularisation. Coefficient mass measures how strong a claim the model is making; cross-validated error measures how well that claim predicts. A model can always be made to claim less, and the useful question is how little it can claim while still predicting well. Here the answer is sum|coef| ≈ 9.6 — a tenth of the unregularised model's claim for a *better* score.
+
+A detail worth noting: the fold-to-fold standard deviation also falls with α, from 0.068 to 0.051 at the right end, before rising again. A heavily penalised model is more stable as well as less accurate, which is the bias–variance trade-off made visible in two columns of a table.
+
+**★★ 3. `RFECV` against `SelectKBest`.**
+
+```python
+start = time.perf_counter()
+k_best = make_pipeline(StandardScaler(), SelectKBest(f_regression, k=20),
+                       LinearRegression())
+scores_k = cross_val_score(k_best, X_train, y_train, cv=folds,
+                           scoring="neg_root_mean_squared_error")
+time_k = time.perf_counter() - start
+print(f"  SelectKBest(20): CV RMSE {-scores_k.mean():.3f} "
+      f"(sd {scores_k.std():.3f})  {time_k:.1f}s")
+
+start = time.perf_counter()
+eliminator = RFECV(Ridge(alpha=100), step=5, cv=folds,
+                   scoring="neg_root_mean_squared_error", min_features_to_select=5)
+recursive = make_pipeline(StandardScaler(), eliminator, LinearRegression())
+scores_r = cross_val_score(recursive, X_train, y_train, cv=folds,
+                           scoring="neg_root_mean_squared_error")
+time_r = time.perf_counter() - start
+recursive.fit(X_train, y_train)
+print(f"  RFECV:           CV RMSE {-scores_r.mean():.3f} "
+      f"(sd {scores_r.std():.3f})  {time_r:.1f}s, "
+      f"chose {recursive[1].n_features_} descriptors "
+      f"({time_r / time_k:.0f}x slower)")
+```
+
+```
+  SelectKBest(20): CV RMSE 0.895 (sd 0.038)  0.1s
+  RFECV:           CV RMSE 0.758 (sd 0.125)  10.2s, chose 169 descriptors (172x slower)
+```
+
+RFECV is better (0.758 against 0.895), 172 times slower, and — the result that matters — it chose **169 of the 199 descriptors**. It barely eliminated anything.
+
+That is the honest reading of this comparison, and it is not the one the question sets up. RFECV is not beating `SelectKBest` because recursive elimination is a cleverer selection criterion; it is beating it because `k=20` throws away 179 columns that were collectively worth 0.14 log units. Given the freedom to keep almost everything, RFECV keeps almost everything, and its score (0.758) lands close to the ridge model on all 199 descriptors from Exercise 2 (0.747 at α = 1). The "selection" is doing nothing; the model is doing the work.
+
+Two further observations. RFECV's fold-to-fold standard deviation is **0.125**, more than three times `SelectKBest`'s 0.038 — a selection procedure that is itself cross-validated inside each outer fold chooses a different feature set in each fold, and that variability shows up in the score. And the 172-fold time cost buys a result you could have had for free by not selecting at all.
+
+The conclusion for practice: with 199 descriptors and 893 compounds, feature selection is not where the gains are, because *p* ≪ *n* and ridge handles the collinearity. Selection earns its keep when *p* approaches or exceeds *n* (Chapter 24's 4,610-column matrix), when the cost of measuring a descriptor is real, or when interpretability requires a short list. Choosing it for accuracy on a matrix this shape is a two-orders-of-magnitude slowdown for nothing.
+
+**★★ 4. Leakage against the number of candidates.**
+
+```python
+rng2 = np.random.default_rng(3)
+shuffled = rng2.permutation(y_train)
+results = []
+for n_noise in (50, 200, 2000):
+    noise = pd.DataFrame(rng2.normal(size=(len(X_train), n_noise)),
+                         columns=[f"n{i}" for i in range(n_noise)], index=X_train.index)
+    chosen = noise.columns[SelectKBest(f_regression, k=20)
+                           .fit(noise, shuffled).get_support()]
+    leaky = -cross_val_score(make_pipeline(StandardScaler(), LinearRegression()),
+                             noise[chosen], shuffled, cv=folds,
+                             scoring="neg_root_mean_squared_error").mean()
+    honest = -cross_val_score(
+        make_pipeline(StandardScaler(), SelectKBest(f_regression, k=20),
+                      LinearRegression()),
+        noise, shuffled, cv=folds, scoring="neg_root_mean_squared_error").mean()
+    results.append((n_noise, leaky, honest))
+    print(f"  {n_noise:>4} noise columns: leaky CV RMSE {leaky:.3f}, "
+          f"honest {honest:.3f}, label sd {shuffled.std():.3f}")
+
+fig, ax = plt.subplots(figsize=(6.4, 4.2))
+ax.semilogx([r[0] for r in results], [r[1] for r in results], marker="o",
+            color=CORAL, lw=2, label="select first, then cross-validate")
+ax.semilogx([r[0] for r in results], [r[2] for r in results], marker="s",
+            color=OCEAN, lw=2, label="select inside each fold")
+ax.axhline(shuffled.std(), color="0.6", ls="--", lw=1.2, label="label standard deviation")
+ax.set(xlabel="number of pure-noise candidate columns", ylabel="apparent CV RMSE",
+       title="The target is shuffled; nothing here is predictable")
+ax.legend(frameon=False, fontsize=9)
+plt.tight_layout()
+```
+
+```
+    50 noise columns: leaky CV RMSE 2.066, honest 2.152, label sd 2.073
+   200 noise columns: leaky CV RMSE 2.030, honest 2.209, label sd 2.073
+  2000 noise columns: leaky CV RMSE 1.950, honest 2.234, label sd 2.073
+```
+
+**The two sentences for a colleague.** When you pick the twenty best-correlated columns using the whole target and only *then* cross-validate, the apparent error falls as you offer more candidates — 2.066 at 50 columns, 1.950 at 2,000 — even though every column is random noise and the target has been shuffled, because with more candidates you can find twenty that fit this particular target's quirks more closely. When selection happens inside each fold instead, the apparent error *rises* slightly with more candidates, 2.152 to 2.234, which is the correct behaviour: more noise means more chances to pick a column that fits the training folds and fails on the held-out one.
+
+Two details worth keeping. The leaky curve stays close to the label standard deviation of 2.073 because 5-fold cross-validation still provides partial protection — the model is refitted on each fold, so only the *selection* is leaked, not the coefficients. The effect would be far larger with a single held-out set, or with selection of thousands rather than twenty columns. And at 50 candidates the leak is almost invisible (2.066 against 2.073), which is why this error so often goes unnoticed: it scales with the ratio of candidates to selected features, so a small screen looks fine and a descriptor sweep over thousands of columns does not.
+
+**★★★ 5. Only descriptors a chemist can act on.**
+
+```python
+actionable = ["MolLogP", "NumHDonors", "NumHAcceptors", "RingCount",
+              "NumRotatableBonds", "NumAromaticRings", "MolWt", "fr_halogen"]
+actionable = [c for c in actionable if c in X_train.columns]
+grid = np.logspace(-2, 3, 20)
+
+def ridge_scores(columns):
+    model = make_pipeline(StandardScaler(), RidgeCV(alphas=grid))
+    cv = -cross_val_score(model, X_train[columns], y_train, cv=folds,
+                          scoring="neg_root_mean_squared_error").mean()
+    fitted = model.fit(X_train[columns], y_train)
+    return cv, root_mean_squared_error(y_test, fitted.predict(X_test[columns])), fitted
+
+cv_small, test_small, model_small = ridge_scores(actionable)
+cv_all, test_all, _ = ridge_scores(list(X_train.columns))
+print(f"  actionable ({len(actionable)}): CV {cv_small:.3f}, test {test_small:.3f}")
+print(f"  all ({X_train.shape[1]}):          CV {cv_all:.3f}, test {test_all:.3f}")
+print(pd.Series(model_small[-1].coef_, index=actionable)
+      .sort_values(key=abs, ascending=False).round(3).to_string())
+```
+
+```
+  actionable (8): CV 0.974, test 0.988
+  all (199):          CV 0.707, test 0.679
+MolLogP             -1.347
+MolWt               -0.404
+RingCount           -0.255
+NumHDonors          -0.194
+NumHAcceptors        0.193
+NumAromaticRings    -0.193
+NumRotatableBonds   -0.183
+fr_halogen          -0.038
+```
+
+The restriction costs **0.31 log units** of test RMSE, from 0.679 to 0.988 — a 45 % increase in error for a model with 8 descriptors instead of 199.
+
+**Is it worth it?** For a solubility-driven design decision, yes, and the argument is about what the two models can be *used for* rather than how accurate they are.
+
+The actionable model's coefficients map directly onto moves a chemist can make. Reduce cLogP by one standard deviation and gain 1.35 log units of solubility; remove a ring and gain 0.26; add a hydrogen-bond acceptor and gain 0.19. Those are design instructions. The 199-descriptor model's leading coefficients are on `MaxAbsEStateIndex`, `SPS`, `MinPartialCharge` and `NumValenceElectrons` — quantities with no synthetic handle. A chemist cannot decide to lower a molecule's minimum partial charge; they can only make a different molecule and recompute.
+
+The honest counter-argument is that neither model's coefficients should be read as causal, for the reason Exercise 1 demonstrated: `NumHDonors` comes out *negative* here (−0.194), which says that adding a hydrogen-bond donor makes a compound less soluble. That is chemically wrong, and it is wrong because donors correlate with features in this dataset that reduce solubility more than donation increases it — carboxylic acids on large aromatic scaffolds, and polyhydroxylated crystalline solids of the kind Chapter 13's error analysis found. A design rule read off this coefficient would be harmful.
+
+So the defensible position is: **use the small model to rank design options and the large model to predict**. Fit the actionable model for the conversation with the chemistry team, state its error honestly as ~1 log unit, and check every design rule it suggests against the sign a physical argument predicts; where the two disagree, as with the donor term, trust the physics and treat the coefficient as an artefact of the dataset. Use the full model when the question is "what number do we expect for this specific compound", and pair it with an applicability-domain check and an interval.
+
+One number makes the trade-off concrete: cLogP alone reaches 1.23 (Chapter 13's baseline), the eight actionable descriptors 0.99, and all 199 descriptors 0.68. Most of what an interpretable model can achieve is achieved by the first descriptor, and most of what the remaining 191 add is unusable for design.
+
+**★★★ 6. A published equation, bootstrapped.**
+
+The published model is Delaney's own ESOL equation, which this dataset comes from. It is a four-descriptor linear model and the paper reports the coefficients, so this is a case where the check *can* be run — unlike most of the literature, as discussed below.
+
+```python
+aromatic_proportion = np.array([sum(a.GetIsAromatic() for a in m.GetAtoms())
+                                / max(m.GetNumHeavyAtoms(), 1) for m in merged.mol])
+features = pd.DataFrame({
+    "clogP": [Descriptors.MolLogP(m) for m in merged.mol],
+    "MW": [Descriptors.MolWt(m) for m in merged.mol],
+    "RB": [Descriptors.NumRotatableBonds(m) for m in merged.mol],
+    "AP": aromatic_proportion})
+published = {"clogP": -0.63, "MW": -0.0062, "RB": 0.066, "AP": -0.74}
+
+reproduced = (0.16 + features["clogP"] * published["clogP"]
+              + features["MW"] * published["MW"]
+              + features["RB"] * published["RB"]
+              + features["AP"] * published["AP"])
+print(f"  the published equation, recomputed on all {len(merged)} compounds: "
+      f"RMSE {root_mean_squared_error(y, reproduced):.3f}")
+
+train_features = features.loc[X_train.index]
+rows = []
+for _ in range(500):
+    take = rng.choice(len(train_features), len(train_features), replace=True)
+    rows.append(LinearRegression().fit(train_features.iloc[take],
+                                       y_train[take]).coef_)
+boot = pd.DataFrame(rows, columns=features.columns)
+print("  refitted on the 893 training compounds, 500 bootstrap resamples:")
+for column in features.columns:
+    agreement = 100 * (np.sign(boot[column]) == np.sign(published[column])).mean()
+    print(f"    {column:<6} published {published[column]:+8.4f}  "
+          f"refit {boot[column].mean():+8.4f} +/- {boot[column].std():.4f}  "
+          f"sign agrees in {agreement:5.1f}% of resamples")
+```
+
+```
+  the published equation, recomputed on all 1117 compounds: RMSE 1.101
+  refitted on the 893 training compounds, 500 bootstrap resamples:
+    clogP  published  -0.6300  refit  -0.7615 +/- 0.0320  sign agrees in 100.0% of resamples
+    MW     published  -0.0062  refit  -0.0061 +/- 0.0005  sign agrees in 100.0% of resamples
+    RB     published  +0.0660  refit  +0.0032 +/- 0.0183  sign agrees in  55.8% of resamples
+    AP     published  -0.7400  refit  -0.3990 +/- 0.1139  sign agrees in 100.0% of resamples
+```
+
+**Three of the four signs survive; one does not.**
+
+The two leading terms replicate well. cLogP's coefficient refits to −0.762 against a published −0.630 — the same sign in every one of 500 resamples, and the magnitude is 20 % larger, which is within what one expects when the descriptor implementation differs (Delaney used a different cLogP calculator from RDKit's Crippen implementation). Molecular weight refits to −0.0061 against −0.0062, which is as close an agreement as this kind of check ever produces. Aromatic proportion keeps its sign in 100 % of resamples but shrinks by nearly half, from −0.74 to −0.399, a real disagreement in magnitude though not in direction.
+
+**The rotatable-bond term does not survive.** Published as +0.066, it refits to +0.0032 ± 0.0183 — a mean nearly six times smaller than its own standard deviation, and its sign agrees with the paper's in **55.8 %** of resamples, which is a coin flip. On this data, with these descriptor implementations, the rotatable-bond contribution to ESOL is indistinguishable from zero, and the positive sign the paper reports is not supported. It is also the term with the least physical justification of the four: it is a flexibility proxy standing in for the entropy of fusion, and Chapter 13's error analysis found that the solid state is precisely what these descriptors fail to capture.
+
+A note on the overall fit: recomputing the published equation with RDKit descriptors gives an RMSE of 1.101 across all 1,117 compounds, against the 0.96 that the dataset's own stored ESOL column achieves. The gap is the difference between Delaney's descriptor calculators and RDKit's. That is worth stating plainly, because it means **a published equation is not reproducible from its coefficients alone** — it is reproducible from its coefficients plus the exact software that computed its inputs, and papers almost never name the version.
+
+**The case where the data is not sufficient.** This exercise worked only because the ESOL paper publishes a closed-form equation *and* its dataset is in open circulation. The common case is the opposite. A typical QSAR paper reports an R², a list of descriptor names, and a model class — often a random forest or a neural network, for which there are no coefficients to check at all — and either no dataset or a dataset behind a supplementary-information wall as a PDF table. For such a paper the check cannot be attempted: you cannot recompute descriptors without structures, and you cannot bootstrap coefficients that do not exist. What you *can* do, and should, is ask for the compound table as a machine-readable file with SMILES and measured values. If it does not arrive, the paper's numbers are an assertion rather than a result, and the only honest way to use the model is to refit your own on your own data and compare.
+
