@@ -2347,13 +2347,13 @@ Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in best[1:]],
 
 ```
 largest cLogP gap at matched weight: 2.49
-  O=C(NCCN1CCOCC1)C1CC1                    MW 198.27  cLogP -0.16  TPSA 44.8
+  O=C(NCCN1CCOCC1)C1CC1                    MW 198.27  cLogP -0.16  TPSA 41.6
   O=C(Nc1ccccc1)c1cccnc1                   MW 198.22  cLogP +2.33  TPSA 42.0
 ```
 
 Two molecules whose weights differ by 0.05 Da and whose predicted partition coefficients differ by 2.49 log units — a factor of 300 in octanol–water partitioning.
 
-The chemistry is straightforward once drawn. The first is a cyclopropanecarboxamide with a morpholinoethyl tail: an sp³ ring, an ether oxygen and a basic tertiary amine, all of which hydrate well. The second is nicotinanilide, two aromatic rings joined by an amide, with flat, polarisable, poorly hydrated π surfaces. Both have almost the same TPSA (44.8 against 42.0), which is the instructive part — **TPSA and cLogP are not substitutes for each other**. TPSA counts polar surface; cLogP is a sum over atom types in which an aromatic carbon and an sp³ carbon carry very different contributions. Matching one says nothing about the other.
+The chemistry is straightforward once drawn. The first is a cyclopropanecarboxamide with a morpholinoethyl tail: an sp³ ring, an ether oxygen and a basic tertiary amine, all of which hydrate well. The second is nicotinanilide, two aromatic rings joined by an amide, with flat, polarisable, poorly hydrated π surfaces. Both have almost the same TPSA (41.6 against 42.0), which is the instructive part — **TPSA and cLogP are not substitutes for each other**. TPSA counts polar surface; cLogP is a sum over atom types in which an aromatic carbon and an sp³ carbon carry very different contributions. Matching one says nothing about the other.
 
 This also explains why "molecular weight" is a nearly worthless axis for grouping compounds, and why Chapter 10's filters use weight only as a crude bound rather than as a similarity measure.
 
@@ -2409,7 +2409,7 @@ MolLogP           -0.30             -0.77  -0.50    3.59      inf      0.0
 TPSA               0.88              0.30  20.31   69.56     3.42      0.0
 NumRotatableBonds  0.38             -0.19   1.00    6.00     6.00      0.0
 BertzCT           -0.04             -0.97  78.60  564.22     7.18      0.0
-NumAromaticRings   0.00             -0.68   2.00     0.00      inf     21.0
+NumAromaticRings   0.00             -0.68   0.00    2.00      inf     21.0
 ```
 
 The honest answer is that **not one of the six justifies a log transform in this library**, and the table says so column by column.
