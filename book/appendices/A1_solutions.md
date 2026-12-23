@@ -6039,3 +6039,403 @@ What the numbers support is narrower than the conclusion, and in a specific way.
 
 The claim actually made — a high-throughput *screening* tool for inhibitor *identification* — is a claim about compounds that are not in that space, since the point of screening is to find chemotypes you do not already have. The evidence needed for it is exactly what the three chapters around this one measure: a scaffold-disjoint or cluster-disjoint evaluation, where whole chemotypes are held out, with the drop reported rather than the better number; an applicability-domain statement saying which fraction of a screening library falls inside the training distribution at all, together with the error inside and outside it; and, ideally, a prospective result — compounds the model nominated, synthesised and assayed afterwards. On the evidence of this chapter's Exercise 1 a scaffold split should cost roughly 30 % of the reported accuracy, and on the evidence of Exercise 3 a genuinely absent chemical class costs more and adds a systematic bias. None of that makes the published model a bad one. It makes the published number an interpolation number, and screening a question about extrapolation.
 
+
+## Chapter 20 · Metrics, Calibration and Interpretability
+
+**Setup.** The chapter's model, test predictions and rare-class classifier.
+
+```python
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import shap
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, rdFingerprintGenerator
+from scipy.stats import kendalltau, spearmanr
+from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import (brier_score_loss, mean_absolute_error, r2_score,
+                             roc_auc_score, root_mean_squared_error)
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"),
+                     logS=("logS", "median")).reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]
+X[huge] = np.log1p(X[huge].clip(lower=0))
+y = compounds.logS.to_numpy()
+X_train, X_test, y_train, y_test, rows_train, rows_test = train_test_split(
+    X, y, compounds.index, test_size=0.2, random_state=42)
+model = HistGradientBoostingRegressor(random_state=0, max_iter=400).fit(X_train, y_train)
+prediction = model.predict(X_test)
+
+labels = (y < -6).astype(int)
+test_labels = labels[rows_test]
+classifier = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(
+    X_train, labels[rows_train])
+probability = classifier.predict_proba(X_test)[:, 1]
+print(f"RMSE {root_mean_squared_error(y_test, prediction):.3f}; "
+      f"rare positives {test_labels.sum()}/{len(test_labels)}")
+```
+
+**★ 1. Truth plus matched noise.**
+
+```python
+def metrics(y_true, y_pred):
+    return {"RMSE": root_mean_squared_error(y_true, y_pred),
+            "MAE": mean_absolute_error(y_true, y_pred),
+            "R2": r2_score(y_true, y_pred),
+            "Spearman": spearmanr(y_true, y_pred).statistic,
+            "Kendall": kendalltau(y_true, y_pred).statistic,
+            "max error": np.max(np.abs(y_true - y_pred))}
+
+rmse = root_mean_squared_error(y_test, prediction)
+draw = y_test + np.random.default_rng(3).normal(scale=rmse, size=len(y_test))
+noisy = y_test + (draw - y_test) * rmse / root_mean_squared_error(y_test, draw)  # exact match
+print(pd.DataFrame({"the model": metrics(y_test, prediction),
+                    "truth + matched noise": metrics(y_test, noisy)}).T.round(3).to_string())
+print(f"  bias: model {np.mean(prediction - y_test):+.3f}, "
+      f"noise variant {np.mean(noisy - y_test):+.3f}")
+print(f"  slope of prediction on truth: model {np.polyfit(y_test, prediction, 1)[0]:.3f}, "
+      f"noise variant {np.polyfit(y_test, noisy, 1)[0]:.3f}")
+print(f"  spread of predictions: truth {y_test.std():.3f}, model {prediction.std():.3f}, "
+      f"noisy {noisy.std():.3f}")
+```
+
+```
+                        RMSE    MAE     R2  Spearman  Kendall  max error
+the model              0.543  0.400  0.938     0.961    0.844      2.603
+truth + matched noise  0.543  0.425  0.938     0.963    0.840      1.770
+  bias: model -0.016, noise variant +0.014
+  slope of prediction on truth: model 0.936, noise variant 0.981
+  spread of predictions: truth 2.176, model 2.105, noisy 2.202
+```
+
+Matching the RMSE matches almost everything: R² is identical to three decimals (0.938), Spearman and Kendall agree to within 0.004, bias is negligible in both. **Five of the six metrics cannot tell a real model from truth-plus-noise.** They are not measuring modelling skill; they are measuring the size of the residuals, and the residuals were constructed to be the same size.
+
+Two columns do separate them, and both are about the *shape* of the error rather than its magnitude. The model's maximum error is 2.603 against 1.770 — Gaussian noise of this scale essentially never produces a 2.6-log miss, while a model does, because its failures are structural (Exercise 4 names them) rather than random. And the model's MAE is *lower*, 0.400 against 0.425, at the same RMSE: the model is more accurate on most compounds and much worse on a few, which is exactly what an RMSE-to-MAE ratio of 1.36 against 1.28 encodes.
+
+The regression slope says the third thing. The model's predictions regress towards the mean (slope 0.936, prediction spread 2.105 against the truth's 2.176) where the noise variant does not (0.981, 2.202). Shrinkage towards the mean is the fingerprint of a model that is genuinely uncertain and hedging; added noise has no reason to shrink.
+
+So the practical rule: **a single error metric cannot distinguish a model that has learned something from a measurement that is noisy**, and if someone reports only RMSE and R² you cannot tell which you have been given. Report the maximum error, the RMSE/MAE ratio and the slope alongside, and the three of them describe the error's shape.
+
+**★ 2. Random enrichment at the top 1 %.**
+
+```python
+k = max(1, int(0.01 * len(test_labels)))
+rng = np.random.default_rng(0)
+random_enrichment = np.array([
+    (test_labels[rng.permutation(len(test_labels))[:k]].sum() / k) / test_labels.mean()
+    for _ in range(100)])
+order = np.argsort(-probability)
+model_enrichment = (test_labels[order[:k]].sum() / k) / test_labels.mean()
+print(f"  top 1% = {k} compounds; base rate {test_labels.mean():.3f}; "
+      f"model enrichment {model_enrichment:.1f}x")
+print(f"  random: mean {random_enrichment.mean():.2f}x, sd {random_enrichment.std():.2f}, "
+      f"max {random_enrichment.max():.2f}x, "
+      f"{(random_enrichment == 0).sum()} of 100 found nothing, "
+      f"{(random_enrichment >= model_enrichment).sum()} of 100 matched or beat the model")
+```
+
+```
+  top 1% = 2 compounds; base rate 0.103; model enrichment 9.7x
+  random: mean 1.27x, sd 2.24, max 9.74x, 75 of 100 found nothing, 1 of 100 matched or beat the model
+```
+
+The model's 9.7× looks dramatic until you notice that the top 1 % of a 224-compound test set is **two compounds**, and that random picking matched or beat it in 1 trial out of 100. Random enrichment at this depth is not a smooth quantity: it takes the values 0 (75 times), 4.9 (24 times) and 9.7 (once), because only three outcomes are possible when you draw two compounds from a pool that is 10.3 % positive.
+
+So the honest answer to "is the model's enrichment impressive" is: **the statistic cannot say, because at this depth it has three possible values and a standard deviation (2.24) almost a quarter of the model's score.** A p-value against the random distribution would be about 0.01, which sounds adequate until you remember that the whole of the model's evidence here rests on getting two compounds right.
+
+The fix is to report enrichment at a depth where the count is large enough to be stable — the chapter's own table at 5 %, 10 % and 20 % uses 11, 22 and 44 compounds — and to say what the top-fraction count *is*. Any enrichment figure quoted without the number of compounds it was computed from is uninterpretable, and the smaller the test set the more spectacular the achievable figure. A paper reporting "50-fold enrichment at 0.1 %" on a few hundred compounds is reporting that one compound out of one was a hit.
+
+**★★ 3. Sigmoid against isotonic.**
+
+```python
+common = (y < -4).astype(int)
+common_train, common_test = common[rows_train], common[rows_test]
+plain = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(X_train, common_train)
+probabilities = {"raw": plain.predict_proba(X_test)[:, 1]}
+for method in ("isotonic", "sigmoid"):
+    fitted = CalibratedClassifierCV(
+        HistGradientBoostingClassifier(random_state=0, max_iter=300),
+        method=method, cv=5).fit(X_train, common_train)
+    probabilities[method] = fitted.predict_proba(X_test)[:, 1]
+for label, p in probabilities.items():
+    print(f"  {label:<9} Brier {brier_score_loss(common_test, p):.4f}  "
+          f"ROC AUC {roc_auc_score(common_test, p):.3f}")
+    observed, predicted = calibration_curve(common_test, p, n_bins=5, strategy="quantile")
+    print("     curve (predicted -> observed): "
+          + ", ".join(f"{m:.2f}->{f:.2f}" for m, f in zip(predicted, observed)))
+```
+
+```
+  raw       Brier 0.0534  ROC AUC 0.979
+     curve (predicted -> observed): 0.00->0.00, 0.00->0.00, 0.00->0.02, 0.36->0.42, 1.00->0.96
+  isotonic  Brier 0.0440  ROC AUC 0.977
+     curve (predicted -> observed): 0.00->0.00, 0.01->0.06, 0.02->0.03, 0.41->0.40, 0.98->0.96
+  sigmoid   Brier 0.0445  ROC AUC 0.979
+     curve (predicted -> observed): 0.01->0.00, 0.02->0.00, 0.05->0.05, 0.40->0.40, 0.96->0.96
+```
+
+On the full training set the two are indistinguishable: Brier 0.0440 against 0.0445, both clearly better than the raw 0.0534, and both curves close to the diagonal. Note that calibration costs a little discrimination for isotonic (ROC AUC 0.977 against 0.979), as it must, since isotonic regression is a step function and ties compounds together.
+
+The exercise asks about 200 compounds, so measure that rather than reason about it — and repeat it, because a single draw of 200 says nothing:
+
+```python
+rows = []
+for seed in range(10):
+    subset = np.random.default_rng(seed).choice(len(X_train), 200, replace=False)
+    X_small, y_small = X_train.iloc[subset], common_train[subset]
+    record = {"seed": seed, "raw": brier_score_loss(
+        common_test, HistGradientBoostingClassifier(random_state=0, max_iter=300)
+        .fit(X_small, y_small).predict_proba(X_test)[:, 1])}
+    for method in ("isotonic", "sigmoid"):
+        fitted = CalibratedClassifierCV(
+            HistGradientBoostingClassifier(random_state=0, max_iter=300),
+            method=method, cv=5).fit(X_small, y_small)
+        record[method] = brier_score_loss(common_test, fitted.predict_proba(X_test)[:, 1])
+    rows.append(record)
+small = pd.DataFrame(rows).set_index("seed")
+print(small.agg(["mean", "std", "max"]).round(4).to_string())
+print(f"  isotonic better than sigmoid in {(small.isotonic < small.sigmoid).sum()} of 10 draws")
+```
+
+```
+          raw  isotonic  sigmoid
+mean   0.0732    0.0602   0.0625
+std    0.0076    0.0040   0.0051
+max    0.0844    0.0652   0.0708
+  isotonic better than sigmoid in 9 of 10 draws
+```
+
+**This contradicts the standard advice, and the measurement wins.** The textbook rule is that isotonic regression needs roughly a thousand calibration points and that Platt's sigmoid, with two parameters, is the safe choice below that. Here, at 200 compounds, isotonic is better in 9 of 10 draws, has a lower mean Brier score (0.0602 against 0.0625) *and* a lower standard deviation across draws (0.0040 against 0.0051).
+
+The reason is in the API rather than the statistics. `CalibratedClassifierCV(..., cv=5)` does not fit one isotonic curve on 200 points; it fits five, each on a 40-compound held-out fold, and averages their predictions along with five separately trained classifiers. That ensemble averaging removes most of the variance that makes isotonic risky, and the remaining step-function flexibility is an advantage here because the raw probabilities are badly distorted at the top end (1.00 predicted against 0.96 observed) in a way a sigmoid cannot fully correct.
+
+So with 200 compounds I would use isotonic **with cross-validated calibration**, which is what this code does, and sigmoid only if I had to calibrate on a single small held-out set with no folds — the situation the textbook rule was written for. The general lesson is worth more than the specific answer: calibration advice from the literature assumes a particular fitting procedure, and your library may not be using it.
+
+**★★ 4. The five largest errors.**
+
+```python
+explainer = shap.TreeExplainer(model)
+shap_values = explainer.shap_values(X_test)
+baseline = float(np.ravel(explainer.expected_value)[0])
+error = prediction - y_test
+worst = np.argsort(-np.abs(error))[:5]
+print(f"  model baseline prediction {baseline:+.3f}")
+for position in worst:
+    row = compounds.loc[rows_test[position]]
+    contributions = pd.Series(shap_values[position], index=X.columns)
+    top = contributions.reindex(contributions.abs().sort_values(ascending=False).index).head(4)
+    print(f"  {row['name'][:34]:<34} measured {y_test[position]:+.2f} "
+          f"predicted {prediction[position]:+.2f} error {error[position]:+.2f}")
+    print("      " + ", ".join(f"{d} {v:+.2f}" for d, v in top.items()))
+print("  mean |SHAP| over the five worst:",
+      {k: round(v, 3) for k, v in pd.Series(np.abs(shap_values[worst]).mean(axis=0),
+                                            index=X.columns).sort_values(ascending=False).head(6).items()})
+print("  mean |SHAP| over all test compounds:",
+      {k: round(v, 3) for k, v in pd.Series(np.abs(shap_values).mean(axis=0),
+                                            index=X.columns).sort_values(ascending=False).head(6).items()})
+```
+
+```
+  model baseline prediction -3.072
+  Lenacil                            measured -4.59 predicted -1.99 error +2.60
+      MolLogP +1.29, BertzCT -0.23, PEOE_VSA7 -0.19, SMR_VSA10 +0.18
+  Oxamyl                             measured +0.11 predicted -2.04 error -2.14
+      MolLogP +1.38, BertzCT -0.34, SMR_VSA10 -0.19, SlogP_VSA2 +0.11
+  oryzalin                           measured -5.16 predicted -3.43 error +1.73
+      MolLogP +0.86, BertzCT -0.38, HallKierAlpha -0.21, MinEStateIndex +0.13
+  Ethisterone                        measured -5.66 predicted -4.17 error +1.49
+      MolLogP -1.02, BertzCT -0.15, MaxPartialCharge +0.15, PEOE_VSA7 -0.09
+  dioctyl phthalate                  measured -5.12 predicted -6.50 error -1.38
+      MolLogP -3.47, MaxPartialCharge +0.23, PEOE_VSA6 +0.17, MolMR -0.15
+  mean |SHAP| over the five worst: {'MolLogP': 1.604, 'BertzCT': 0.239, 'MaxPartialCharge': 0.098, 'SMR_VSA10': 0.097, 'Chi3v': 0.083, 'MolMR': 0.081}
+  mean |SHAP| over all test compounds: {'MolLogP': 1.354, 'BertzCT': 0.16, 'MaxPartialCharge': 0.08, 'SMR_VSA10': 0.066, 'Chi3v': 0.059, 'MaxAbsPartialCharge': 0.052}
+```
+
+They have a great deal in common. **`MolLogP` is the top contributor for all five**, and its mean absolute contribution across them (1.604) is 18 % larger than across the test set as a whole (1.354). The errors run in both directions — three over-predictions and two under-predictions — which rules out a simple bias and points at something sharper: on these compounds the model is leaning hard on the partition coefficient, and the partition coefficient is the wrong guide.
+
+Look at the chemistry and the pattern is textbook. Lenacil and oryzalin are crystalline agrochemicals with extensive hydrogen-bonding networks and high melting points; the model, seeing moderate lipophilicity, predicts them far too soluble. Ethisterone is a rigid steroid, likewise densely packed. Oxamyl is the reverse case — an oxime carbamate with low lipophilicity that the model predicts too *insoluble* at −2.04 against a measured +0.11. Dioctyl phthalate is the other reverse case: cLogP contributes −3.47, driving the prediction to −6.50, but the long flexible chains do not pack into a strong lattice and the measured value is −5.12.
+
+**The common missing descriptor is the one no 2D featurisation provides: the melting point, or more precisely the crystal lattice energy it stands for.** This is not a speculation; it is the content of the General Solubility Equation, log S ≈ 0.5 − 0.01(melting point − 25) − log P, in which solubility is a *difference* between a solvation term that log P captures and a crystal term that nothing in this descriptor table captures. Every one of these five failures is a compound whose lattice term is unusual for its lipophilicity. Chapter 6's conformer work hints at the same gap from the other side.
+
+That diagnosis has a practical consequence and a limit. The consequence: adding a measured melting point, where one exists, is worth more than any amount of extra model capacity — this is the single best-documented feature addition in solubility modelling. The limit: melting point is itself hard to predict from structure, so a *predicted* melting point adds little, and the honest version of this model simply reports that crystalline solids with high lattice energies are a known failure mode, which is precisely what the model card in Chapter 22 does.
+
+**★★★ 5. A trust report that refuses.**
+
+```python
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+train_fps = [generator.GetFingerprint(compounds.mol[i]) for i in rows_train]
+keep = ["MolLogP", "MolWt", "TPSA", "NumRotatableBonds", "NumHDonors",
+        "NumHAcceptors", "RingCount", "FractionCSP3"]
+scaler = StandardScaler().fit(X_train[keep])
+Z_train = scaler.transform(X_train[keep])
+gram_inverse = np.linalg.pinv(Z_train.T @ Z_train)
+warning_level = 3 * len(keep) / len(Z_train)
+
+def trust_report(smiles, n_neighbours=3):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return f"{smiles}: not a valid SMILES"
+    row = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(mol).values()))],
+                       columns=names)[X.columns]
+    row[huge] = np.log1p(row[huge].clip(lower=0))
+    z = scaler.transform(row[keep])
+    leverage = float((z @ gram_inverse @ z.T)[0, 0])
+    similarity = np.array(DataStructs.BulkTanimotoSimilarity(
+        generator.GetFingerprint(mol), train_fps))
+    nearest = np.argsort(-similarity)[:n_neighbours]
+    lines = [smiles,
+             f"  leverage {leverage:.3f} (warning level {warning_level:.3f}); "
+             f"nearest training Tanimoto {similarity.max():.2f}"]
+    if leverage > warning_level or similarity.max() < 0.3:
+        lines.append("  OUTSIDE the applicability domain - no prediction returned")
+    else:
+        value = float(model.predict(row)[0])
+        contributions = pd.Series(explainer.shap_values(row)[0], index=X.columns)
+        top = contributions.reindex(contributions.abs().sort_values(ascending=False).index).head(3)
+        lines.append(f"  predicted log S {value:+.2f}")
+        lines.append("  driven by: " + ", ".join(f"{d} {v:+.2f}" for d, v in top.items()))
+    lines.append("  closest measured compounds:")
+    for j in nearest:
+        lines.append(f"    {compounds.name[rows_train[j]][:34]:<34} {similarity[j]:.2f}"
+                     f"  log S {compounds.logS[rows_train[j]]:+.2f}")
+    return "\n".join(lines)
+
+for smiles in ["CC(=O)Nc1ccc(O)cc1",
+               "CCCCCCCCCCCCCCCCCCCC",
+               "OC[C@H]1O[C@H](O[C@@H]2[C@@H](CO)O[C@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O",
+               "[Pt](Cl)(Cl)(N)N"]:
+    print(trust_report(smiles))
+    print()
+```
+
+```
+CC(=O)Nc1ccc(O)cc1
+  leverage 0.005 (warning level 0.027); nearest training Tanimoto 1.00
+  predicted log S -1.03
+  driven by: MolLogP +1.27, BertzCT -0.16, PEOE_VSA8 +0.10
+  closest measured compounds:
+    p-Hydroxyacetanilide               1.00  log S -1.03
+    p-Chloroacetanilide                0.64  log S -2.84
+    p-Bromoacetanilide                 0.64  log S -3.08
+
+CCCCCCCCCCCCCCCCCCCC
+  leverage 0.060 (warning level 0.027); nearest training Tanimoto 1.00
+  OUTSIDE the applicability domain - no prediction returned
+  closest measured compounds:
+    Heptane                            1.00  log S -4.53
+    Octane                             1.00  log S -5.24
+    Eicosane                           1.00  log S -8.17
+
+OC[C@H]1O[C@H](O[C@@H]2[C@@H](CO)O[C@H](O)[C@H](O)[C@H]2O)[C@H](O)[C@@H](O)[C@@H]1O
+  leverage 0.063 (warning level 0.027); nearest training Tanimoto 1.00
+  OUTSIDE the applicability domain - no prediction returned
+  closest measured compounds:
+    Lactose                            1.00  log S -0.24
+    glucose                            0.61  log S +0.74
+    Sucrose                            0.43  log S +0.79
+
+[Pt](Cl)(Cl)(N)N
+  leverage 0.033 (warning level 0.027); nearest training Tanimoto 0.13
+  OUTSIDE the applicability domain - no prediction returned
+  closest measured compounds:
+    chloroacetamide                    0.13  log S -0.02
+    p-Chloroaniline                    0.12  log S -1.66
+    Dichloromethane                    0.11  log S -0.63
+```
+
+Paracetamol passes both tests and gets a prediction of −1.03, with its nearest measured analogue being itself (it is in the training set under the name *p*-hydroxyacetanilide, Tanimoto 1.00, measured −1.03) — which is itself a useful thing for the report to say out loud, because a prediction for a training compound is a recitation, not a prediction.
+
+The three refusals are each instructive, and they show the two domain tests catching different things.
+
+**Eicosane** is refused on leverage (0.060 against 0.027) even though its nearest-neighbour Tanimoto is 1.00 — the ECFP of a C₂₀ chain is identical to that of heptane, exactly the limitation of fingerprint similarity measured in Chapter 11, and the neighbour list makes the danger obvious by showing measured values from −4.53 to −8.17 among compounds all at similarity 1.00 or near it. A fingerprint-only domain check would have waved this through.
+
+**The disaccharide** is refused on leverage too, for the sugar reasons Chapter 16 found: eleven hydroxyls put it at the extreme polar edge of the training distribution. Its analogue list is genuinely informative, spanning +0.79 to −0.24.
+
+**Cisplatin** is the clearest case and is refused by both tests at once: a Tanimoto of 0.13 to the nearest training compound and leverage above the warning level. The report returns three "nearest" compounds at similarity 0.11–0.13, which is the report telling the truth — there is nothing like it in the training set, and a model trained on organic solubility has no business predicting a platinum coordination complex.
+
+What makes this a trust report rather than a prediction service is that the refusal still returns something useful. The analogue table is the most valuable part of the output in every refused case: a chemist reading "nothing closer than Tanimoto 0.13" knows immediately what to do, which is to measure. A tool that instead returned "log S = −2.1" for cisplatin would be worse than useless, because the number would be acted on.
+
+**★★★ 6. Grouped permutation importance.**
+
+```python
+single = pd.Series(permutation_importance(
+    model, X_test, y_test, n_repeats=10, random_state=0,
+    scoring="neg_root_mean_squared_error").importances_mean,
+    index=X.columns).sort_values(ascending=False)
+print("  top 8 single-descriptor:", {k: round(v, 3) for k, v in single.head(8).items()})
+
+correlation = X_train.corr().abs()
+groups, assigned = [], set()
+for column in single.index:
+    if column in assigned:
+        continue
+    members = [c for c in correlation.index
+               if c not in assigned and correlation.loc[column, c] > 0.9]
+    assigned.update(members)
+    groups.append((column, members))
+
+baseline_rmse = root_mean_squared_error(y_test, model.predict(X_test))
+rng = np.random.default_rng(0)
+rows = []
+for lead, members in groups[:12]:
+    drops = []
+    for _ in range(10):
+        shuffled = X_test.copy()
+        permutation = rng.permutation(len(shuffled))
+        for member in members:                     # one shared permutation for the group
+            shuffled[member] = X_test[member].to_numpy()[permutation]
+        drops.append(root_mean_squared_error(y_test, model.predict(shuffled)) - baseline_rmse)
+    rows.append({"group": lead, "members": len(members),
+                 "single": single[lead], "grouped": float(np.mean(drops))})
+print(pd.DataFrame(rows).sort_values("grouped", ascending=False).round(3).to_string(index=False))
+print(f"  largest correlated group: {max(len(m) for _, m in groups)} descriptors")
+```
+
+```
+  top 8 single-descriptor: {'MolLogP': 1.7, 'BertzCT': 0.125, 'MaxPartialCharge': 0.044, 'HallKierAlpha': 0.043, 'Chi3v': 0.024, 'TPSA': 0.022, 'MolMR': 0.019, 'PEOE_VSA7': 0.019}
+              group  members  single  grouped
+            MolLogP        1   1.700    1.736
+            BertzCT        4   0.125    0.154
+              MolMR       11   0.019    0.056
+   MaxPartialCharge        2   0.044    0.048
+      HallKierAlpha        1   0.043    0.042
+              Chi3v        4   0.024    0.032
+MaxAbsPartialCharge        2   0.013    0.024
+               TPSA        3   0.022    0.023
+        BCUT2D_MWHI        1   0.016    0.015
+   FpDensityMorgan1        1   0.012    0.014
+          PEOE_VSA7        1   0.019    0.013
+          SMR_VSA10        1   0.014    0.011
+```
+
+The picture changes exactly where correlation is high and nowhere else. `MolMR` is the lead of an **eleven-descriptor** correlated family — molar refractivity, molecular weight, heavy atom count, valence electron count and their relatives, all measuring size — and shuffling them together triples its importance, from 0.019 to **0.056**, moving it from seventh place to third. `BertzCT`'s four-member complexity family gains 23 %. Single descriptors with no correlated partners (`HallKierAlpha`, `PEOE_VSA7`) are unchanged, as they must be.
+
+The mechanism is substitution. Permuting molecular weight alone costs the model almost nothing, because heavy atom count is still there and carries the same information; the model simply reads size from the other column. Only when the whole family is destroyed together does the model lose access to size, and the measured drop reveals what size was worth. Single-descriptor permutation importance therefore systematically *underestimates* every property that the descriptor table measures redundantly — which is most of them, since Chapter 9 found that 199 RDKit descriptors contain about eleven independent directions.
+
+What I would publish is the grouped table, with three things attached. **The grouping rule**, stated as a correlation threshold on the training set (here |r| > 0.9) with the group memberships listed, because the result depends on that threshold and a reader cannot reproduce the table without it. **Both columns**, single and grouped, because their *difference* is the interesting quantity: a large gap means "this property matters but no single column owns it", which is a different message from either number alone. And **the leader names only as labels**, never as findings — writing "MolMR is the third most important descriptor" would be false, since what the experiment showed is that the size family is third and `MolMR` happens to head its alphabetically arbitrary list. The one safe single-descriptor claim in this table is `MolLogP`, whose family has one member and whose importance (1.7) is an order of magnitude above everything else.
+
