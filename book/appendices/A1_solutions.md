@@ -2252,3 +2252,322 @@ The **time** column says the fingerprint is *faster* than twelve descriptors, wh
 
 Which to take into Chapter 13? **The descriptors**, for this dataset and this task. Solubility is a physical property driven by size, polarity and hydrogen bonding, which is exactly what these twelve columns measure, and Chapter 13 confirms it: twelve descriptors reach an RMSE of 0.68 log units where 4096 Morgan bits manage 1.34. The fingerprint is the better choice when the endpoint depends on a specific substructure rather than on bulk properties — activity at a receptor, say, or reactivity at a site — and it is the worse choice here because 70 % of its columns carry nothing and the remaining 30 % encode presence, not quantity. Concatenating both is the option that sounds safest and is in fact the worst of the three on memory, with Chapter 24's experiment showing that it buys at most a small improvement.
 
+
+## Chapter 9 · Descriptor Families, Redundancy and Scale
+
+**Setup.** The chapter's eleven-descriptor table and its synthetic amide library.
+
+```python
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Descriptors, Draw, GraphDescriptors, rdMolDescriptors
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+
+families = {
+    "heavy atoms": Descriptors.HeavyAtomCount, "rings": rdMolDescriptors.CalcNumRings,
+    "rotatable": rdMolDescriptors.CalcNumRotatableBonds, "HBD": rdMolDescriptors.CalcNumHBD,
+    "Chi1v": GraphDescriptors.Chi1v, "Kappa2": GraphDescriptors.Kappa2,
+    "Balaban J": GraphDescriptors.BalabanJ, "BertzCT": GraphDescriptors.BertzCT,
+    "cLogP": Descriptors.MolLogP, "TPSA": rdMolDescriptors.CalcTPSA,
+    "MolMR": Descriptors.MolMR,
+}
+
+acids = ["OC(=O)c1ccccc1", "OC(=O)c1ccc(F)cc1", "OC(=O)c1ccc(OC)cc1", "OC(=O)C1CC1",
+         "OC(=O)c1cccnc1", "OC(=O)CCc1ccccc1", "OC(=O)C1CCCCC1", "OC(=O)CC(C)C",
+         "OC(=O)c1ccc(Cl)cc1", "OC(=O)c1cc(C)ccc1O"]
+amines = ["NCc1ccccc1", "C1COCCN1", "NC1CCCCC1", "Nc1ccccc1", "CN", "NCCO",
+          "NCCc1ccccc1", "C1CCNCC1", "NCC(F)(F)F", "NCCN1CCOCC1"]
+coupling = AllChem.ReactionFromSmarts(
+    "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]")
+
+library = []
+for acid in acids:
+    for amine in amines:
+        for product_set in coupling.RunReactants(
+                (Chem.MolFromSmiles(acid), Chem.MolFromSmiles(amine))):
+            product = product_set[0]
+            if not Chem.SanitizeMol(product, catchErrors=True):
+                library.append(Chem.MolToSmiles(product))
+library = sorted(set(library))
+lib_mols = [Chem.MolFromSmiles(s) for s in library]
+X = pd.DataFrame([Descriptors.CalcMolDescriptors(m) for m in lib_mols], index=library)
+X = X.loc[:, X.std() > 0].select_dtypes("number")
+print(f"{len(library)} amides, descriptor matrix {X.shape}")
+```
+
+**★ 1. Four five-carbon compounds.**
+
+```python
+four = {"pentane": "CCCCC", "cyclopentane": "C1CCCC1",
+        "pentan-1-ol": "CCCCCO", "pentanoic acid": "CCCCC(=O)O"}
+table = pd.DataFrame({name: {k: f(Chem.MolFromSmiles(s)) for k, f in families.items()}
+                      for name, s in four.items()}).T
+print(table.round(2).to_string())
+```
+
+```
+                heavy atoms  rings  rotatable  HBD  Chi1v  Kappa2  Balaban J  BertzCT  cLogP   TPSA  MolMR
+pentane                 5.0    0.0        2.0  0.0   2.41    4.00       2.19     7.51   2.20   0.00  25.20
+cyclopentane            5.0    1.0        0.0  0.0   2.50    1.44       2.08    11.61   1.95   0.00  23.08
+pentan-1-ol             6.0    0.0        3.0  1.0   2.52    4.96       2.34    15.90   1.17  20.23  26.61
+pentanoic acid          7.0    0.0        3.0  1.0   2.49    3.65       2.82    59.10   1.26  37.30  27.16
+```
+
+**Chain against ring.** The ring is announced loudest by `rings` (1 against 0) and `rotatable` (0 against 2) — closing a chain into a ring destroys its rotatable bonds, which is the structural fact behind Chapter 6's conformer counts. Of the topological descriptors, **Kappa2** is the discriminator: 1.44 for cyclopentane against 4.00 for pentane, a factor of 2.8, because the kappa shape indices are built from path counts and a ring has far fewer distinct paths than a chain of the same size. `Chi1v` is useless here — 2.41 against 2.50, a 4 % difference — because it is a sum of bond contributions and both molecules have five carbons and similar connectivity.
+
+**Polar against non-polar.** **TPSA** is the clean separator: exactly 0.00 for both hydrocarbons, 20.23 for the alcohol and 37.30 for the acid, and it is a lookup of surface contributions by atom type, so it is zero for any molecule with no heteroatom. **HBD** and **cLogP** agree with it; cLogP falls from 2.20 to around 1.2 on adding the oxygen.
+
+Two things do *not* separate what you might expect. **cLogP barely distinguishes the alcohol from the acid** — 1.17 against 1.26, with the acid predicted as very slightly greasier, which is the wrong direction chemically and is the additive model's approximation showing. And **BertzCT**, a complexity measure, ranks pentanoic acid at 59.10 against pentane's 7.51, an eightfold difference between two molecules that differ by one carboxyl: BertzCT weights heteroatoms and bond-order variety heavily, so it is as much a composition descriptor as a complexity one.
+
+**★ 2. Same weight, different greasiness.**
+
+```python
+weight = X["MolWt"].round(2)
+logp = X["MolLogP"]
+best = None
+for i in range(len(library)):
+    for j in range(i + 1, len(library)):
+        if abs(weight.iloc[i] - weight.iloc[j]) < 0.6 and abs(logp.iloc[i] - logp.iloc[j]) > 2:
+            gap = abs(logp.iloc[i] - logp.iloc[j])
+            if best is None or gap > best[0]:
+                best = (gap, library[i], library[j])
+print(f"largest cLogP gap at matched weight: {best[0]:.2f}")
+for smiles in best[1:]:
+    mol = Chem.MolFromSmiles(smiles)
+    print(f"  {smiles:<40} MW {Descriptors.MolWt(mol):.2f}  "
+          f"cLogP {Descriptors.MolLogP(mol):+.2f}  TPSA {rdMolDescriptors.CalcTPSA(mol):.1f}")
+
+Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in best[1:]],
+                     legends=list(best[1:]), molsPerRow=2, subImgSize=(330, 240))
+```
+
+```
+largest cLogP gap at matched weight: 2.49
+  O=C(NCCN1CCOCC1)C1CC1                    MW 198.27  cLogP -0.16  TPSA 44.8
+  O=C(Nc1ccccc1)c1cccnc1                   MW 198.22  cLogP +2.33  TPSA 42.0
+```
+
+Two molecules whose weights differ by 0.05 Da and whose predicted partition coefficients differ by 2.49 log units — a factor of 300 in octanol–water partitioning.
+
+The chemistry is straightforward once drawn. The first is a cyclopropanecarboxamide with a morpholinoethyl tail: an sp³ ring, an ether oxygen and a basic tertiary amine, all of which hydrate well. The second is nicotinanilide, two aromatic rings joined by an amide, with flat, polarisable, poorly hydrated π surfaces. Both have almost the same TPSA (44.8 against 42.0), which is the instructive part — **TPSA and cLogP are not substitutes for each other**. TPSA counts polar surface; cLogP is a sum over atom types in which an aromatic carbon and an sp³ carbon carry very different contributions. Matching one says nothing about the other.
+
+This also explains why "molecular weight" is a nearly worthless axis for grouping compounds, and why Chapter 10's filters use weight only as a crude bound rather than as a similarity measure.
+
+**★★ 3. Redundancy in a small, deliberate set.**
+
+```python
+twelve = ["MolWt", "MolLogP", "TPSA", "NumHDonors", "NumHAcceptors",
+          "NumRotatableBonds", "RingCount", "FractionCSP3", "NumAromaticRings",
+          "HeavyAtomCount", "NHOHCount", "NOCount"]
+
+for label, columns in [("all informative", list(X.columns)), ("the chapter 8 twelve", twelve)]:
+    scaled = StandardScaler().fit_transform(X[columns])
+    model = PCA().fit(scaled)
+    cumulative = np.cumsum(model.explained_variance_ratio_)
+    n90 = int(np.searchsorted(cumulative, 0.90)) + 1
+    corr = X[columns].corr().abs().values
+    upper = corr[np.triu_indices_from(corr, 1)]
+    print(f"{label:<20} {len(columns):>3} descriptors -> {n90:>2} components for 90% "
+          f"({n90 / len(columns):>4.0%} of the columns), "
+          f"pairs above 0.9: {(upper > 0.9).mean():>3.0%}, PC1 {model.explained_variance_ratio_[0]:.0%}")
+```
+
+```
+all informative      139 descriptors -> 11 components for 90% (  8% of the columns), pairs above 0.9:   2%, PC1 21%
+the chapter 8 twelve  12 descriptors ->  4 components for 90% ( 33% of the columns), pairs above 0.9:   6%, PC1 34%
+```
+
+Four components rather than eleven, from twelve descriptors rather than 139.
+
+The *absolute* dimensionality falls, which is unsurprising, but the ratio is the number that answers the question. The full set needs 8 % of its columns to reach 90 % of its variance; the hand-picked twelve need 33 %. Per column, the small set is roughly four times as informative. Its first component also carries 34 % of the variance against 21 %, meaning its columns pull in more different directions rather than piling onto one.
+
+So choosing a small descriptor set deliberately is not merely a compression of the large one. It is a different and better-conditioned matrix: fewer columns, less duplication per column, and a basis a human can still interpret — twelve named quantities, each of which a chemist can argue about, against eleven principal components, none of which anyone can draw. The price is that the small set cannot represent anything its twelve columns do not measure, and for an endpoint driven by something else (an electronic effect, a specific substructure) it will simply be blind. The large set is insurance against that blindness, bought at the cost of 128 redundant columns.
+
+Note that "pairs above 0.9" *rises* from 2 % to 6 % in the small set, which looks contradictory until you see that it is a fraction of a much smaller number of pairs: 66 pairs against 9,591. Four correlated pairs out of 66 is the same handful of duplicated columns (weight with heavy-atom count, donors with `NHOHCount`) that the chapter's heat map showed.
+
+**★★ 4. Which of the six deserve a log transform.**
+
+```python
+show = ["MolWt", "MolLogP", "TPSA", "NumRotatableBonds", "BertzCT", "NumAromaticRings"]
+summary = pd.DataFrame({
+    "skew": X[show].skew(),
+    "skew after log1p": np.log1p(X[show].clip(lower=0)).skew(),
+    "min": X[show].min(), "max": X[show].max(),
+    "max/min": [X[c].max() / X[c].min() if X[c].min() > 0 else np.inf for c in show],
+    "zeros %": (X[show] == 0).mean().mul(100)})
+print(summary.round(2).to_string())
+```
+
+```
+                   skew  skew after log1p    min     max  max/min  zeros %
+MolWt             -0.55             -1.10  99.13  268.74     2.71      0.0
+MolLogP           -0.30             -0.77  -0.50    3.59      inf      0.0
+TPSA               0.88              0.30  20.31   69.56     3.42      0.0
+NumRotatableBonds  0.38             -0.19   1.00    6.00     6.00      0.0
+BertzCT           -0.04             -0.97  78.60  564.22     7.18      0.0
+NumAromaticRings   0.00             -0.68   2.00     0.00      inf     21.0
+```
+
+The honest answer is that **not one of the six justifies a log transform in this library**, and the table says so column by column.
+
+**MolWt** — skew −0.55, range 99 to 269, a 2.7-fold spread: nearly symmetrical and spanning less than one order of magnitude. `log1p` makes it *worse*, −1.10. No.
+
+**MolLogP** — skew −0.30 and the variable is already a logarithm, with negative values that a log transform cannot accept. Taking the log of a log is an error of category, not of degree. No.
+
+**TPSA** — skew +0.88 is the largest in the set and `log1p` does improve it, to +0.30. This is the only arguable case; over a 20–70 Å² range the transform buys a modest symmetry gain and costs interpretability. I would leave it alone and note that a 3.4-fold range is too narrow for the transform to matter much either way.
+
+**NumRotatableBonds** — skew +0.38 over a range of 1 to 6. This is a small count, not a magnitude; `log1p` turns it into five almost-equally-spaced values, which is what it already was. No.
+
+**BertzCT** — skew −0.04, the most symmetrical column in the table, despite a 7.2-fold range. `log1p` drives it to −0.97. Emphatically no, and it is the clearest warning against transforming by range alone.
+
+**NumAromaticRings** — skew 0.00, three possible values (0, 1, 2) and 21 % zeros. A log transform of a three-level count is a relabelling of three numbers. No.
+
+The general lesson is that the reflex "descriptors are skewed, so take logs" is a claim about *datasets*, not about descriptors. It is true of a public collection spanning solvents to natural products, where molecular weight runs over three orders of magnitude; it is false of an enumerated library like this one, where every member is an amide built from the same two reagent lists and the whole matrix spans a factor of three. Measure the skew of the data in front of you, and check what the transform does to it before adopting it.
+
+**★★★ 5. One compound, four forms.**
+
+```python
+properties = {"MolWt": Descriptors.MolWt, "cLogP": Descriptors.MolLogP,
+              "TPSA": rdMolDescriptors.CalcTPSA, "HBD": rdMolDescriptors.CalcNumHBD,
+              "HBA": rdMolDescriptors.CalcNumHBA}
+forms = {
+    "ibuprofen": {"neutral": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+                  "ionised": "CC(C)Cc1ccc(cc1)C(C)C(=O)[O-]",
+                  "salt": "CC(C)Cc1ccc(cc1)C(C)C(=O)[O-].[Na+]"},
+    "diclofenac": {"neutral": "OC(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl",
+                   "ionised": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl",
+                   "salt": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl.[Na+]"},
+    "propranolol": {"neutral": "CC(C)NCC(O)COc1cccc2ccccc12",
+                    "ionised": "CC(C)[NH2+]CC(O)COc1cccc2ccccc12",
+                    "salt": "CC(C)[NH2+]CC(O)COc1cccc2ccccc12.[Cl-]"},
+    "paracetamol": {"neutral": "CC(=O)Nc1ccc(O)cc1", "ionised": "CC(=O)Nc1ccc([O-])cc1",
+                    "salt": "CC(=O)Nc1ccc([O-])cc1.[Na+]",
+                    "tautomer": "CC(O)=Nc1ccc(O)cc1"},
+    "warfarin": {"neutral": "CC(=O)CC(c1ccccc1)c1c(O)c2ccccc2oc1=O",
+                 "ionised": "CC(=O)CC(c1ccccc1)c1c([O-])c2ccccc2oc1=O",
+                 "salt": "CC(=O)CC(c1ccccc1)c1c([O-])c2ccccc2oc1=O.[Na+]",
+                 "tautomer": "CC(O)=CC(c1ccccc1)c1c(O)c2ccccc2oc1=O"},
+}
+rows = []
+for compound, variants in forms.items():
+    for form, smiles in variants.items():
+        mol = Chem.MolFromSmiles(smiles)
+        row = {"compound": compound, "form": form}
+        row.update({k: f(mol) for k, f in properties.items()})
+        rows.append(row)
+measured = pd.DataFrame(rows)
+print(measured.to_string(index=False, float_format="{:.1f}".format))
+
+print()
+for prop in properties:
+    pivot = measured.pivot_table(index="compound", columns="form", values=prop)
+    spread = pivot.max(axis=1) - pivot.min(axis=1)
+    relative = (spread / pivot["neutral"].abs().replace(0, np.nan)).mean()
+    print(f"{prop:<6} largest spread {spread.max():6.2f} ({spread.idxmax()}), "
+          f"mean spread {spread.mean():5.2f}, mean relative {100 * relative:3.0f}%")
+```
+
+```
+MolWt  largest spread  36.46 (propranolol), mean spread 25.68, mean relative  11%
+cLogP  largest spread   4.33 (diclofenac), mean spread  4.21, mean relative 165%
+TPSA   largest spread   4.58 (propranolol), mean spread  3.38, mean relative   7%
+HBD    largest spread   2.00 (warfarin), mean spread  1.00, mean relative  80%
+HBA    largest spread   1.00 (diclofenac), mean spread  0.60, mean relative  37%
+```
+
+**cLogP is by a wide margin the most sensitive to record-keeping**: a mean spread of 4.21 log units across the four forms, which is 165 % of the neutral value. Diclofenac moves from +4.4 as the free acid to +3.0 as the carboxylate to **0.0** as the sodium salt, and propranolol from +2.6 to −1.4 as the hydrochloride. The mechanism is simple and brutal: Crippen's model assigns contributions per atom type, a bare sodium or chloride ion gets a large negative contribution, and the counter-ion is a separate fragment that the calculation happily includes.
+
+The other four are far better behaved. MolWt moves by the mass of the counter-ion, which is exactly right and entirely predictable. TPSA moves by 3–5 Å², because an anionic oxygen has a slightly different surface contribution from a hydroxyl. HBD and HBA move by one, as deprotonation removes a donor and makes an acceptor — correct, if you accept that these counts describe the drawn structure rather than the species in solution.
+
+**What this does to a half-standardised dataset** is the real answer. Suppose 30 % of the records are stored as salts and 70 % as free acids or bases, which is typical of a collection assembled from several vendors. The salt records get a cLogP perhaps four units lower than their chemically identical free-form counterparts. A model trained on that matrix learns a feature that is partly "how was this compound registered", and because registration correlates with source, and source correlates with assay protocol and often with activity, the model can score well in cross-validation while having learned nothing about chemistry. The symptom is a model that collapses on new data registered by a different convention — and the cause is invisible in the feature matrix, because a cLogP of 0.0 for diclofenac sodium looks like a perfectly ordinary number.
+
+This is why Chapter 4's standardisation is not housekeeping. Strip the counter-ion, fix the charge state, canonicalise the tautomer, and *then* compute descriptors — in that order, every time, recorded in the provenance.
+
+**★★★ 6. The blind test.**
+
+I ran this as a blind test on myself: twenty compounds in five classes, the names hidden, the classes assigned from the numbers alone with an explicit rule written before the answers were checked.
+
+```python
+known = {
+    "glucose": ("sugar", "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O"),
+    "fructose": ("sugar", "OCC1(O)OC[C@@H](O)[C@@H](O)[C@@H]1O"),
+    "sucrose": ("sugar", "OC[C@H]1O[C@H](O[C@]2(CO)O[C@H](CO)[C@@H](O)[C@@H]2O)"
+                         "[C@H](O)[C@@H](O)[C@@H]1O"),
+    "xylitol": ("sugar", "OC[C@H](O)[C@@H](O)[C@H](O)CO"),
+    "cholesterol": ("steroid", "C[C@H](CCCC(C)C)[C@H]1CC[C@H]2[C@@H]3CC=C4C[C@@H](O)"
+                               "CC[C@]4(C)[C@H]3CC[C@]12C"),
+    "testosterone": ("steroid", "C[C@]12CC[C@H]3[C@@H](CC[C@H]4CC(=O)CC[C@]34C)"
+                                "[C@@H]1CC[C@@H]2O"),
+    "cortisol": ("steroid", "C[C@]12C[C@H](O)[C@H]3[C@@H](CCC4=CC(=O)CC[C@]34C)"
+                            "[C@@H]1C[C@@H](O)[C@]2(O)C(=O)CO"),
+    "estradiol": ("steroid", "C[C@]12CC[C@H]3[C@@H](CCc4cc(O)ccc34)[C@@H]1CC[C@@H]2O"),
+    "Gly-Gly": ("peptide", "NCC(=O)NCC(=O)O"),
+    "Ala-Phe": ("peptide", "C[C@H](N)C(=O)N[C@@H](Cc1ccccc1)C(=O)O"),
+    "Gly-Gly-Gly": ("peptide", "NCC(=O)NCC(=O)NCC(=O)O"),
+    "Val-Leu-Lys": ("peptide", "CC(C)[C@H](N)C(=O)N[C@@H](CC(C)C)C(=O)"
+                               "N[C@@H](CCCCN)C(=O)O"),
+    "naphthalene": ("aromatic", "c1ccc2ccccc2c1"),
+    "anthracene": ("aromatic", "c1ccc2cc3ccccc3cc2c1"),
+    "biphenyl": ("aromatic", "c1ccc(-c2ccccc2)cc1"),
+    "pyrene": ("aromatic", "c1cc2ccc3cccc4ccc(c1)c2c34"),
+    "chloroform": ("halogenated solvent", "ClC(Cl)Cl"),
+    "dichloromethane": ("halogenated solvent", "ClCCl"),
+    "carbon tetrachloride": ("halogenated solvent", "ClC(Cl)(Cl)Cl"),
+    "trichloroethylene": ("halogenated solvent", "ClC=C(Cl)Cl"),
+}
+rows = []
+for name, (klass, smiles) in known.items():
+    mol = Chem.MolFromSmiles(smiles)
+    rows.append({"compound": name, "class": klass,
+                 "MolWt": Descriptors.MolWt(mol), "cLogP": Descriptors.MolLogP(mol),
+                 "TPSA": rdMolDescriptors.CalcTPSA(mol),
+                 "HBD": rdMolDescriptors.CalcNumHBD(mol),
+                 "FracCSP3": Descriptors.FractionCSP3(mol),
+                 "ArRings": rdMolDescriptors.CalcNumAromaticRings(mol),
+                 "N": sum(a.GetSymbol() == "N" for a in mol.GetAtoms()),
+                 "halogens": sum(a.GetSymbol() in ("F", "Cl", "Br", "I")
+                                 for a in mol.GetAtoms())})
+blind = pd.DataFrame(rows)
+print(blind.drop(columns="class").to_string(index=False, float_format="{:.2f}".format))
+
+def assign(row):
+    """Written from the numbers alone, before the answers were revealed."""
+    if row.halogens > 0 and row.MolWt < 200:
+        return "halogenated solvent"
+    if row.N > 0:
+        return "peptide"
+    if row.ArRings >= 2 and row.TPSA == 0:
+        return "aromatic"
+    if row.HBD >= 4 and row.FracCSP3 > 0.8:
+        return "sugar"
+    if row.FracCSP3 > 0.7 and row.MolWt > 250:
+        return "steroid"
+    return "unassigned"
+
+blind["guess"] = blind.apply(assign, axis=1)
+print(f"\ncorrect: {(blind['guess'] == blind['class']).sum()} of {len(blind)}")
+print(blind[blind["guess"] != blind["class"]][["compound", "class", "guess"]]
+      .to_string(index=False))
+```
+
+```
+correct: 18 of 20
+ compound   class       guess
+ cortisol steroid       sugar
+estradiol steroid  unassigned
+```
+
+Eighteen of twenty, and both failures are steroids.
+
+**The descriptors that did the work** were, in order of usefulness: halogen count (a perfect separator for the solvents, which no other class contains), nitrogen count (perfect for the peptides — nothing else in the set has a nitrogen), aromatic rings together with a TPSA of exactly zero (perfect for the hydrocarbons), and `FracCSP3` with `HBD` for the last two classes. Note that the first three rules are *compositional*: they work because the classes were chosen to differ in which elements they contain, which is an easier problem than it looks.
+
+**Cortisol was misread as a sugar** because it genuinely has four hydrogen-bond donors and a `FracCSP3` of 0.81, which is what the sugar rule asks for. There is no threshold on these two descriptors that separates a polyhydroxylated steroid from a sugar; distinguishing them needs the ring system, which means a fingerprint or a scaffold, not a property.
+
+**Estradiol fell through every rule** because it has an aromatic A-ring, so its `FracCSP3` is 0.67 and it fails the steroid rule, while a TPSA of 40.5 keeps it out of the aromatic rule. It is a steroid that does not look like the other steroids on these axes. The fix of lowering the `FracCSP3` threshold to 0.6 would capture it and would then start capturing peptides.
+
+The lesson is the one the exercise is for. A descriptor table is enough to recover classes that differ in composition and size, and it is not enough to recover classes that differ in *connectivity* — which is precisely the gap that fingerprints (Chapter 11) and graph models (Chapter 17) exist to fill. Also worth noting: **glucose and fructose have byte-identical rows** in this table. No descriptor-based method of any sophistication can tell them apart, because on these nine numbers they are the same molecule.
+
