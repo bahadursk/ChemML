@@ -79,15 +79,18 @@ def random_split(fraction=0.2, seed=42):
     cut = int(len(order) * fraction)
     return order[cut:], order[:cut]
 
-def scaffold_split(fraction=0.2):
-    """Whole scaffolds go to one side; the largest scaffold groups train the model."""
-    groups = compounds.groupby("scaffold").indices
-    ordered = sorted(groups.values(), key=len, reverse=True)
-    target = int(len(compounds) * fraction)
-    test, train = [], []
+def group_split(groups, fraction=0.2):
+    """Fill the training set with the largest groups; the rarest groups become the test set."""
+    ordered = sorted(groups, key=len, reverse=True)
+    target = len(compounds) * (1 - fraction)
+    train, test = [], []
     for group in ordered:
-        (test if len(test) + len(group) <= target else train).extend(group)
+        (train if len(train) + len(group) <= target else test).extend(group)
     return np.array(train), np.array(test)
+
+def scaffold_split(fraction=0.2):
+    """Whole Bemis-Murcko scaffold groups go to one side; rare scaffolds are the test set."""
+    return group_split(list(compounds.groupby("scaffold").indices.values()), fraction)
 
 def cluster_split(fraction=0.2, cutoff=0.6):
     """Butina clusters (Chapter 12) go to one side as a whole."""
@@ -95,13 +98,8 @@ def cluster_split(fraction=0.2, cutoff=0.6):
     for i in range(1, len(fingerprints)):
         distances.extend(1 - np.array(DataStructs.BulkTanimotoSimilarity(
             fingerprints[i], fingerprints[:i])))
-    clusters = sorted(Butina.ClusterData(distances, len(fingerprints), cutoff, isDistData=True),
-                      key=len, reverse=True)
-    target = int(len(compounds) * fraction)
-    test, train = [], []
-    for cluster in clusters:
-        (test if len(test) + len(cluster) <= target else train).extend(cluster)
-    return np.array(train), np.array(test)
+    clusters = Butina.ClusterData(distances, len(fingerprints), cutoff, isDistData=True)
+    return group_split([list(c) for c in clusters], fraction)
 
 splits = {"random": random_split(), "scaffold": scaffold_split(), "cluster": cluster_split()}
 for label, (train, test) in splits.items():
@@ -146,7 +144,7 @@ plt.tight_layout()
 plt.show()
 ```
 
-The same model and the same data produce visibly different pictures. Which number belongs in a paper depends on the claim: a random split supports "this model interpolates within a known collection", and nothing more. If the claim is "this model predicts new chemistry", only the scaffold or cluster number is evidence for it.
+The same model and the same data: RMSE 0.69 under the random split, 0.95 under the scaffold split, 0.91 under the cluster split, and the fraction of predictions within one log unit falling from 85% to 73%. Nothing about the model changed. The question did. Which number belongs in a paper depends on the claim: a random split supports "this model interpolates within a known collection", and nothing more. If the claim is "this model predicts new chemistry", only the scaffold or cluster number is evidence for it.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -186,7 +184,6 @@ X_dup = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()
 y_dup = with_duplicates.logS.to_numpy()
 duplicate_mask = with_duplicates.duplicated("inchikey", keep=False).to_numpy()
 
-train_idx, test_idx = random_split(seed=7)
 train_idx = np.array([i for i in range(len(with_duplicates)) if i % 5 != 0])
 test_idx = np.array([i for i in range(len(with_duplicates)) if i % 5 == 0])
 model.fit(X_dup.iloc[train_idx], y_dup[train_idx])
@@ -199,6 +196,8 @@ if leaked.sum() > 2:
     print(f"  RMSE on those records      : {root_mean_squared_error(y_dup[test_idx][leaked], prediction[leaked]):.3f}")
     print(f"  RMSE on the rest           : {root_mean_squared_error(y_dup[test_idx][~leaked], prediction[~leaked]):.3f}")
 ```
+
+Only five records in this file are affected, because Chapter 13 already merged the duplicates — but look at their error: 0.11 against 0.60 for everything else. A record whose twin is in the training set is not being predicted, it is being recalled. In a dataset assembled from several sources, where the same compound appears under a trade name, a code number and a salt form, those records can be a tenth of the test set, and they will carry your reported score.
 
 ```{code-cell} ipython3
 # 2. Analogues. Not identical, but close enough that the answer is effectively known.
@@ -234,7 +233,7 @@ print(f"scaler fitted on all data (leaky): RMSE {leaky_rmse:.3f}")
 print(f"scaler fitted on training only   : RMSE {honest_rmse:.3f}")
 ```
 
-Scaling leakage is usually small, as it is here, and that is why it survives in so many codebases. Treat it as a hygiene rule rather than a judgement call: anything fitted — a scaler, an imputer, a feature selector, a target transformation — is fitted on training folds only, and `Pipeline` exists precisely so you cannot forget.
+Scaling leakage is small here — and note that the leaky version came out slightly *worse*, because a scaler fitted on all the data is not guaranteed to help the model, only to invalidate the test. That unpredictability is why this one survives in so many codebases: it rarely produces an obviously suspicious number. Treat it as a hygiene rule rather than a judgement call: anything fitted — a scaler, an imputer, a feature selector, a target transformation — is fitted on training folds only, and `Pipeline` exists precisely so you cannot forget.
 
 ## y-randomisation
 
