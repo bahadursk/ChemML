@@ -24,3 +24,22 @@ as a published baseline to compare against.
 
 The measurements are credited to the original publication. If you use this
 dataset in your own work, cite Delaney (2004).
+
+## `recent_drugs_chembl.csv`
+
+Fifty approved small-molecule drugs with a ChEMBL `first_approval` year of 2015 or later,
+used in Appendix A1 (Chapter 23, exercise 5) to measure the coverage gap between the
+solubility training set and modern approved chemistry.
+
+- **Source**: ChEMBL web API, `https://www.ebi.ac.uk/chembl/api/data/molecule.json`
+  with `max_phase=4&first_approval__gte=2015`, retrieved 23 December 2026. The first
+  fifty records by name, after keeping only `molecule_type == "Small molecule"` records
+  that carry a canonical SMILES.
+- **Fields**: `name` (ChEMBL `pref_name`), `first_approval` (year), `smiles`
+  (ChEMBL `canonical_smiles`).
+- **Licence**: ChEMBL data are released under CC BY-SA 3.0 by the European Bioinformatics
+  Institute. Please cite Zdrazil *et al.* (2024), doi:10.1093/nar/gkad1004.
+- **Known caveat**: `first_approval` is the earliest approval ChEMBL records for a
+  molecule, and a few entries (for example phenobarbital) carry a recent year because of a
+  later formulation or jurisdiction record rather than a first-in-human approval. The
+  exercise reports this rather than silently filtering it.
