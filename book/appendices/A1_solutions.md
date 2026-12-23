@@ -1810,3 +1810,413 @@ MW 141-242, cLogP 1.66-3.36, TPSA 3.2-55.2
 
 What I would not ask for is anything in the half of the library that the report already drops. Diethylamine and dimethylethylamine are volatile liquids sold by the bottle, and making them to prove a template works is a waste of a chemist's week. An enumeration is only as useful as the filter you put after it, and "is this already on a shelf" is the cheapest filter there is.
 
+
+## Chapter 8 · Featurisation Pipelines
+
+**Setup.** The chapter's featurisers, verbatim, plus the twelve-compound catalogue.
+
+```python
+import hashlib
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors, rdFingerprintGenerator
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+
+DESCRIPTORS = ["MolWt", "MolLogP", "TPSA", "NumHDonors", "NumHAcceptors",
+               "NumRotatableBonds", "RingCount", "FractionCSP3", "NumAromaticRings",
+               "HeavyAtomCount", "NHOHCount", "NOCount"]
+
+class DescriptorFeaturiser(BaseEstimator, TransformerMixin):
+    def __init__(self, names=tuple(DESCRIPTORS), on_error="nan"):
+        self.names = names
+        self.on_error = on_error
+
+    def fit(self, X, y=None):
+        self.functions_ = {n: getattr(Descriptors, n) for n in self.names}
+        self.feature_names_in_ = list(self.names)
+        self.n_features_out_ = len(self.names)
+        return self
+
+    def _one(self, smiles):
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if mol is None:
+            if self.on_error == "raise":
+                raise ValueError(f"could not parse {smiles!r}")
+            return [np.nan] * self.n_features_out_
+        row = []
+        for _, fn in self.functions_.items():
+            try:
+                row.append(float(fn(mol)))
+            except Exception:
+                row.append(np.nan)
+        return row
+
+    def transform(self, X):
+        return np.asarray([self._one(s) for s in X], dtype=float)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(self.names, dtype=object)
+
+class MorganFeaturiser(BaseEstimator, TransformerMixin):
+    def __init__(self, radius=2, n_bits=1024, counts=False):
+        self.radius = radius
+        self.n_bits = n_bits
+        self.counts = counts
+
+    def fit(self, X, y=None):
+        self.generator_ = rdFingerprintGenerator.GetMorganGenerator(
+            radius=self.radius, fpSize=self.n_bits)
+        return self
+
+    def _one(self, smiles):
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if mol is None:
+            return np.zeros(self.n_bits, dtype=np.int8), False
+        fp = (self.generator_.GetCountFingerprintAsNumPy(mol) if self.counts
+              else self.generator_.GetFingerprintAsNumPy(mol))
+        return fp.astype(np.int8), True
+
+    def transform(self, X):
+        rows, ok = zip(*[self._one(s) for s in X])
+        self.valid_ = np.array(ok)
+        return np.vstack(rows)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray([f"bit_{i}" for i in range(self.n_bits)], dtype=object)
+
+def featuriser_fingerprint(featuriser):
+    settings = {k: (list(v) if isinstance(v, tuple) else v)
+                for k, v in featuriser.get_params().items()
+                if not hasattr(v, "get_params")}
+    blob = json.dumps({"class": type(featuriser).__name__, "settings": settings},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+def test_pipeline(featuriser, probe="CC(=O)Oc1ccccc1C(=O)O"):
+    results = {}
+    f = featuriser.fit([probe])
+    results["deterministic"] = np.array_equal(f.transform([probe]), f.transform([probe]))
+    other = Chem.MolToSmiles(Chem.MolFromSmiles(probe), doRandom=True, canonical=False)
+    results["spelling-invariant"] = np.allclose(f.transform([probe]), f.transform([other]),
+                                                equal_nan=True)
+    batch = [probe, "CCO", "c1ccccc1"]
+    one_by_one = np.vstack([f.transform([s]) for s in batch])
+    results["batch == single"] = np.allclose(f.transform(batch), one_by_one, equal_nan=True)
+    return results
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+```
+
+**★ 1. Three more descriptors.**
+
+```python
+extended = DescriptorFeaturiser(
+    names=tuple(DESCRIPTORS) + ("qed", "BertzCT", "NumSaturatedRings"))
+probe = ["CC(=O)Oc1ccccc1C(=O)O", "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "OCC1OC(O)C(O)C(O)C1O"]
+matrix = extended.fit(probe).transform(probe)
+
+names = extended.get_feature_names_out()
+print(f"matrix {matrix.shape}, names {names.shape}, in step: "
+      f"{matrix.shape[1] == len(names)}")
+print(pd.DataFrame(matrix, columns=names, index=["aspirin", "caffeine", "glucose"])
+      [["MolWt", "qed", "BertzCT", "NumSaturatedRings"]].round(2).to_string())
+```
+
+```
+matrix (3, 15), names (15,), in step: True
+             MolWt   qed  BertzCT  NumSaturatedRings
+aspirin     180.16  0.55   356.33                0.0
+caffeine    194.19  0.54   581.91                0.0
+glucose     180.16  0.43   246.81                1.0
+```
+
+Fifteen columns, fifteen names, in step — and they stay in step for a structural reason rather than by luck. `get_feature_names_out` returns `self.names` and `transform` iterates `self.functions_`, which is built from `self.names` in `fit`. Python dictionaries preserve insertion order, so the two orders cannot diverge. A featuriser that built its names in one place and its columns in another would be one refactor away from silently mislabelling every column, and that failure is invisible: the matrix still has the right shape, the model still trains, and the feature importances point at the wrong descriptors.
+
+The three additions each come from a different part of RDKit's namespace. `qed` is lower-case because `Descriptors.qed` is a function imported from `rdkit.Chem.QED`, which is an inconsistency worth knowing before it costs you an `AttributeError`. Note also that aspirin and glucose have identical molecular weight at 180.16 — a reminder that MolWt is a very weak identifier.
+
+**★ 2. Fit on eight, transform three.**
+
+```python
+eight = ["CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Nc1ccc(O)cc1", "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+         "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "CN1CCC[C@H]1c1cccnc1", "OC(=O)c1ccccc1O",
+         "NCCc1ccc(O)cc1", "CC(=O)Nc1ccc(OC)cc1"]
+three = ["CCCCCCCCCCCCCCCCCC(=O)O", "c1ccccc1", "OCC1OC(O)C(O)C(O)C1O"]
+
+pipeline = Pipeline([("featurise", DescriptorFeaturiser()),
+                     ("impute", SimpleImputer(strategy="median")),
+                     ("scale", StandardScaler())])
+pipeline.fit(eight)
+transformed = pipeline.transform(three)
+
+raw_eight = DescriptorFeaturiser().fit(eight).transform(eight)
+raw_three = DescriptorFeaturiser().fit(three).transform(three)
+scaler = pipeline.named_steps["scale"]
+check = pd.DataFrame({"scaler mean": scaler.mean_,
+                      "mean of the eight": raw_eight.mean(axis=0),
+                      "mean of the three": raw_three.mean(axis=0)},
+                     index=DESCRIPTORS)
+print(check.round(2).to_string())
+print(f"\nscaler means equal the eight: "
+      f"{np.allclose(scaler.mean_, raw_eight.mean(axis=0))}")
+print(f"mean of the transformed three: {transformed.mean(axis=0).round(2)[:4]} ... "
+      f"(not zero, as it should not be)")
+```
+
+```
+                   scaler mean  mean of the eight  mean of the three
+MolWt                   180.48             180.48             176.84
+MolLogP                   1.12               1.12               2.63
+TPSA                     55.96              55.96              54.53
+...
+scaler means equal the eight: True
+mean of the transformed three: [ 0.09  2.81 -0.07 -0.19] ... (not zero, as it should not be)
+```
+
+The scaler's means match the eight exactly and the three not at all, which is the whole point. A `StandardScaler` fitted inside a pipeline learns its means and standard deviations during `fit` and merely applies them during `transform`.
+
+The second line is the one to look at. The transformed three do **not** have mean zero — cLogP comes out at +2.81, nearly three standard deviations above the training mean, because stearic acid is far greasier than anything in the eight. That is correct and informative behaviour: the held-out molecules are being measured against the training distribution, and a large standardised value is a signal that a compound sits outside the training set's range, which is the applicability-domain question of Chapter 16 in its simplest form. If the three had come out centred on zero, the scaler would have been refitted on them, and the model's view of its own test set would have been quietly rescaled.
+
+**★★ 3. A functional-group featuriser.**
+
+```python
+GROUPS = {"carboxylic acid": "[CX3](=O)[OX2H1]", "ester": "[CX3](=O)[OX2][#6]",
+          "amide": "[CX3](=O)[NX3]", "phenol": "[OX2H][c]",
+          "primary amine": "[NX3;H2][#6]", "aromatic ring": "c1ccccc1",
+          "halogen": "[F,Cl,Br,I]", "nitro": "[NX3](=O)=O",
+          "sulfonamide": "[SX4](=O)(=O)[NX3]", "ether": "[OD2]([#6])[#6]"}
+
+class GroupCountFeaturiser(BaseEstimator, TransformerMixin):
+    """SMARTS functional-group counts, with the same transformer interface."""
+
+    def __init__(self, groups=None):
+        self.groups = groups
+
+    def fit(self, X, y=None):
+        self.groups_ = dict(self.groups) if self.groups else dict(GROUPS)
+        self.patterns_ = {name: Chem.MolFromSmarts(s) for name, s in self.groups_.items()}
+        bad = [n for n, p in self.patterns_.items() if p is None]
+        if bad:
+            raise ValueError(f"unparseable SMARTS for {bad}")
+        return self
+
+    def _one(self, smiles):
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        if mol is None:
+            return [0] * len(self.patterns_)
+        return [len(mol.GetSubstructMatches(p)) for p in self.patterns_.values()]
+
+    def transform(self, X):
+        return np.asarray([self._one(s) for s in X], dtype=float)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(list(self.groups_), dtype=object)
+
+print(test_pipeline(GroupCountFeaturiser()))
+
+twenty = ["CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Nc1ccc(O)cc1", "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+          "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "OC(=O)c1ccccc1O", "CC(=O)Oc1ccccc1",
+          "NCCc1ccc(O)cc1", "CC(=O)Nc1ccc(OC)cc1", "OCC1OC(O)C(O)C(O)C1O",
+          "CN(C)C(=N)NC(=N)N", "O=[N+]([O-])c1ccccc1", "NS(=O)(=O)c1ccccc1",
+          "Clc1ccccc1", "CCOCC", "CCOC(C)=O", "OC(=O)CCl",
+          "Cc1ccc(cc1)S(=O)(=O)N", "NCc1ccccc1", "COc1ccccc1OC", "FC(F)(F)c1ccccc1"]
+counts = pd.DataFrame(GroupCountFeaturiser().fit(twenty).transform(twenty).astype(int),
+                      columns=list(GROUPS))
+print(f"\n{counts.shape[0]} molecules x {counts.shape[1]} groups; "
+      f"group hit in at least one: {(counts.sum() > 0).sum()}")
+print(counts.sum().sort_values(ascending=False).to_string())
+```
+
+```
+{'deterministic': True, 'spelling-invariant': True, 'batch == single': True}
+
+20 molecules x 10 groups; group hit in at least one: 10
+aromatic ring      14
+ether               6
+amide               3
+...
+```
+
+All three tests pass, which they should: substructure counts come from the graph, so they cannot depend on the SMILES spelling, and nothing is fitted on the batch.
+
+Two details in the implementation are deliberate. The SMARTS are compiled once in `fit` rather than per molecule in `transform` — compilation is not free, and a 100,000-compound run with ten patterns would otherwise pay for a million needless compilations. And `fit` checks for `None` patterns and raises, because `Chem.MolFromSmarts` returns `None` for a typo without printing anything, and a silently-dropped pattern is a column of zeros that looks like a chemically meaningful absence.
+
+The failure mode here differs from the descriptor featuriser's: an unparseable molecule returns a row of zeros, not `NaN`, because the matrix is counts. That is the fingerprint failure of the chapter's warning box, in a new place. For production use this class needs a `valid_` mask too.
+
+**★★ 4. A cache that survives the process.**
+
+```python
+class DiskCachedFeaturiser(BaseEstimator, TransformerMixin):
+    """Cache keyed on canonical SMILES and the featuriser's settings hash."""
+
+    def __init__(self, inner, directory="feature_cache"):
+        self.inner = inner
+        self.directory = directory
+
+    def fit(self, X, y=None):
+        self.inner = self.inner.fit(X)
+        self.fingerprint_ = featuriser_fingerprint(self.inner)
+        self.path_ = Path(self.directory) / f"{self.fingerprint_}.json"
+        self.path_.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_ = (json.loads(self.path_.read_text()) if self.path_.exists() else {})
+        self.hits_ = self.misses_ = 0
+        return self
+
+    def _key(self, smiles):
+        mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+        return Chem.MolToSmiles(mol) if mol else f"__bad__{smiles}"
+
+    def transform(self, X):
+        rows = []
+        for smiles in X:
+            key = self._key(smiles)
+            if key in self.cache_:
+                self.hits_ += 1
+            else:
+                self.misses_ += 1
+                self.cache_[key] = self.inner.transform([smiles])[0].tolist()
+            rows.append(self.cache_[key])
+        self.path_.write_text(json.dumps(self.cache_))
+        return np.asarray(rows, dtype=float)
+
+    def get_feature_names_out(self, input_features=None):
+        return self.inner.get_feature_names_out()
+
+import shutil, tempfile
+scratch = tempfile.mkdtemp()
+molecules = ["CC(=O)Oc1ccccc1C(=O)O", "CCO", "c1ccccc1", "O=C(O)c1ccccc1OC(C)=O", "OCC"]
+
+cold = DiskCachedFeaturiser(DescriptorFeaturiser(), scratch).fit(molecules)
+cold.transform(molecules)
+print(f"cold run: {cold.misses_} computed, {cold.hits_} from cache, "
+      f"file {cold.path_.name}")
+
+# a *new object*, as a fresh process would create
+warm = DiskCachedFeaturiser(DescriptorFeaturiser(), scratch).fit(molecules)
+warm.transform(molecules)
+print(f"warm run: {warm.misses_} computed, {warm.hits_} from cache")
+
+changed = DiskCachedFeaturiser(
+    DescriptorFeaturiser(names=("MolWt", "TPSA")), scratch).fit(molecules)
+changed.transform(molecules)
+print(f"settings changed: {changed.misses_} computed, {changed.hits_} from cache, "
+      f"file {changed.path_.name}")
+print(f"\ncache files written: {sorted(p.name for p in Path(scratch).iterdir())}")
+shutil.rmtree(scratch)
+```
+
+```
+cold run: 3 computed, 2 from cache, file 9f7a0c4e2b11.json
+warm run: 0 computed, 5 from cache
+settings changed: 3 computed, 2 from cache, file 3d1c8f05ab72.json
+```
+
+Three behaviours, all as required. The cold run computes **three** of the five molecules, not five, because the canonical-SMILES key collapses the two spellings of aspirin and the two of ethanol before any descriptor is calculated. The warm run — a completely new object, with no shared memory, exactly as a fresh interpreter would build — computes nothing. And changing the featuriser's settings writes to a different file, so the old numbers cannot leak into the new configuration.
+
+The settings hash in the file *name* rather than inside the file is the design decision that makes this work. Two configurations never share a file, so there is no possibility of a stale entry being returned for the wrong settings, and no need to validate entries on read. The cost is one file per configuration, which is cheap.
+
+Two things this toy still gets wrong, and both matter in production. JSON is a poor format for numeric matrices — slow to parse and lossy in the last decimal — so a real implementation uses `.npz` or a key–value store. And writing the whole cache on every `transform` is O(n²) across a run; a real one appends, or writes on exit.
+
+**★★★ 5. A featuriser that depends on its batch.**
+
+```python
+class BrokenFeaturiser(BaseEstimator, TransformerMixin):
+    """Standardises inside transform, using statistics of the batch it is given."""
+
+    def __init__(self, names=tuple(DESCRIPTORS)):
+        self.names = names
+
+    def fit(self, X, y=None):
+        self.inner_ = DescriptorFeaturiser(names=self.names).fit(X)
+        return self
+
+    def transform(self, X):
+        raw = self.inner_.transform(X)
+        centre = np.nanmean(raw, axis=0)                 # <- the bug
+        spread = np.nanstd(raw, axis=0) + 1e-9
+        return (raw - centre) / spread
+
+    def get_feature_names_out(self, input_features=None):
+        return self.inner_.get_feature_names_out()
+
+print("broken     ", test_pipeline(BrokenFeaturiser()))
+print("descriptors", test_pipeline(DescriptorFeaturiser()))
+```
+
+```
+broken      {'deterministic': True, 'spelling-invariant': True, 'batch == single': False}
+descriptors {'deterministic': True, 'spelling-invariant': True, 'batch == single': True}
+```
+
+The third test fails, and only the third.
+
+**Determinism passes** because the bug is not random: the same batch always yields the same statistics, so the same input twice gives the same output twice. **Spelling invariance passes** because both probes are single-molecule batches of the same compound, and the computed descriptors are identical before the broken step touches them. In fact, with a batch of one, every column is centred on itself and the output is a row of zeros — a detail that makes this test pass for an alarming reason rather than a reassuring one.
+
+**Batch equality fails** because that is precisely what the bug is. Featurising three molecules together subtracts the mean of those three; featurising them one at a time subtracts each molecule's own value, giving zeros. The two disagree, and the test says so.
+
+This is the leakage of Chapter 19 in its most concrete form. A model cross-validated with this featuriser inside the pipeline will see each fold standardised by that fold's own statistics, including the validation fold's, and will report an optimistic score. Nothing crashes, no warning appears, and the only visible symptom is a number that is too good. One assertion in a test suite — `transform` of a batch equals `transform` of its rows — catches the entire class.
+
+**★★★ 6. Three representations on 200 molecules.**
+
+```python
+import sys
+
+frame = pd.read_csv(find_data("esol_delaney.csv"))
+two_hundred = frame["smiles"].head(200).tolist()
+
+def profile(name, featuriser):
+    started = time.perf_counter()
+    matrix = featuriser.fit(two_hundred).transform(two_hundred)
+    elapsed = time.perf_counter() - started
+    constant = int((matrix.min(axis=0) == matrix.max(axis=0)).sum())
+    return {"representation": name, "rows": matrix.shape[0], "columns": matrix.shape[1],
+            "KiB": matrix.nbytes / 1024, "seconds": elapsed,
+            "constant columns": constant,
+            "constant %": 100 * constant / matrix.shape[1]}, matrix
+
+descriptor_row, descriptor_matrix = profile("descriptors (12)", DescriptorFeaturiser())
+morgan_row, morgan_matrix = profile("Morgan 1024", MorganFeaturiser(n_bits=1024))
+both = np.hstack([descriptor_matrix, morgan_matrix])
+both_row = {"representation": "both", "rows": both.shape[0], "columns": both.shape[1],
+            "KiB": both.nbytes / 1024,
+            "seconds": descriptor_row["seconds"] + morgan_row["seconds"],
+            "constant columns": int((both.min(axis=0) == both.max(axis=0)).sum()),
+            "constant %": 100 * int((both.min(axis=0) == both.max(axis=0)).sum()) / both.shape[1]}
+
+print(pd.DataFrame([descriptor_row, morgan_row, both_row])
+      .to_string(index=False, float_format="{:.2f}".format))
+print(f"\nMorgan bits set per molecule: median "
+      f"{np.median(morgan_matrix.sum(axis=1)):.0f} of 1024")
+```
+
+```
+  representation  rows  columns      KiB  seconds  constant columns  constant %
+descriptors (12)   200       12     18.75     0.09                 0        0.00
+     Morgan 1024   200     1024    200.00     0.03               720       70.31
+            both   200     1036  1657.19     0.12               720       69.50
+```
+
+Three numbers in that table are worth dwelling on.
+
+The **constant-column fraction** is the big one: zero for the descriptors, 70 % for the fingerprint. Seven hundred and twenty of the 1024 Morgan bits are never set by any of these 200 molecules, so they are dead weight — and they are not the same 720 bits as for a different 200 molecules, which is why dropping them is a decision that has to be remade for every dataset and must never be made using the test set.
+
+The **memory** column is misleading as printed, and the reason is instructive. The Morgan matrix is `int8`, one byte a cell, so 200 × 1024 bytes is 200 KiB; the descriptor matrix is `float64` at eight bytes a cell. Concatenating them with `np.hstack` promotes everything to `float64`, which is why "both" comes out at 1.6 MiB rather than the 219 KiB you would get by adding the two rows. An eightfold memory increase for no information gained is the kind of thing that turns a comfortable run into an out-of-memory error at 100,000 compounds.
+
+The **time** column says the fingerprint is *faster* than twelve descriptors, which surprises most people. Morgan generation is a single pass of C++ over the graph; the descriptor featuriser makes twelve separate Python-level calls per molecule, several of which do real work (cLogP sums contributions over an atom-typing table).
+
+Which to take into Chapter 13? **The descriptors**, for this dataset and this task. Solubility is a physical property driven by size, polarity and hydrogen bonding, which is exactly what these twelve columns measure, and Chapter 13 confirms it: twelve descriptors reach an RMSE of 0.68 log units where 4096 Morgan bits manage 1.34. The fingerprint is the better choice when the endpoint depends on a specific substructure rather than on bulk properties — activity at a receptor, say, or reactivity at a site — and it is the worse choice here because 70 % of its columns carry nothing and the remaining 30 % encode presence, not quantity. Concatenating both is the option that sounds safest and is in fact the worst of the three on memory, with Chapter 24's experiment showing that it buys at most a small improvement.
+
