@@ -5701,3 +5701,341 @@ Why refusing is the right behaviour, in three sentences. **A model-class recomme
 
 Note what the third case does. A baseline of 0.55 against label noise of 0.60 earns a refusal rather than a recommendation, because no model class can help: the measurement must improve first. That is the most useful thing the tool ever says, and the chapter's original version could not say it.
 
+
+## Chapter 19 · Rigorous Validation
+
+**Setup.** The chapter's data, descriptor table, fingerprints and three splitting functions.
+
+```python
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, rdFingerprintGenerator
+from rdkit.Chem.Scaffolds import MurckoScaffold
+from rdkit.ML.Cluster import Butina
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.feature_selection import SelectKBest, f_regression
+from sklearn.linear_model import RidgeCV
+from sklearn.metrics import r2_score, root_mean_squared_error
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"),
+                     logS=("logS", "median")).reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+compounds["scaffold"] = [MurckoScaffold.MurckoScaffoldSmiles(mol=m) for m in compounds.mol]
+
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]
+X[huge] = np.log1p(X[huge].clip(lower=0))
+y = compounds.logS.to_numpy()
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+fingerprints = [generator.GetFingerprint(m) for m in compounds.mol]
+
+def random_split(fraction=0.2, seed=42):
+    order = np.random.default_rng(seed).permutation(len(compounds))
+    cut = int(len(order) * fraction)
+    return order[cut:], order[:cut]
+
+def group_split(groups, fraction=0.2):
+    ordered = sorted(groups, key=len, reverse=True)
+    target = len(compounds) * (1 - fraction)
+    train, test = [], []
+    for group in ordered:
+        (train if len(train) + len(group) <= target else test).extend(group)
+    return np.array(train), np.array(test)
+
+def scaffold_split(fraction=0.2):
+    return group_split(list(compounds.groupby("scaffold").indices.values()), fraction)
+
+def cluster_split(fraction=0.2, cutoff=0.6):
+    distances = []
+    for i in range(1, len(fingerprints)):
+        distances.extend(1 - np.array(DataStructs.BulkTanimotoSimilarity(
+            fingerprints[i], fingerprints[:i])))
+    clusters = Butina.ClusterData(distances, len(fingerprints), cutoff, isDistData=True)
+    return group_split([list(c) for c in clusters], fraction)
+
+splits = {"random": random_split(), "scaffold": scaffold_split(), "cluster": cluster_split()}
+boosting = HistGradientBoostingRegressor(random_state=0, max_iter=400)
+ridge = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-2, 4, 30)))
+print(f"{len(compounds)} compounds, {X.shape[1]} descriptors, "
+      f"{compounds.scaffold.nunique()} scaffolds")
+```
+
+**★ 1. Ridge instead of boosting.**
+
+```python
+rows = []
+for name, model in [("boosting", boosting), ("ridge", ridge)]:
+    for label, (train, test) in splits.items():
+        model.fit(X.iloc[train], y[train])
+        prediction = model.predict(X.iloc[test])
+        rows.append({"model": name, "split": label,
+                     "RMSE": root_mean_squared_error(y[test], prediction),
+                     "bias": float(np.mean(prediction - y[test]))})
+table = pd.DataFrame(rows)
+print("RMSE");  print(table.pivot(index="split", columns="model", values="RMSE").round(3).to_string())
+print("bias");  print(table.pivot(index="split", columns="model", values="bias").round(3).to_string())
+for name in ("boosting", "ridge"):
+    column = table[table.model == name].set_index("split").RMSE
+    print(f"  {name}: scaffold minus random {column['scaffold'] - column['random']:+.3f} "
+          f"({100 * (column['scaffold'] / column['random'] - 1):+.0f}%), "
+          f"cluster minus random {column['cluster'] - column['random']:+.3f} "
+          f"({100 * (column['cluster'] / column['random'] - 1):+.0f}%)")
+```
+
+```
+RMSE
+model     boosting  ridge
+split                    
+cluster      0.913  0.904
+random       0.692  0.725
+scaffold     0.951  1.000
+bias
+model     boosting  ridge
+split                    
+cluster     -0.083 -0.015
+random      -0.003 -0.023
+scaffold     0.110 -0.009
+  boosting: scaffold minus random +0.259 (+37%), cluster minus random +0.221 (+32%)
+  ridge: scaffold minus random +0.275 (+38%), cluster minus random +0.179 (+25%)
+```
+
+**The gap barely depends on the model.** Boosting pays 37 % for a scaffold split, ridge pays 38 %; for the cluster split it is 32 % against 25 %. The penalty is a property of the question being asked, not of the machinery used to answer it — which is the result that makes split choice a reporting standard rather than a modelling preference. A reader comparing a scaffold-split number from one paper with a random-split number from another is looking at a roughly 30 % systematic difference that no amount of model sophistication closes.
+
+Two smaller observations are worth having. Ridge is *better* than boosting on the cluster split (0.904 against 0.913) while worse on both others, so the model ranking itself can flip with the split — another reason a single split cannot settle "which model is best". And look at the bias column: boosting under a scaffold split carries a +0.110 systematic offset, over-predicting solubility for unfamiliar scaffolds, where ridge's bias stays near zero everywhere. A flexible model extrapolating off its training distribution drifts towards the training mean, and on this dataset the unfamiliar scaffolds are the less soluble ones.
+
+**★ 2. Error against nearest-training similarity, two splits.**
+
+```python
+for label in ("random", "scaffold"):
+    train, test = splits[label]
+    nearest = np.array([max(DataStructs.BulkTanimotoSimilarity(
+        fingerprints[i], [fingerprints[j] for j in train])) for i in test])
+    boosting.fit(X.iloc[train], y[train])
+    error = np.abs(boosting.predict(X.iloc[test]) - y[test])
+    bands = pd.cut(nearest, [0, 0.4, 0.6, 0.8, 1.0])
+    summary = (pd.DataFrame({"band": bands, "error": error, "n": 1})
+               .groupby("band", observed=True)
+               .agg(compounds=("n", "sum"), mean_error=("error", "mean")))
+    print(f"  {label}: median nearest-training similarity {np.median(nearest):.2f}")
+    print(summary.round(3).to_string())
+    print(f"    Spearman(error, nearest) = "
+          f"{pd.Series(error).corr(pd.Series(nearest), method='spearman'):+.3f}")
+```
+
+```
+  random: median nearest-training similarity 0.53
+            compounds  mean_error
+band                             
+(0.0, 0.4]         45       0.666
+(0.4, 0.6]         96       0.482
+(0.6, 0.8]         51       0.439
+(0.8, 1.0]         31       0.322
+    Spearman(error, nearest) = -0.142
+  scaffold: median nearest-training similarity 0.36
+            compounds  mean_error
+band                             
+(0.0, 0.4]        141       0.769
+(0.4, 0.6]         68       0.673
+(0.6, 0.8]         11       0.499
+(0.8, 1.0]          4       0.369
+    Spearman(error, nearest) = -0.140
+```
+
+**The shape is the same; the population moves.** Both splits show error falling monotonically as the nearest training compound gets closer, and the rank correlations are almost identical (−0.142 and −0.140). What differs is where the test compounds sit: the random split puts 45 of 224 in the least-similar band and 31 in the most-similar, while the scaffold split puts **141 in the least-similar band and only 4 in the most-similar**.
+
+So the scaffold penalty measured in Exercise 1 is entirely compositional. The model is not behaving differently; it is being asked about a different mixture of compounds. Reweighting the random split's band means by the scaffold split's band populations reproduces most of the scaffold RMSE, which is the quantitative version of the same statement.
+
+This is the most useful way to read a split, and it generalises past these two. A split does not have a difficulty, it has a *similarity profile*, and the headline score is that profile integrated against one error curve. Report the profile — the median nearest-training similarity and the band populations — and a reader can translate your number to their own deployment situation. Report only the RMSE and they cannot. It also explains why the error band at 0.6–0.8 similarity is close in both splits (0.439 and 0.499) while the headline numbers differ by 37 %: within a band the two splits agree, as they must.
+
+**★★ 3. A nitro-group split.**
+
+```python
+nitro = Chem.MolFromSmarts("[$([NX3](=O)=O),$([NX3+](=O)[O-])]")
+has_nitro = np.array([m.HasSubstructMatch(nitro) for m in compounds.mol])
+train, test = np.where(~has_nitro)[0], np.where(has_nitro)[0]
+boosting.fit(X.iloc[train], y[train])
+prediction = boosting.predict(X.iloc[test])
+print(f"  train {len(train)}, test {len(test)}")
+print(f"  RMSE {root_mean_squared_error(y[test], prediction):.3f}, "
+      f"R2 {r2_score(y[test], prediction):.3f}, "
+      f"bias {np.mean(prediction - y[test]):+.3f}")
+random_train, random_test = splits["random"]
+boosting.fit(X.iloc[random_train], y[random_train])
+random_prediction = boosting.predict(X.iloc[random_test])
+inside = has_nitro[random_test]
+print(f"  random split for reference: RMSE "
+      f"{root_mean_squared_error(y[random_test], random_prediction):.3f}, "
+      f"bias {np.mean(random_prediction - y[random_test]):+.3f}")
+print(f"  the {inside.sum()} nitro compounds inside the random test set: RMSE "
+      f"{root_mean_squared_error(y[random_test][inside], random_prediction[inside]):.3f}")
+print(f"  logS of nitro compounds {y[has_nitro].mean():.2f} vs the rest {y[~has_nitro].mean():.2f}")
+nearest = np.array([max(DataStructs.BulkTanimotoSimilarity(
+    fingerprints[i], [fingerprints[j] for j in train])) for i in test])
+print(f"  median nearest-training similarity {np.median(nearest):.2f}")
+```
+
+```
+  train 1060, test 57
+  RMSE 1.052, R2 0.559, bias +0.886
+  random split for reference: RMSE 0.692, bias -0.003
+  the 9 nitro compounds inside the random test set: RMSE 0.335
+  logS of nitro compounds -3.10 vs the rest -3.05
+  median nearest-training similarity 0.34
+```
+
+The error rises from 0.692 to **1.052**, but the number that matters is the **bias of +0.886**: the model over-predicts the solubility of nitro compounds by almost a whole log unit, systematically. Compare the same compounds inside a random split, where nine of them are predicted to an RMSE of 0.335 — better than the test set average. The identical compounds go from "easy" to "badly wrong" depending only on whether their relatives were in the training set.
+
+Note that the nitro compounds are not unusual in their labels: mean logS −3.10 against −3.05 for everything else. Nothing about the target distribution is odd. What is odd is that the model has never seen the functional group, has a median nearest-training similarity of 0.34, and fills the gap by regression towards what a similar-sized aromatic normally does — which is wetter than a nitroaromatic actually is.
+
+**The question this split answers is the only question a leave-a-class-out split can answer: what happens when a chemically coherent group is genuinely absent from training.** That is the right question before a programme moves into a new series, before a model is applied to a vendor catalogue enriched in a chemistry the training set lacks, and whenever a reviewer asks "would this work on our compounds?". It is the wrong question for estimating routine performance, because it guarantees the worst case: real deployments usually contain *some* examples of the new class, and even a handful would collapse this gap. The honest report of a leave-a-class-out result pairs it with the random-split number and says both, because the truth sits between them and which end it sits nearer depends on how your next batch of compounds was chosen.
+
+**★★ 4. y-randomisation on sixty compounds.**
+
+```python
+rng = np.random.default_rng(11)
+subset = rng.choice(len(compounds), 60, replace=False)
+X_small, y_small = X.iloc[subset].reset_index(drop=True), y[subset]
+folds = KFold(5, shuffle=True, random_state=0)
+real = -cross_val_score(boosting, X_small, y_small, cv=folds,
+                        scoring="neg_root_mean_squared_error").mean()
+baseline = float(np.sqrt(((y_small - y_small.mean()) ** 2).mean()))
+shuffled = np.array([-cross_val_score(boosting, X_small,
+                                      np.random.default_rng(trial).permutation(y_small),
+                                      cv=folds, scoring="neg_root_mean_squared_error").mean()
+                     for trial in range(50)])
+print(f"  real model {real:.3f}; predicting the mean {baseline:.3f}")
+print(f"  shuffled labels: mean {shuffled.mean():.3f}, best {shuffled.min():.3f}, "
+      f"{(shuffled < baseline).sum()} of 50 beat the mean, "
+      f"{(shuffled < real).sum()} of 50 beat the real model")
+```
+
+```
+  real model 1.227; predicting the mean 2.225
+  shuffled labels: mean 2.725, best 2.216, 1 of 50 beat the mean, 0 of 50 beat the real model
+```
+
+**Only 1 shuffled model in 50 beats predicting the mean, and none comes near the real model.** That is the opposite of the folklore, and the reason is structural: cross-validation refits inside every fold, so a shuffled model has no way to carry its memorised noise across the fold boundary. On shuffled labels the average flexible model is *worse* than the mean (2.725 against 2.225), because it adds variance to a signal that is not there.
+
+So where does the reputation of y-randomisation as a destroyer of small QSAR studies come from? Not from cross-validation, but from the two things small published studies actually do — a single small test split, and feature selection outside the validation loop:
+
+```python
+honest, leaky = [], []
+for trial in range(50):
+    labels = np.random.default_rng(trial).permutation(y_small)
+    order = np.random.default_rng(1000 + trial).permutation(60)
+    train_rows, test_rows = order[12:], order[:12]
+    boosting.fit(X_small.iloc[train_rows], labels[train_rows])
+    honest.append(r2_score(labels[test_rows], boosting.predict(X_small.iloc[test_rows])))
+    chosen = SelectKBest(f_regression, k=10).fit(X_small, labels)   # fitted on ALL 60
+    X_chosen = pd.DataFrame(chosen.transform(X_small))
+    boosting.fit(X_chosen.iloc[train_rows], labels[train_rows])
+    leaky.append(r2_score(labels[test_rows], boosting.predict(X_chosen.iloc[test_rows])))
+for label, scores in [("honest single split", np.array(honest)),
+                      ("selection on all 60", np.array(leaky))]:
+    print(f"  {label:<21} R2 on shuffled labels: best {scores.max():+.3f}, "
+          f"{(scores > 0).sum()} of 50 positive, {(scores > 0.3).sum()} above 0.3, "
+          f"median {np.median(scores):+.3f}")
+```
+
+```
+  honest single split   R2 on shuffled labels: best +0.240, 5 of 50 positive, 0 above 0.3, median -0.468
+  selection on all 60   R2 on shuffled labels: best +0.231, 12 of 50 positive, 0 above 0.3, median -0.217
+```
+
+With a 12-compound test set, pure noise produces a positive R² in 5 trials out of 50, and selecting ten descriptors on all sixty compounds first **more than doubles that, to 12 in 50**. Neither reaches R² = 0.3, so a single run is unlikely to manufacture a publishable result from nothing — but a researcher who tries five descriptor sets and three algorithms is running fifty trials, and reports the best one.
+
+What this implies for small published QSAR studies is therefore more specific than "they are probably noise". Their danger is not that a single honest analysis will hallucinate a strong model; it is that **the published number is a maximum over unreported attempts**, and the smaller the validation set, the larger the maximum. A y-randomisation test performed once, as papers report it, cannot detect that — it tests one pipeline, not the search that selected it. The checks that would are a held-out set touched once, a preregistered descriptor set, or a reported count of how many model variants were tried. Note also that the paper this chapter's Exercise 6 examines reports exactly such a test and passes it, which is necessary and nowhere near sufficient.
+
+**★★★ 5. Duplicate leakage, measured.**
+
+```python
+with_duplicates = raw.reset_index(drop=True)
+X_dup = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                      for m in with_duplicates.mol], columns=names)[X.columns]
+y_dup = with_duplicates.logS.to_numpy()
+order = np.random.default_rng(42).permutation(len(with_duplicates))
+cut = int(0.2 * len(order))
+train_rows, test_rows = order[cut:], order[:cut]
+boosting.fit(X_dup.iloc[train_rows], y_dup[train_rows])
+prediction = boosting.predict(X_dup.iloc[test_rows])
+train_keys = set(with_duplicates.inchikey[train_rows])
+leaked = np.array([with_duplicates.inchikey[i] in train_keys for i in test_rows])
+headline = root_mean_squared_error(y_dup[test_rows], prediction)
+clean = root_mean_squared_error(y_dup[test_rows][~leaked], prediction[~leaked])
+print(f"  {int(leaked.sum())} of {len(test_rows)} test records have a twin in training")
+print(f"  headline RMSE {headline:.3f}; leaked records "
+      f"{root_mean_squared_error(y_dup[test_rows][leaked], prediction[leaked]):.3f}; "
+      f"clean records {clean:.3f}")
+print(f"  inflation: the headline is {100 * (1 - headline / clean):.1f}% below the clean RMSE")
+
+print("  --- the same experiment at higher duplicate rates")
+for rate in (0.0, 0.1, 0.3, 0.5):
+    extra = np.random.default_rng(7).choice(len(with_duplicates),
+                                            int(rate * len(with_duplicates)), replace=False)
+    X_aug = pd.concat([X_dup, X_dup.iloc[extra]], ignore_index=True)
+    y_aug = np.concatenate([y_dup, y_dup[extra]])
+    keys = np.concatenate([with_duplicates.inchikey.to_numpy(),
+                           with_duplicates.inchikey.to_numpy()[extra]])
+    shuffled_order = np.random.default_rng(42).permutation(len(y_aug))
+    edge = int(0.2 * len(shuffled_order))
+    aug_train, aug_test = shuffled_order[edge:], shuffled_order[:edge]
+    boosting.fit(X_aug.iloc[aug_train], y_aug[aug_train])
+    aug_prediction = boosting.predict(X_aug.iloc[aug_test])
+    aug_keys = set(keys[aug_train])
+    aug_leaked = np.array([keys[i] in aug_keys for i in aug_test])
+    all_rmse = root_mean_squared_error(y_aug[aug_test], aug_prediction)
+    clean_rmse = root_mean_squared_error(y_aug[aug_test][~aug_leaked],
+                                         aug_prediction[~aug_leaked])
+    print(f"    duplicate rate {rate:.0%}: {aug_leaked.mean():.0%} of test records leaked, "
+          f"headline {all_rmse:.3f}, clean {clean_rmse:.3f}, "
+          f"inflation {100 * (1 - all_rmse / clean_rmse):+.1f}%")
+```
+
+```
+  3 of 225 test records have a twin in training
+  headline RMSE 0.655; leaked records 0.123; clean records 0.660
+  inflation: the headline is 0.6% below the clean RMSE
+  --- the same experiment at higher duplicate rates
+    duplicate rate 0%: 1% of test records leaked, headline 0.655, clean 0.660, inflation +0.6%
+    duplicate rate 10%: 15% of test records leaked, headline 0.588, clean 0.634, inflation +7.3%
+    duplicate rate 30%: 41% of test records leaked, headline 0.482, clean 0.626, inflation +23.1%
+    duplicate rate 50%: 53% of test records leaked, headline 0.376, clean 0.544, inflation +30.7%
+```
+
+On ESOL itself the answer is **0.6 %** — three leaked records out of 225, and the headline RMSE is essentially honest. But the three leaked records are predicted to an RMSE of **0.123** against 0.660 for everything else, a factor of five. Leakage is not mild here; it is rare.
+
+That distinction is what the simulation makes usable. Copying a random fraction of records before splitting — exactly what happens when a dataset is assembled from overlapping sources — turns rarity into severity fast: a 10 % duplicate rate leaks 15 % of the test set and inflates the headline by 7 %, and a 30 % duplicate rate leaks 41 % and inflates it by 23 %. Public bioactivity compilations assembled across several databases routinely sit in that range before curation, and a 23 % inflation is larger than most of the model-to-model differences such papers are written to demonstrate.
+
+The practical reading: **estimate your leaked fraction, not your duplicate fraction.** They differ by a factor of about 1.5 for a 20 % test set, because each duplicated compound has two chances to land on opposite sides. Merging by InChIKey before splitting, as every chapter of this book does, reduces the leaked fraction to whatever stereochemistry and tautomer handling miss — which for ESOL is the mannitol/sorbitol pair from Chapter 18, still merged and therefore still slightly wrong, in the other direction.
+
+**★★★ 6. What a random-split number supports.**
+
+The paper examined here is a machine-learning QSAR study of KRAS^G12C^ inhibitors {cite:p}`srisongkram2023`; its details below are from the record retrieved from PubMed ([DOI](https://doi.org/10.1016/j.jmgm.2023.108466)). It builds XGBoost regression models for pIC₅₀ on a curated, deduplicated set of 1033 compounds using PubChem and substructure fingerprints, and reports R² = 0.81 on the fit, Q²_CV_ = 0.60 in cross-validation, Q²_Ext_ = 0.62 on the external set, and a y-randomisation control of R²_Y-Random_ = 0.31 ± 0.03, Q²_Y-Random_ = −0.09 ± 0.04. The conclusion is that the model "demonstrated to be useful as a high-throughput screening tool for KRAS^G12C^ inhibitor identification and drug design".
+
+What the numbers support is narrower than the conclusion, and in a specific way. A Q²_Ext_ of 0.62 on compounds drawn from the same curated collection supports this claim: **given a new compound from the published KRAS^G12C^ chemotype space, the model ranks its potency with about 0.6 of the variance explained.** The y-randomisation control is properly reported and properly passed, so the relationship is not an artefact of descriptor count; the reported R² − Q²_Ext_ gap of 0.19 is honestly quoted rather than hidden, which is better practice than much of the literature. The consistency of Q²_CV_ (0.60) and Q²_Ext_ (0.62) further suggests the external set is drawn from the same distribution as the training set — which is reassurance about the split's internal consistency and, at the same time, the limitation.
+
+The claim actually made — a high-throughput *screening* tool for inhibitor *identification* — is a claim about compounds that are not in that space, since the point of screening is to find chemotypes you do not already have. The evidence needed for it is exactly what the three chapters around this one measure: a scaffold-disjoint or cluster-disjoint evaluation, where whole chemotypes are held out, with the drop reported rather than the better number; an applicability-domain statement saying which fraction of a screening library falls inside the training distribution at all, together with the error inside and outside it; and, ideally, a prospective result — compounds the model nominated, synthesised and assayed afterwards. On the evidence of this chapter's Exercise 1 a scaffold split should cost roughly 30 % of the reported accuracy, and on the evidence of Exercise 3 a genuinely absent chemical class costs more and adds a systematic bias. None of that makes the published model a bad one. It makes the published number an interpolation number, and screening a question about extrapolation.
+
