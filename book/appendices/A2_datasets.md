@@ -6,10 +6,47 @@ Two kinds of data appear in this book, and every table says which it is.
 
 **Openly licensed public data** is used wherever a real measurement matters. Each dataset is credited below with its source, its licence, the version or date it was taken, and — just as important — what it cannot tell you.
 
+A third category deserves naming because it is easy to miss: **named structures without measurements**. Many chapters draw and dissect real compounds — aspirin, paracetamol, imatinib, cisplatin — using only their structures. A structure is a fact about a molecule, not a dataset, and no licence attaches to it; but every structure printed in this book was checked against its standard InChIKey before it was used, because an incorrect stereocentre in a teaching example propagates silently into everything downstream.
+
+## The measured datasets
+
 | Dataset | Used in | Source and licence | Limits worth knowing |
 |---|---|---|---|
-| *(added as each chapter is published)* | | | |
+| `data/esol_delaney.csv` — 1,128 measured aqueous solubilities | Chapters 13–16, 18–20, 22–26, and the corresponding answers in Appendix A1 | Delaney (2004), *J. Chem. Inf. Comput. Sci.* **44**, 1000–1005, [doi:10.1021/ci034243x](https://doi.org/10.1021/ci034243x). The copy used is the processed CSV distributed with DeepChem (MIT licence), retrieved 23 December 2026. | A compilation from many primary sources with no stated per-value uncertainty; 1,117 unique compounds after merging by InChIKey; only eleven compounds appear more than once, so the dataset cannot estimate its own noise floor (Chapter 18). Median molecular weight is 182 Da, far below modern drug chemistry (Chapter 23). Measured at or near 25 °C; pH is not recorded. |
+| `data/recent_drugs_chembl.csv` — 50 approved small molecules, first approval 2015 or later | Chapter 23 exercise 5 (Appendix A1) | ChEMBL web API, `molecule.json?max_phase=4&first_approval__gte=2015`, retrieved 23 December 2026. CC BY-SA 3.0, EMBL-EBI. Cite Zdrazil *et al.* (2024), [doi:10.1093/nar/gkad1004](https://doi.org/10.1093/nar/gkad1004). | `first_approval` is the earliest approval ChEMBL records, and a few entries carry a recent year because of a later formulation or jurisdiction rather than a first-in-human approval. Salt and parent forms can both appear. The exercise reports both caveats rather than filtering them away. |
 
-## Chapter 1
+Provenance for both, including the exact retrieval URLs and the columns used, is in `data/README.md` in the repository, and the content hashes are in `data/manifest.json`. Chapter 23 explains why the hash matters: "the public solubility data" names a compilation that exists in several mutually inconsistent mirrors.
 
-Chapter 1 uses no external data. The six analgesics, the eight-row supplier catalogue and the eight incoming structures are written out in the notebook, and the catalogue is synthetic: it was constructed to contain the duplicate spellings the chapter is about. The structures themselves are of well-known compounds, and each was checked against its standard InChIKey before being printed.
+## Published numbers quoted without redistribution
+
+Some chapters quote a number from a paper rather than re-deriving it. Those are not datasets and are not shipped, but they are load-bearing and belong in the same audit:
+
+| Number | Used for | Source |
+|---|---|---|
+| 0.54 log units, cross-laboratory reproducibility of aqueous solubility | The noise floor in Chapters 18, 22 and 26 | Kramer *et al.*, discussed in Chapter 22; see Appendix A5 |
+| Delaney's own ESOL predictions (a column of `esol_delaney.csv`) | A published baseline in Chapter 13 | Delaney (2004). Note that this model was fitted on 2,874 solubilities which may include this book's test compounds, so it is not a held-out comparison |
+| R² = 0.81, Q²_CV_ = 0.60, Q²_Ext_ = 0.62, R²_Y-Random_ = 0.31 ± 0.03 | The worked review in Chapter 19's exercise 6 | Srisongkram *et al.* (2023), [doi:10.1016/j.jmgm.2023.108466](https://doi.org/10.1016/j.jmgm.2023.108466) |
+| RMSE 0.501, R² 0.940 on the Huuskonen set; 20,030 training compounds | The review calibration in Chapter 26's exercise 4 | Pan *et al.* (2026), [doi:10.1016/j.jmgm.2026.109370](https://doi.org/10.1016/j.jmgm.2026.109370) |
+
+## Synthetic data, chapter by chapter
+
+Every item below is generated in the notebook that uses it. None of it is a measurement.
+
+| Chapter | What is generated | Why synthetic |
+|---|---|---|
+| 1 | An eight-row supplier catalogue with duplicate spellings | The duplicates are the lesson, and a real catalogue would not have exactly the ones needed |
+| 2 | Two overlapping "sources", one specifying stereochemistry and one not | A controlled version of the identifier mismatch the chapter is about |
+| 3 | Five compounds with invented measurements, written to SDF and read back | The round trip is the point; the numbers only need to survive it |
+| 4 | A thirty-record extract with deliberate duplicates and disagreeing measurements | Each kind of mess is planted so that the standardisation pipeline can be seen to fix it |
+| 5 | One small example set | Illustration only |
+| 8 | Twelve compounds with one deliberate parse failure | A pipeline that cannot fail is a pipeline that has not been tested |
+| 9, 10, 11 | A library of amides enumerated from ten acids and ten amines | A real library with known properties is not openly redistributable at this size; the enumeration is reproducible from the code |
+| 21 | A larger library of 1,290 amides, sulfonamides and carbamates from 36 amines and 36 acid-like partners, reused in Chapter 24's exercise 5 | A screening exercise needs a library big enough for 1 % and 5 % enrichment to mean something |
+| 10, 11 | Activity labels simulated from a rule the notebook states, including one planted activity cliff | The rule is known, so the model can be judged against the truth rather than against another model |
+| 12 | Four chemical series with a known cluster structure | Clustering can only be evaluated when the answer is known |
+| 21 | Planted actives and property-matched decoys within that library | Enrichment metrics need a known answer; Chapter 21 then shows how decoy choice alone moves them |
+| 25 | A fragment library assembled by BRICS from the measured compounds | Generated molecules are by definition not measured; the chapter is explicit that every property of them is a *prediction* |
+
+## What this book does not contain
+
+No bioactivity dataset is shipped. ChEMBL's activity tables are large, licensed CC BY-SA, and awkward to redistribute in a repository meant to be cloned and run; every activity example here is therefore synthetic and labelled. The consequence is stated plainly in Chapter 19: nothing in this book has been validated against an independent measured dataset, and a reader who wants that validation must bring their own data. The whole of Chapter 26 is about why that limitation matters more than any modelling choice in the preceding chapters.
