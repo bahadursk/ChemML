@@ -3262,3 +3262,370 @@ So the honest conclusion is that a SALI ranking is a diagnostic of the *represen
 
 The genuine cliffs, the measurement disagreements and the standardisation problems are all in this dataset — Chapter 22 finds the duplicate pairs and Chapter 4 the salt and tautomer records — but they sit *below* a hundred pairs of homologues, and a ranking that does not account for the representation will never reach them.
 
+
+## Chapter 12 · Clustering, Diversity and Chemical-Space Maps
+
+**Setup.** The chapter's four-series library.
+
+```python
+import warnings
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import umap
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import AllChem, Descriptors, Draw, rdFingerprintGenerator
+from rdkit.ML.Cluster import Butina
+from rdkit.SimDivFilters import rdSimDivPickers
+from scipy.spatial import cKDTree
+from scipy.spatial.distance import pdist, squareform
+from scipy.stats import spearmanr
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from sklearn.metrics import adjusted_rand_score, silhouette_score
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+rng = np.random.default_rng(7)
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+AMINES = ["NCc1ccccc1", "Nc1ccccc1", "NC1CCCCC1", "CN", "NCCc1ccccc1", "NCCO",
+          "C1COCCN1", "NCC(F)(F)F", "NC1CCOCC1", "Nc1ccc(Cl)cc1", "NCc1ccncc1",
+          "CCCCN", "NC(C)(C)C", "NCC1CC1", "NCCN(C)C", "C1CCNC1", "NCc1cccs1",
+          "NCC(=O)OC"]
+CORES = {"benzamides": "OC(=O)c1ccccc1", "pyridine amides": "OC(=O)c1cccnc1",
+         "aliphatic amides": "OC(=O)C1CCCCC1", "sulfonamides": "O=S(=O)(O)c1ccccc1"}
+AMIDE = "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]"
+SULFON = ("[S:1](=[O:2])(=[O:4])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]"
+          ">>[S:1](=[O:2])(=[O:4])[N:3]")
+
+def build_library(cores=CORES, partners=AMINES):
+    records = []
+    for label, core in cores.items():
+        reaction = AllChem.ReactionFromSmarts(
+            SULFON if label == "sulfonamides" else AMIDE)
+        for partner in partners:
+            for product_set in reaction.RunReactants(
+                    (Chem.MolFromSmiles(core), Chem.MolFromSmiles(partner))):
+                product = product_set[0]
+                if Chem.SanitizeMol(product, catchErrors=True):
+                    continue
+                records.append({"series": label, "smiles": Chem.MolToSmiles(product)})
+    return pd.DataFrame(records).drop_duplicates("smiles").reset_index(drop=True)
+
+lib = build_library()
+lib["mol"] = [Chem.MolFromSmiles(s) for s in lib.smiles]
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+fps = [generator.GetFingerprint(m) for m in lib.mol]
+similarity = np.array([DataStructs.BulkTanimotoSimilarity(f, fps) for f in fps])
+distance_matrix = 1 - similarity
+np.fill_diagonal(distance_matrix, 0)
+descriptors = pd.DataFrame([
+    {"MolWt": Descriptors.MolWt(m), "cLogP": Descriptors.MolLogP(m),
+     "TPSA": Descriptors.TPSA(m), "RotB": Descriptors.NumRotatableBonds(m),
+     "Rings": Descriptors.RingCount(m), "fsp3": Descriptors.FractionCSP3(m),
+     "HBD": Descriptors.NumHDonors(m), "HBA": Descriptors.NumHAcceptors(m)}
+    for m in lib.mol])
+X = StandardScaler().fit_transform(descriptors)
+
+def butina_clusters(fps, cutoff):
+    distances = []
+    for i in range(1, len(fps)):
+        distances.extend(1 - s for s in DataStructs.BulkTanimotoSimilarity(fps[i], fps[:i]))
+    return Butina.ClusterData(distances, len(fps), cutoff, isDistData=True)
+
+print(f"{len(lib)} compounds in four series of {len(lib) // 4}")
+```
+
+**★ 1. Butina against the cut-off.**
+
+```python
+cutoffs = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+counts, aris = [], []
+for cutoff in cutoffs:
+    clusters = butina_clusters(fps, cutoff)
+    labels = np.empty(len(fps), int)
+    for k, cluster in enumerate(clusters):
+        for member in cluster:
+            labels[member] = k
+    sizes = [len(c) for c in clusters]
+    counts.append(len(clusters))
+    aris.append(adjusted_rand_score(lib.series, labels))
+    print(f"  cutoff {cutoff:.1f}: {len(clusters):>3} clusters, largest {max(sizes):>2}, "
+          f"singletons {sum(1 for s in sizes if s == 1):>2}, "
+          f"ARI against the series {aris[-1]:.3f}")
+
+fig, ax = plt.subplots(figsize=(6.6, 4.2))
+ax.plot(cutoffs, counts, marker="o", color=OCEAN, lw=2, label="clusters")
+ax.set(xlabel="Butina distance cut-off", ylabel="number of clusters")
+twin = ax.twinx()
+twin.plot(cutoffs, aris, marker="s", color=CORAL, lw=2, label="ARI vs series")
+twin.set_ylabel("adjusted Rand index", color=CORAL)
+ax.set_title("One parameter decides everything")
+plt.tight_layout()
+```
+
+```
+  cutoff 0.1:  72 clusters, largest  1, singletons 72, ARI against the series 0.000
+  cutoff 0.2:  71 clusters, largest  2, singletons 70, ARI against the series 0.002
+  cutoff 0.3:  60 clusters, largest  3, singletons 50, ARI against the series 0.025
+  cutoff 0.4:  39 clusters, largest 10, singletons 21, ARI against the series 0.124
+  cutoff 0.5:  17 clusters, largest 17, singletons  4, ARI against the series 0.533
+  cutoff 0.6:   9 clusters, largest 23, singletons  2, ARI against the series 0.568
+  cutoff 0.7:   4 clusters, largest 36, singletons  0, ARI against the series 0.415
+```
+
+The curve falls from 72 clusters to 4, and it is **steepest between 0.4 and 0.5**, where the count drops by 22 — from 39 clusters to 17 — in one step of 0.1.
+
+What that tells you is where the library's own similarity structure lives. Below 0.4 the cut-off is tighter than the typical within-series similarity, so almost every compound is its own cluster and the clustering says nothing: at 0.1 there are 72 clusters for 72 compounds. Above 0.6 it is looser than the typical *between*-series similarity, so the series merge: at 0.7 the four series have collapsed into four clusters that do not correspond to them (ARI 0.415, down from 0.568).
+
+The steep region is the transition between those regimes, and it is exactly where the chapter's warning applies. A cut-off chosen anywhere on that slope gives an answer that is extremely sensitive to the choice — 0.45 and 0.50 would give materially different pictures of the same library. Two conclusions follow. First, read the cut-off off your library's similarity distribution, as Chapter 11 argued, and not from a paper. Second, when you report a Butina clustering, report the cut-off *and* the cluster-count curve, so a reader can see whether you landed on the plateau or on the cliff.
+
+The ARI column adds a nuance worth having. It peaks at 0.568 around 0.6, slightly *past* the steepest point, so the cut-off that best recovers the known chemistry is not the one at the inflection. There is no way to know that without labels, which is why unsupervised clustering is a tool for generating hypotheses rather than for settling them.
+
+**★ 2. k-means and the silhouette.**
+
+```python
+for k in range(2, 11):
+    model = KMeans(n_clusters=k, n_init=10, random_state=0).fit(X)
+    print(f"  k={k:>2}: silhouette on descriptors {silhouette_score(X, model.labels_):.3f}  "
+          f"silhouette on Tanimoto {silhouette_score(distance_matrix, model.labels_, metric='precomputed'):>6.3f}  "
+          f"ARI against the series {adjusted_rand_score(lib.series, model.labels_):.3f}")
+```
+
+```
+  k= 2: silhouette on descriptors 0.199  silhouette on Tanimoto  0.070  ARI against the series 0.181
+  k= 3: silhouette on descriptors 0.217  silhouette on Tanimoto  0.028  ARI against the series 0.042
+  k= 4: silhouette on descriptors 0.244  silhouette on Tanimoto  0.044  ARI against the series 0.045
+  k= 5: silhouette on descriptors 0.237  silhouette on Tanimoto  0.039  ARI against the series 0.093
+  k= 6: silhouette on descriptors 0.254  silhouette on Tanimoto  0.041  ARI against the series 0.096
+  k= 7: silhouette on descriptors 0.242  silhouette on Tanimoto  0.044  ARI against the series 0.154
+  k= 8: silhouette on descriptors 0.244  silhouette on Tanimoto  0.052  ARI against the series 0.115
+  k= 9: silhouette on descriptors 0.226  silhouette on Tanimoto  0.020  ARI against the series 0.104
+  k=10: silhouette on descriptors 0.227  silhouette on Tanimoto -0.011  ARI against the series 0.094
+```
+
+**No.** The best silhouette is at **k = 6** (0.254), and we built **four** series. Worse, k = 4 scores 0.244, which is within the noise of k = 6, and its ARI against the true series is **0.045** — essentially zero. So even when the silhouette happens to point at the right number, the partition it endorses is not the right partition.
+
+Two separate failures are stacked here and it is worth keeping them apart.
+
+The first is that **the silhouette is computed in the wrong space**. k-means runs on eight standardised descriptors, and the silhouette measures how tight and separated the clusters are in those same eight dimensions. The series, however, differ by their *core* — benzamide against pyridine amide against sulfonamide — which is a substructure difference that the descriptor vector barely registers, since a benzamide and a sulfonamide of the same amine have similar weight, polarity and flexibility. Computing the silhouette on Tanimoto distance instead (middle column) collapses it to near zero at every k, correctly reporting that these descriptor clusters mean nothing in fingerprint space.
+
+The second is that **the silhouette answers a geometric question**, not a chemical one. Its highest value in the whole table is 0.254, which in the conventional reading is "weak structure, could be artificial". The honest summary is that this library has no strong descriptor-space cluster structure at any k, and the small variation across k = 2 to 10 is the method searching for something that is not there.
+
+The practical rule: use the silhouette to compare partitions *within* one space and one method, never to choose between methods, and never as evidence that a partition is chemically meaningful. The adjusted Rand index against a known grouping is the only column here that measures what we actually care about, and it requires labels we usually do not have.
+
+**★★ 3. Three ways to choose twelve.**
+
+```python
+picker = rdSimDivPickers.MaxMinPicker()
+maxmin = list(picker.LazyBitVectorPick(fps, len(fps), 12, seed=0xa11ce))
+clusters = butina_clusters(fps, 0.5)
+cluster_heads = [c[0] for c in sorted(clusters, key=len, reverse=True)[:12]]
+
+def describe(name, selection):
+    selection = list(selection)
+    nearest = 1 - similarity[:, selection].max(axis=1)
+    within = similarity[np.ix_(selection, selection)][np.triu_indices(len(selection), 1)]
+    return {"selection": name, "series covered": lib.series[selection].nunique(),
+            "mean coverage distance": nearest.mean(), "worst case": nearest.max(),
+            "similarity within the picks": within.mean()}
+
+rows = [describe("MaxMin", maxmin), describe("Butina cluster heads", cluster_heads)]
+repeats = pd.DataFrame([describe("r", rng.choice(len(fps), 12, replace=False))
+                        for _ in range(200)]).mean(numeric_only=True)
+rows.append({"selection": "random (mean of 200)", "series covered": repeats["series covered"],
+             **{k: repeats[k] for k in ["mean coverage distance", "worst case",
+                                        "similarity within the picks"]}})
+print(pd.DataFrame(rows).set_index("selection").round(3).to_string())
+```
+
+```
+                      series covered  mean coverage distance  worst case  similarity within the picks
+MaxMin                         4.000                   0.367       0.576                        0.220
+Butina cluster heads           4.000                   0.351       0.659                        0.224
+random (mean of 200)           3.935                   0.395       0.694                        0.252
+```
+
+All three cover all four series (random does so 93.5 % of the time), so on that measure the methods are indistinguishable — unsurprising, since the series are equal in size and a random twelve from 72 will almost always touch each of four equal blocks.
+
+The two informative columns disagree with each other, and that is the lesson.
+
+On **mean coverage distance**, the Butina heads win (0.351) and MaxMin comes second (0.367). On **worst case** — the distance from the single most poorly represented compound to its nearest pick — MaxMin wins decisively (0.576 against 0.659 and 0.694). This is exactly what each algorithm optimises. Butina heads are the most populous compounds, each sitting at the centre of a dense neighbourhood, so they represent the bulk well; MaxMin deliberately walks to the edges, so it leaves nothing far from everything. Random does worst on both, but by a smaller margin than most people expect: 0.694 against 0.576 is a 20 % improvement from MaxMin, not a transformation.
+
+Which to use follows from what the twelve compounds are *for*. For a pilot screen meant to estimate a hit rate, take the cluster heads or a random draw, because you want a sample of the bulk. For a pilot screen meant to find out whether any part of the library is active at all, take MaxMin, because the worst case is the region you would otherwise learn nothing about. And if the answer matters, report the worst case rather than the mean — the mean barely separates the three methods (0.351 to 0.395) while the worst case separates them clearly.
+
+**★★ 4. Six projections, six parameters.**
+
+```python
+figure, axes = plt.subplots(2, 3, figsize=(13, 7.6))
+fidelity = {}
+for ax, perplexity in zip(axes[0], (5, 15, 30)):
+    coords = TSNE(n_components=2, perplexity=perplexity, metric="precomputed",
+                  init="random", random_state=0).fit_transform(distance_matrix)
+    fidelity[f"t-SNE p={perplexity}"] = spearmanr(squareform(distance_matrix),
+                                                 pdist(coords)).statistic
+    for colour, (name, group) in zip([OCEAN, CORAL, SAGE, PLUM], lib.groupby("series")):
+        ax.scatter(coords[group.index, 0], coords[group.index, 1], s=30,
+                   color=colour, alpha=0.85, label=name)
+    ax.set(title=f"t-SNE, perplexity {perplexity}", xticks=[], yticks=[])
+for ax, neighbours in zip(axes[1], (5, 15, 30)):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        coords = umap.UMAP(n_components=2, n_neighbors=neighbours, min_dist=0.2,
+                           metric="precomputed", random_state=0, n_jobs=1,
+                           compatibility_layout=True).fit_transform(distance_matrix)
+    fidelity[f"UMAP n={neighbours}"] = spearmanr(squareform(distance_matrix),
+                                                pdist(coords)).statistic
+    for colour, (name, group) in zip([OCEAN, CORAL, SAGE, PLUM], lib.groupby("series")):
+        ax.scatter(coords[group.index, 0], coords[group.index, 1], s=30,
+                   color=colour, alpha=0.85)
+    ax.set(title=f"UMAP, n_neighbors {neighbours}", xticks=[], yticks=[])
+axes[0][0].legend(frameon=False, fontsize=8)
+plt.tight_layout()
+
+for name, value in fidelity.items():
+    print(f"  {name:<14} distance fidelity (Spearman) {value:.3f}")
+```
+
+```
+  t-SNE p=5      distance fidelity (Spearman) 0.703
+  t-SNE p=15     distance fidelity (Spearman) 0.798
+  t-SNE p=30     distance fidelity (Spearman) 0.836
+  UMAP n=5       distance fidelity (Spearman) 0.625
+  UMAP n=15      distance fidelity (Spearman) 0.709
+  UMAP n=30      distance fidelity (Spearman) 0.712
+```
+
+**The paragraph the exercise asks for.** The apparent structure depends on the parameter more than it depends on the chemistry, and the numbers put a figure on it. For t-SNE, distance fidelity rises monotonically from 0.703 at perplexity 5 to 0.836 at perplexity 30 — a range of 0.13, which is larger than the gap between t-SNE and UMAP at any single setting. UMAP moves the same way, from 0.625 to 0.712, and almost all of its movement happens between `n_neighbors` 5 and 15: at 30 it has essentially plateaued, 0.712 against 0.709. Visually, the low-parameter panels break each series into several apparent sub-clusters with wide gaps between them; the high-parameter panels pull the same compounds into four continuous blobs. Nothing about the library changed. A reader shown only the `n_neighbors=5` panel would report "many distinct chemotypes"; shown only `n_neighbors=30`, "four series on a continuum". Both are artefacts of a smoothing parameter.
+
+The operational consequence is that **a single t-SNE or UMAP plot is not evidence**. If a map is going into a paper or a decision, show it at three settings, state the parameter in the caption, and quote a distance-fidelity number beside it. Where a claim survives all three settings it is probably about the data; where it appears at one setting only, it is about the parameter. Note also that UMAP's lower fidelity throughout is not a defect — UMAP optimises local neighbourhood structure explicitly and does not claim to preserve global distances — but it does mean that the *size of the gaps* in a UMAP plot should never be read as chemical distance.
+
+**★★★ 5. A planted outlier series.**
+
+```python
+spiked = pd.concat([
+    build_library(),
+    pd.DataFrame({"series": "outliers",
+                  "smiles": ["CCCCCCCCCCCCCCCC",
+                             "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+                             "C[C@]12CC[C@H]3[C@@H](CC[C@H]4CC(=O)CC[C@]34C)"
+                             "[C@@H]1CC[C@@H]2O",
+                             "FC(F)(F)C(F)(F)C(F)(F)C(F)(F)F",
+                             "[Si](C)(C)(C)O[Si](C)(C)C"]})],
+    ignore_index=True)
+spiked_mols = [Chem.MolFromSmiles(s) for s in spiked.smiles]
+spiked_fps = [generator.GetFingerprint(m) for m in spiked_mols]
+S = np.array([DataStructs.BulkTanimotoSimilarity(f, spiked_fps) for f in spiked_fps])
+D = 1 - S
+np.fill_diagonal(D, 0)
+is_outlier = (spiked.series == "outliers").to_numpy()
+
+print(f"{len(spiked)} compounds, {is_outlier.sum()} planted outliers")
+print(f"mean similarity, outliers to the rest: {S[np.ix_(is_outlier, ~is_outlier)].mean():.3f}")
+print(f"mean similarity within the rest:       "
+      f"{S[np.ix_(~is_outlier, ~is_outlier)][np.triu_indices((~is_outlier).sum(), 1)].mean():.3f}")
+print(f"each outlier's closest library member: "
+      f"{np.round(S[np.ix_(is_outlier, ~is_outlier)].max(axis=1), 3).tolist()}")
+
+pca_coords = PCA(n_components=2).fit_transform(D)
+tsne_coords = TSNE(n_components=2, perplexity=12, metric="precomputed",
+                   init="random", random_state=0).fit_transform(D)
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")
+    umap_coords = umap.UMAP(n_components=2, n_neighbors=12, min_dist=0.2,
+                            metric="precomputed", random_state=0, n_jobs=1,
+                            compatibility_layout=True).fit_transform(D)
+
+def separation(coords):
+    scaled = (coords - coords.mean(0)) / coords.std(0)
+    tree = cKDTree(scaled)
+    together = sum(1 for i in np.where(is_outlier)[0]
+                   for j in tree.query(scaled[i], k=6)[1][1:] if is_outlier[j])
+    return (pdist(scaled[is_outlier]).mean(),
+            float(np.linalg.norm(scaled[is_outlier].mean(0) - scaled[~is_outlier].mean(0))),
+            together)
+
+for name, coords in [("PCA", pca_coords), ("t-SNE", tsne_coords), ("UMAP", umap_coords)]:
+    spread, gap, together = separation(coords)
+    print(f"  {name:<6} spread within outliers {spread:.2f}, centroid gap {gap:.2f}, "
+          f"outlier-to-outlier among 5 nearest neighbours {together}/25, "
+          f"fidelity {spearmanr(squareform(D), pdist(coords)).statistic:.3f}")
+```
+
+```
+77 compounds, 5 planted outliers
+mean similarity, outliers to the rest: 0.037
+mean similarity within the rest:       0.253
+each outlier's closest library member: [0.214, 0.111, 0.127, 0.103, 0.081]
+  PCA    spread within outliers 0.18, centroid gap 1.44, outlier-to-outlier among 5 nearest neighbours 20/25, fidelity 0.718
+  t-SNE  spread within outliers 1.85, centroid gap 0.54, outlier-to-outlier among 5 nearest neighbours 1/25, fidelity 0.620
+  UMAP   spread within outliers 1.86, centroid gap 0.43, outlier-to-outlier among 5 nearest neighbours 2/25, fidelity 0.622
+```
+
+The planted compounds are unambiguous outliers in the data: their mean similarity to the library is 0.037 against the library's internal 0.253, and the closest any of them comes to any library member is 0.214.
+
+**PCA finds them. t-SNE and UMAP hide them.** PCA places all five in a tight knot (spread 0.18) far from everything else (centroid gap 1.44), and 20 of the 25 nearest-neighbour slots around the five outliers are filled by other outliers. t-SNE and UMAP scatter them: spread of 1.85, centroid gap of 0.43 — *less* than the spread, so the outliers are not even collectively displaced — and **1 of 25** and **2 of 25** neighbour slots respectively.
+
+The reason is structural, not a tuning problem. Neighbour-embedding methods are built on the premise that every point has neighbours: t-SNE converts distances into a conditional probability distribution per point and normalises it, and UMAP builds a *k*-nearest-neighbour graph with each point guaranteed at least one edge. A compound whose nearest neighbour is 0.9 Tanimoto distance away does not get represented as isolated — it gets attached to whichever compounds are least far, and the embedding then places it among them. Isolation is exactly the information these methods normalise away.
+
+So the answer to "which method would have let you find them" is **PCA**, and more generally any method that preserves distance rather than neighbourhood. In practice the better answer is not a projection at all: the three printed similarity numbers above found the outliers in one line, with no map and no parameters. Use a projection to *display* structure you have already measured; use the distance matrix itself — nearest-neighbour similarity per compound, as in Chapter 16's applicability domain — to *detect* it. A 2D map is a presentation medium, and reading one as a detector is how outliers get missed.
+
+**★★★ 6. Fidelity as the library grows.**
+
+```python
+frame = pd.read_csv(find_data("esol_delaney.csv"))
+
+def map_fidelity(n, seed=7):
+    draw = np.random.default_rng(seed).choice(len(frame), n, replace=False)
+    mols = [Chem.MolFromSmiles(frame.smiles.iloc[i]) for i in draw]
+    fingerprints = [generator.GetFingerprint(m) for m in mols]
+    D = 1 - np.array([DataStructs.BulkTanimotoSimilarity(f, fingerprints)
+                      for f in fingerprints])
+    np.fill_diagonal(D, 0)
+    flat = squareform(D)
+    model = PCA(n_components=2).fit(D)
+    out = {"PCA": spearmanr(flat, pdist(model.transform(D))).statistic,
+           "t-SNE": spearmanr(flat, pdist(TSNE(
+               n_components=2, perplexity=min(30, (n - 1) // 3), metric="precomputed",
+               init="random", random_state=0).fit_transform(D))).statistic}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out["UMAP"] = spearmanr(flat, pdist(umap.UMAP(
+            n_components=2, n_neighbors=min(15, n - 1), min_dist=0.2,
+            metric="precomputed", random_state=0, n_jobs=1,
+            compatibility_layout=True).fit_transform(D))).statistic
+    out["2D PCA variance"] = model.explained_variance_ratio_.sum()
+    return out
+
+results = pd.DataFrame({n: map_fidelity(n) for n in (50, 200, 1000)}).T
+print(results.round(3).to_string())
+```
+
+```
+        PCA  t-SNE   UMAP  2D PCA variance
+50    0.590  0.730  0.757            0.278
+200   0.636  0.716  0.703            0.409
+1000  0.574  0.643  0.551            0.492
+```
+
+Fidelity falls as the library grows, and it falls for the two neighbour-embedding methods while PCA holds steady.
+
+At 50 compounds, UMAP (0.757) and t-SNE (0.730) comfortably beat PCA (0.590). At 1000, UMAP has fallen to **0.551**, which is *below* PCA's 0.574, and t-SNE to 0.643. PCA itself barely moves across a twentyfold increase in size, from 0.590 to 0.574, with a bump to 0.636 at 200.
+
+The arithmetic behind this is unavoidable. A set of *n* compounds has *n*(*n*−1)/2 pairwise distances, and a 2D embedding has 2*n* coordinates. At *n* = 50 there are 1,225 distances to satisfy with 100 numbers; at *n* = 1000 there are 499,500 to satisfy with 2,000. The ratio of constraints to freedoms grows linearly with *n*, so the plane runs out of room.
+
+The "2D PCA variance" column rises with *n* — 0.278, 0.409, 0.492 — which looks like the opposite trend until you see what it measures. It is the share of variance of the *distance matrix*, whose dimension itself grows with *n*; a larger sample of this library is more dominated by one axis (molecular size), so two components capture relatively more of it while still preserving the pairwise ordering no better. Rising explained variance and falling distance fidelity in the same table is a useful warning that "variance explained" is not a measure of how trustworthy a map is.
+
+**What this implies for maps of million-compound collections** is blunt. At *n* = 10⁶ the constraint-to-freedom ratio is 250,000 times worse than at *n* = 50, and the fidelity numbers above are already down to 0.58 by *n* = 1000. A t-SNE or UMAP of a million compounds is not a faithful map of anything; it is a picture whose local neighbourhoods may be meaningful — the methods do still optimise those — and whose global arrangement, gaps, arms and islands are the plane's way of coping, not features of the chemistry. Treat such a plot as a browsing interface, never as a measurement. If the question is "how far apart are these two series" or "does this compound sit outside the collection", answer it in the original space, with distances, where the question has an answer.
+
