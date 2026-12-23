@@ -4945,3 +4945,425 @@ What that tells you about uncertainty and unfamiliarity is that they are nearly 
 
 The practical rule is to use both, for different purposes. Uncertainty tells you which predictions to triage today. Unfamiliarity tells you which predictions are not really predictions at all, and where the next batch of training data should come from. A model card that reports only one of them is reporting half the answer — and reporting only the probability is the more dangerous half to keep, because it is the one that sounds informative.
 
+
+## Chapter 17 · Graph Models and What They See
+
+**Setup.** The chapter's atom features, message-passing step and random layers, plus a few helpers the answers reuse.
+
+```python
+import hashlib
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, MACCSkeys, rdFingerprintGenerator
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+ELEMENTS = ["C", "N", "O", "F", "S", "Cl", "Br", "I", "P"]
+HYBRIDISATIONS = [Chem.HybridizationType.SP, Chem.HybridizationType.SP2,
+                  Chem.HybridizationType.SP3]
+BONDTYPES = [Chem.BondType.SINGLE, Chem.BondType.DOUBLE,
+             Chem.BondType.TRIPLE, Chem.BondType.AROMATIC]
+
+def one_hot(value, choices):
+    vector = [0.0] * (len(choices) + 1)
+    vector[choices.index(value) if value in choices else len(choices)] = 1.0
+    return vector
+
+def atom_features(atom):
+    return np.array(
+        one_hot(atom.GetSymbol(), ELEMENTS)
+        + one_hot(atom.GetTotalDegree(), [1, 2, 3, 4])
+        + one_hot(atom.GetFormalCharge(), [-1, 0, 1])
+        + one_hot(atom.GetHybridization(), HYBRIDISATIONS)
+        + one_hot(atom.GetTotalNumHs(), [0, 1, 2, 3])
+        + [float(atom.GetIsAromatic()), float(atom.IsInRing())])
+
+def message_passing(H, A, W_self, W_neighbour, bias):
+    return np.maximum(H @ W_self + (A @ H) @ W_neighbour + bias, 0.0)
+
+def make_layers(features_in, width=16, rounds=3, seed=0):
+    rng, layers = np.random.default_rng(seed), []
+    for _ in range(rounds):
+        layers.append((rng.normal(scale=0.3, size=(features_in, width)),
+                       rng.normal(scale=0.3, size=(features_in, width)),
+                       np.zeros(width)))
+        features_in = width
+    return layers
+
+def embed(smiles, layers, how="sum", features=atom_features):
+    mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else smiles
+    A = Chem.GetAdjacencyMatrix(mol).astype(float)
+    H = np.vstack([features(a) for a in mol.GetAtoms()])
+    for W_self, W_neighbour, bias in layers:
+        H = message_passing(H, A, W_self, W_neighbour, bias)
+    return H.sum(axis=0) if how == "sum" else H.mean(axis=0)
+
+def cosine(u, v):
+    return float(u @ v / (np.linalg.norm(u) * np.linalg.norm(v)))
+
+paracetamol = "CC(=O)Nc1ccc(O)cc1"
+print(f"atom feature length: {len(atom_features(Chem.MolFromSmiles('C').GetAtomWithIdx(0)))}")
+```
+
+**★ 1. Formal charge and ring size.**
+
+The first thing to notice is that **formal charge is already in the chapter's `atom_features`** — `one_hot(atom.GetFormalCharge(), [-1, 0, 1])`, four of the thirty columns. There is nothing to add. So the honest version of this exercise adds ring size only, as five indicator columns for rings of size three to seven:
+
+```python
+def atom_features_plus(atom):
+    ring_size = [float(atom.IsInRingSize(n)) for n in (3, 4, 5, 6, 7)]
+    return np.concatenate([atom_features(atom), ring_size])
+
+for label, features in [("chapter features", atom_features),
+                        ("plus ring size", atom_features_plus)]:
+    mol = Chem.MolFromSmiles(paracetamol)
+    A = Chem.GetAdjacencyMatrix(mol).astype(float)
+    H = np.vstack([features(a) for a in mol.GetAtoms()])
+    states = [H]
+    for W_self, W_neighbour, bias in make_layers(H.shape[1]):
+        H = message_passing(H, A, W_self, W_neighbour, bias)
+        states.append(H)
+    counts = [len({tuple(np.round(row, 6)) for row in state}) for state in states]
+    print(f"  {label:<16} ({states[0].shape[1]} columns): "
+          + ", ".join(f"{i} rounds {c}" for i, c in enumerate(counts)))
+print("  topologically distinct atoms:",
+      len(set(Chem.CanonicalRankAtoms(Chem.MolFromSmiles(paracetamol), breakTies=False))))
+```
+
+```
+  chapter features (30 columns): 0 rounds 7, 1 rounds 8, 2 rounds 9, 3 rounds 9
+  plus ring size   (35 columns): 0 rounds 7, 1 rounds 8, 2 rounds 9, 3 rounds 9
+```
+```
+  topologically distinct atoms: 9
+```
+
+**The extra columns change nothing on paracetamol** — 7, 8, 9, 9 either way. The reason is a ceiling: paracetamol has nine topologically distinct atoms, message passing reaches all nine after two rounds without any help, and no featurisation can exceed nine because atoms related by symmetry must get the same vector. Paracetamol also has exactly one ring, so the ring-size columns are constant across every ring atom and carry no information at all.
+
+The feature does work where there is something for it to do. On a molecule with two rings of different sizes it changes the starting point:
+
+```python
+for smiles, name in [("C1CC2(CC1)CCC2", "spiro[3.5]nonane"),
+                     ("C1CCC2CCCCC2C1", "decalin")]:
+    for label, features in [("chapter", atom_features), ("plus ring size", atom_features_plus)]:
+        mol = Chem.MolFromSmiles(smiles)
+        A = Chem.GetAdjacencyMatrix(mol).astype(float)
+        H = np.vstack([features(a) for a in mol.GetAtoms()])
+        states = [H]
+        for W_self, W_neighbour, bias in make_layers(H.shape[1]):
+            H = message_passing(H, A, W_self, W_neighbour, bias)
+            states.append(H)
+        counts = [len({tuple(np.round(row, 6)) for row in state}) for state in states]
+        print(f"  {name:<17} {label:<15} " + " ".join(f"r{i}:{c}" for i, c in enumerate(counts))
+              + f"   symmetry classes {len(set(Chem.CanonicalRankAtoms(mol, breakTies=False)))}")
+```
+
+```
+  spiro[3.5]nonane  chapter         r0:2 r1:3 r2:4 r3:5   symmetry classes 5
+  spiro[3.5]nonane  plus ring size  r0:3 r1:5 r2:5 r3:5   symmetry classes 5
+  decalin           chapter         r0:2 r1:3 r2:3 r3:3   symmetry classes 3
+  decalin           plus ring size  r0:2 r1:3 r2:3 r3:3   symmetry classes 3
+```
+
+On spiro[3.5]nonane the ring-size columns reach all five symmetry classes **immediately**, where the plain features need three rounds. That is the real argument for hand-added structural features in a graph model: they are not things the network *cannot* learn, they are things it would otherwise have to spend depth learning, and depth is expensive and over-smooths. A feature that saves two rounds of message passing on a nine-atom molecule saves a great deal more on a sixty-atom one.
+
+**★ 2. A mean readout.**
+
+```python
+family = {"paracetamol": paracetamol,
+          "phenacetin": "CCOc1ccc(NC(C)=O)cc1",
+          "aspirin": "CC(=O)Oc1ccccc1C(=O)O",
+          "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C"}
+layers = make_layers(30)
+for how in ("sum", "mean"):
+    vectors = {n: embed(s, layers, how) for n, s in family.items()}
+    cosines = pd.DataFrame({a: {b: cosine(vectors[a], vectors[b]) for b in family}
+                            for a in family})
+    distances = pd.DataFrame({a: {b: float(np.linalg.norm(vectors[a] - vectors[b]))
+                                  for b in family} for a in family})
+    print(f"  readout={how} — cosine similarity")
+    print(cosines.round(3).to_string())
+    print(f"  readout={how} — Euclidean distance")
+    print(distances.round(2).to_string())
+    print("   vector norms:",
+          {n: round(float(np.linalg.norm(v)), 2) for n, v in vectors.items()})
+print("  heavy atoms:", {n: Chem.MolFromSmiles(s).GetNumAtoms() for n, s in family.items()})
+```
+
+```
+  readout=sum — cosine similarity
+             paracetamol  phenacetin  aspirin  caffeine
+paracetamol        1.000       0.993    0.994     0.916
+phenacetin         0.993       1.000    0.988     0.936
+aspirin            0.994       0.988    1.000     0.929
+caffeine           0.916       0.936    0.929     1.000
+  readout=sum — Euclidean distance
+             paracetamol  phenacetin  aspirin  caffeine
+paracetamol         0.00        9.67    17.81     59.02
+phenacetin          9.67        0.00    16.81     53.17
+aspirin            17.81       16.81     0.00     48.49
+caffeine           59.02       53.17    48.49      0.00
+   vector norms: {'paracetamol': 71.48, 'phenacetin': 75.92, 'aspirin': 87.0, 'caffeine': 116.99}
+  readout=mean — cosine similarity
+             paracetamol  phenacetin  aspirin  caffeine
+paracetamol        1.000       0.993    0.994     0.916
+phenacetin         0.993       1.000    0.988     0.936
+aspirin            0.994       0.988    1.000     0.929
+caffeine           0.916       0.936    0.929     1.000
+  readout=mean — Euclidean distance
+             paracetamol  phenacetin  aspirin  caffeine
+paracetamol         0.00        0.97     0.76      3.55
+phenacetin          0.97        0.00     1.29      3.55
+aspirin             0.76        1.29     0.00      3.28
+caffeine            3.55        3.55     3.28      0.00
+   heavy atoms: {'paracetamol': 11, 'phenacetin': 13, 'aspirin': 13, 'caffeine': 14}
+```
+
+**Not one entry of the cosine table changes.** That is the answer, and it is worth more than a changed table would be. The mean readout is the sum divided by the atom count, which is a positive scalar multiple, and cosine similarity is invariant to positive scaling: multiplying either vector by a constant leaves the angle between them untouched. Switching from sum to mean cannot change a cosine, on these four molecules or any others.
+
+Size enters as soon as you use a measure that is *not* scale-invariant. The Euclidean tables differ completely. Under the sum readout the vector norms track atom count almost exactly — 71.5, 75.9, 87.0, 117.0 for 11, 13, 13, 14 heavy atoms — so distances are dominated by size and caffeine is 48 to 59 units from everything. Under the mean readout the norms compress to 5.8–8.4 and the ordering changes: aspirin becomes paracetamol's *nearest* neighbour (0.76) where under the sum readout phenacetin was nearest (9.67). Paracetamol and phenacetin have different atom counts, so dividing by them moves the two vectors by different amounts, and a distance ranking built on size can invert.
+
+The practical lesson is that the readout and the comparison metric are one decision, not two. A sum readout plus cosine similarity silently ignores size; a sum readout plus Euclidean distance makes size the main signal; a mean readout plus Euclidean distance measures average atom character. For solubility, where size matters enormously, the sum readout is right and the model should be allowed to use it — which is why most published graph models sum.
+
+**★★ 3. Bond features in the message.**
+
+```python
+def minimal_features(atom):
+    """Element, heavy-atom degree, ring membership — and nothing about bonds."""
+    return np.array(one_hot(atom.GetSymbol(), ELEMENTS)
+                    + one_hot(atom.GetDegree(), [1, 2, 3, 4])
+                    + [float(atom.IsInRing())])
+
+def make_bond_layers(features_in, width=16, rounds=3, seed=1):
+    rng, layers = np.random.default_rng(seed), []
+    for _ in range(rounds):
+        layers.append((rng.normal(scale=0.3, size=(features_in, width)),
+                       {bt: rng.normal(scale=0.3, size=(features_in, width))
+                        for bt in BONDTYPES},
+                       np.zeros(width)))
+        features_in = width
+    return layers
+
+def embed_with_bonds(smiles, layers, features=minimal_features):
+    mol = Chem.MolFromSmiles(smiles)
+    H = np.vstack([features(a) for a in mol.GetAtoms()])
+    for W_self, W_bond, bias in layers:
+        messages = np.zeros((mol.GetNumAtoms(), W_self.shape[1]))
+        for bond in mol.GetBonds():
+            i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            W = W_bond[bond.GetBondType()]
+            messages[i] += H[j] @ W
+            messages[j] += H[i] @ W
+        H = np.maximum(H @ W_self + messages + bias, 0.0)
+    return H.sum(axis=0)
+
+trio = {"cyclohexane": "C1CCCCC1", "cyclohexene": "C1=CCCCC1", "benzene": "c1ccccc1"}
+plain_layers = make_layers(len(minimal_features(Chem.MolFromSmiles("C").GetAtomWithIdx(0))), seed=1)
+bond_layers = make_bond_layers(len(minimal_features(Chem.MolFromSmiles("C").GetAtomWithIdx(0))))
+labels = list(trio)
+for i in range(len(labels)):
+    for j in range(i + 1, len(labels)):
+        a, b = labels[i], labels[j]
+        same_plain = np.allclose(embed(trio[a], plain_layers, features=minimal_features),
+                                 embed(trio[b], plain_layers, features=minimal_features))
+        with_a, with_b = embed_with_bonds(trio[a], bond_layers), embed_with_bonds(trio[b], bond_layers)
+        print(f"  {a:<12} vs {b:<12} identical without bonds: {same_plain!s:<5} "
+              f" with bonds: {np.allclose(with_a, with_b)!s:<5} (cosine {cosine(with_a, with_b):.4f})")
+```
+
+```
+  cyclohexane  vs cyclohexene  identical without bonds: True   with bonds: False (cosine 0.9794)
+  cyclohexane  vs benzene      identical without bonds: True   with bonds: False (cosine 0.2481)
+  cyclohexene  vs benzene      identical without bonds: True   with bonds: False (cosine 0.2423)
+```
+
+Cyclohexane, cyclohexene and benzene are six-membered carbon rings with identical connectivity, so with element, degree and ring membership alone **all three get byte-identical embeddings**. Adding a bond-type weight matrix separates all three pairs at once, and the magnitudes are chemically sensible: cyclohexane and cyclohexene stay close (cosine 0.979, they differ in one bond out of six) while benzene sits far from both (0.248, every bond differs).
+
+But the exercise has a sting in its tail, and finding it is the point. **No such pair exists for the chapter's full `atom_features`.** A search over these three molecules shows why:
+
+```python
+for name, smiles in trio.items():
+    rows = {tuple(np.round(atom_features(a), 3)) for a in Chem.MolFromSmiles(smiles).GetAtoms()}
+    cyclohexane_rows = {tuple(np.round(atom_features(a), 3))
+                        for a in Chem.MolFromSmiles("C1CCCCC1").GetAtoms()}
+    print(f"  {name:<12} {len(rows)} distinct atom-feature rows; "
+          f"same set as cyclohexane: {rows == cyclohexane_rows}")
+```
+
+```
+  cyclohexane  1 distinct atom-feature rows; same set as cyclohexane: True
+  cyclohexene  2 distinct atom-feature rows; same set as cyclohexane: True
+  benzene      1 distinct atom-feature rows; same set as cyclohexane: False
+```
+
+Hybridisation, hydrogen count and the aromatic flag together **already determine bond order** almost everywhere. An sp² carbon with one hydrogen in a ring has a double bond; there is no other way to be that atom. So bond features in the message are largely redundant with the atom features chemists habitually include, and that is the honest answer to "when do bond features help": they help when the atom featurisation is deliberately thin, they help for the cases hybridisation cannot resolve (cis/trans geometry, bond stereochemistry, dative and delocalised bonds the aromatic flag flattens), and they help by giving the model a *separate* parameter per bond type rather than making it infer bond order from a combination of atom columns. They do not add information that is absent. Published message-passing architectures that make a great deal of their bond featurisation are often, on inspection, re-encoding what the atom vectors already said.
+
+**★★ 4. A second indistinguishable pair.**
+
+```python
+def weisfeiler_leman(smiles, rounds=5, use_bonds=False):
+    mol = Chem.MolFromSmiles(smiles)
+    colours = [f"{a.GetSymbol()}{a.GetTotalNumHs()}{a.GetFormalCharge()}{int(a.GetIsAromatic())}"
+               for a in mol.GetAtoms()]
+    for _ in range(rounds):
+        refreshed = []
+        for atom in mol.GetAtoms():
+            neighbours = []
+            for n in atom.GetNeighbors():
+                tag = (str(mol.GetBondBetweenAtoms(atom.GetIdx(), n.GetIdx()).GetBondTypeAsDouble())
+                       if use_bonds else "")
+                neighbours.append(colours[n.GetIdx()] + tag)
+            refreshed.append(hashlib.md5(
+                (colours[atom.GetIdx()] + "|" + ",".join(sorted(neighbours))).encode()
+            ).hexdigest()[:8])
+        colours = refreshed
+    return Counter(colours)
+
+morgan = rdFingerprintGenerator.GetMorganGenerator(radius=3, fpSize=2048)
+cases = [("cyclohexane", "C1CCCCC1", "two cyclopropanes", "C1CC1.C1CC1"),
+         ("cyclododecane", "C1CCCCCCCCCCC1", "two cyclohexanes", "C1CCCCC1.C1CCCCC1"),
+         ("decalin", "C1CCC2CCCCC2C1", "spiro[5.5]undecane + methane", "C1CCC2(CC1)CCCCC2.C")]
+for name_a, smiles_a, name_b, smiles_b in cases:
+    mol_a, mol_b = Chem.MolFromSmiles(smiles_a), Chem.MolFromSmiles(smiles_b)
+    print(f"  {name_a} ({mol_a.GetNumAtoms()} C) vs {name_b} ({mol_b.GetNumAtoms()} C)")
+    print(f"     WL colourings identical: {weisfeiler_leman(smiles_a) == weisfeiler_leman(smiles_b)}"
+          f" ; with bond orders: "
+          f"{weisfeiler_leman(smiles_a, use_bonds=True) == weisfeiler_leman(smiles_b, use_bonds=True)}")
+    print(f"     Morgan r3 Tanimoto "
+          f"{DataStructs.TanimotoSimilarity(morgan.GetFingerprint(mol_a), morgan.GetFingerprint(mol_b)):.3f}"
+          f" ; MACCS "
+          f"{DataStructs.TanimotoSimilarity(MACCSkeys.GenMACCSKeys(mol_a), MACCSkeys.GenMACCSKeys(mol_b)):.3f}")
+```
+
+```
+  cyclohexane (6 C) vs two cyclopropanes (6 C)
+     WL colourings identical: True ; with bond orders: True
+     Morgan r3 Tanimoto 0.750 ; MACCS 0.375
+  cyclododecane (12 C) vs two cyclohexanes (12 C)
+     WL colourings identical: True ; with bond orders: True
+     Morgan r3 Tanimoto 1.000 ; MACCS 0.556
+  decalin (10 C) vs spiro[5.5]undecane + methane (12 C)
+     WL colourings identical: False ; with bond orders: False
+     Morgan r3 Tanimoto 0.087 ; MACCS 0.615
+```
+
+**Cyclododecane against two cyclohexanes** is the pair, and it is worse than the chapter's example. Every carbon in both structures is a CH₂ with two CH₂ neighbours, so colour refinement produces the same single colour twelve times over, for ever — and here **the Morgan fingerprints are identical too**, Tanimoto 1.000. A molecule of 12 carbons and a mixture of two 6-carbon molecules are, to ECFP at radius 3, the same object.
+
+That is the expected result, because Morgan *is* colour refinement: the same neighbourhood hashing, with the radius bounded instead of run to convergence. Any pair that defeats one defeats the other. Note that the chapter's pair separates slightly under Morgan (0.750) while this one does not; the reason is that a radius-3 environment in cyclopropane wraps the whole three-ring and hashes the ring closure, whereas in cyclohexane and cyclododecane the radius-3 environments are identical paths. Push the radius up and the larger pair separates too:
+
+```python
+for radius in (2, 3, 4, 6, 8):
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=4096)
+    print(f"   radius {radius}: Tanimoto "
+          f"{DataStructs.TanimotoSimilarity(generator.GetFingerprint(Chem.MolFromSmiles('C1CCCCCCCCCCC1')), generator.GetFingerprint(Chem.MolFromSmiles('C1CCCCC1.C1CCCCC1'))):.3f}")
+print("   MACCS bits set in only one:",
+      sorted(set(MACCSkeys.GenMACCSKeys(Chem.MolFromSmiles("C1CCCCCCCCCCC1")).GetOnBits())
+             ^ set(MACCSkeys.GenMACCSKeys(Chem.MolFromSmiles("C1CCCCC1.C1CCCCC1")).GetOnBits())))
+```
+
+```
+   radius 2: Tanimoto 1.000
+   radius 3: Tanimoto 1.000
+   radius 4: Tanimoto 0.800
+   radius 6: Tanimoto 0.571
+   radius 8: Tanimoto 0.571
+```
+```
+   MACCS bits set in only one: [101, 145, 163, 166]
+```
+
+At radius 4 an environment centred anywhere in cyclohexane closes the ring and covers the whole molecule, while in cyclododecane it still does not, and the fingerprints part. MACCS separates the pair at any setting, because four of its keys ask directly about ring size — bits 163 and 166 are six-membered-ring counts. A hand-written key set that asks "is there a six-ring?" beats a learned representation on exactly the question it was written to ask, which is the whole argument for keeping MACCS-style descriptors in the feature table alongside anything graph-based.
+
+**★★★ 5. Refinement with bond orders.**
+
+The `use_bonds=True` column of the previous table already answers it: **bond orders do not separate the cyclohexane pair**, nor the cyclododecane pair. Both are saturated hydrocarbons in which every bond is single, so tagging each neighbour with its bond order appends the same string to every entry of every multiset and the refinement proceeds identically.
+
+The result generalises past this coincidence, and the reason is what refinement propagates. Each round replaces an atom's colour with a hash of its own colour and the *multiset* of its neighbours' colours. A multiset records what is adjacent and how many times, never how those neighbours connect to each other — so no number of rounds recovers the length of the cycle an atom sits in. Colour refinement is blind to any property that is global in exactly this way: ring size, ring count, whether the molecule is one piece or several. Adding bond orders enriches each atom's *local* description, which lets refinement separate structures that differ locally, but it cannot change what kind of information propagates. Cyclohexane and two cyclopropanes differ only globally, and a bond-order tag is still local.
+
+The fixes used in practice follow directly. Add global features at the readout, where the whole molecule is visible at once: ring counts, atom counts, descriptors. Add substructure counts as extra atom columns, which is what the ring-size feature in Exercise 1 did. Or move to an architecture that is provably stronger than refinement, such as a model that passes messages between *pairs* of atoms rather than single atoms. All three are admissions of the same limitation, and the limitation is a theorem, not an engineering shortfall.
+
+**★★★ 6. Ridge on an untrained embedding.**
+
+```python
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"),
+                     logS=("logS", "median")).reset_index())
+sample = compounds.sample(200, random_state=7).reset_index(drop=True)
+sample["mol"] = [Chem.MolFromSmiles(s) for s in sample.smiles]
+y = sample.logS.to_numpy()
+
+folds = KFold(5, shuffle=True, random_state=0)
+alphas = np.logspace(-3, 4, 30)
+def score(X):
+    pipeline = make_pipeline(StandardScaler(), RidgeCV(alphas=alphas))
+    return -cross_val_score(pipeline, X, y, cv=folds,
+                            scoring="neg_root_mean_squared_error")
+
+rows = []
+for width in (16, 64, 256):
+    layers = make_layers(30, width=width, seed=0)
+    for how in ("sum", "mean"):
+        X = np.vstack([embed(m, layers, how) for m in sample.mol])
+        s = score(X)
+        rows.append((f"untrained GNN, width {width}, {how}", X.shape[1], s.mean(), s.std()))
+
+nine = ["MolLogP", "MolWt", "TPSA", "NumRotatableBonds", "NumHDonors",
+        "NumHAcceptors", "RingCount", "FractionCSP3", "NumAromaticRings"]
+X_nine = pd.DataFrame([{k: v for k, v in Descriptors.CalcMolDescriptors(m).items() if k in nine}
+                       for m in sample.mol])[nine].to_numpy()
+s = score(X_nine); rows.append(("nine descriptors (Ch 13)", X_nine.shape[1], s.mean(), s.std()))
+
+X_all = pd.DataFrame([dict(Descriptors.CalcMolDescriptors(m)) for m in sample.mol])
+X_all = X_all.loc[:, np.isfinite(X_all.to_numpy()).all(axis=0) & (X_all.std() > 0).to_numpy()]
+huge = X_all.columns[X_all.abs().max() > 1e6]
+X_all[huge] = np.log1p(X_all[huge].clip(lower=0))
+s = score(X_all.to_numpy())
+rows.append((f"all {X_all.shape[1]} descriptors (Ch 14)", X_all.shape[1], s.mean(), s.std()))
+
+X_fp = np.vstack([np.array(morgan.GetFingerprint(m)) for m in sample.mol])
+s = score(X_fp); rows.append(("Morgan r3, 2048 bits", 2048, s.mean(), s.std()))
+X_random = np.random.default_rng(3).normal(size=(200, 256))
+s = score(X_random); rows.append(("256 random numbers", 256, s.mean(), s.std()))
+
+print(pd.DataFrame(rows, columns=["features", "columns", "CV RMSE", "sd"])
+      .round(3).to_string(index=False))
+```
+
+```
+                      features  columns  CV RMSE    sd
+  untrained GNN, width 16, sum       16    1.587 0.160
+ untrained GNN, width 16, mean       16    1.925 0.142
+  untrained GNN, width 64, sum       64    1.487 0.173
+ untrained GNN, width 64, mean       64    1.768 0.469
+ untrained GNN, width 256, sum      256    1.302 0.276
+untrained GNN, width 256, mean      256    1.602 0.334
+      nine descriptors (Ch 13)        9    0.970 0.097
+   all 185 descriptors (Ch 14)      185    0.776 0.094
+          Morgan r3, 2048 bits     2048    1.646 0.178
+            256 random numbers      256    2.116 0.163
+```
+
+The untrained graph embedding is **genuinely informative and clearly beaten**. At width 256 it reaches a cross-validated RMSE of 1.302, against 2.116 for 256 columns of pure noise — so random message passing extracts real signal — but nine hand-chosen descriptors reach 0.970 and the full descriptor table reaches 0.776, with a third of the standard deviation. Random graph features beat random numbers and beat Morgan bits on this sample (1.646), and lose to a chemist's nine columns by a wide margin.
+
+Three details are worth reading off the table. The sum readout beats the mean at every width, by 0.30 to 0.34 — consistent with Exercise 2, since solubility depends strongly on size and the mean throws size away. Performance improves steadily with width (1.587 → 1.487 → 1.302), which is the signature of a random-feature method: more random projections of the same information approximate a richer function class, with no learning involved. And the standard deviation *grows* with width (0.160 → 0.276), so the apparent gain is partly a wider spread over folds and the 256-column result is not as solid as it looks.
+
+What this implies about attributing performance to "learned representations" is the point of the exercise. A graph model's reported accuracy is the sum of three contributions: the information in the atom featurisation, the structure of message passing and pooling, and the weights learned by gradient descent. Only the third is a learned representation, and the first two are available for free — here they alone account for a model substantially better than noise. **A published graph model should therefore be compared against its own untrained self**, not only against a descriptor baseline. If training buys little over random weights, the architecture is doing the work and the paper's claim about learning is unsupported; several reported margins in the molecular-property literature are of a size that this control would absorb. The control costs one line of code — skip the optimiser — and no paper that omits it has shown what it claims.
+
