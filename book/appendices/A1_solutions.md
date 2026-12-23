@@ -4630,3 +4630,318 @@ Three things make that sentence defensible. It reports the *paired* difference, 
 
 For context on magnitude: 0.050 log units is about one eighth of the gap between ridge and the mean-prediction baseline, and roughly a tenth of the ~0.5 log unit cross-laboratory disagreement that Chapter 22 estimates for solubility data. On that scale, the honest summary is that both models are doing about equally well and the choice between them should be made on interpretability, speed or uncertainty estimation rather than on accuracy.
 
+
+## Chapter 16 · Validation Discipline and the Applicability Domain
+
+**Setup.** As the chapter: the full descriptor matrix, the same split, and the eight-descriptor space used for the geometric domain measures.
+
+```python
+from pathlib import Path
+from time import perf_counter
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, rdFingerprintGenerator
+from sklearn.decomposition import PCA
+from sklearn.ensemble import (HistGradientBoostingClassifier,
+                              HistGradientBoostingRegressor)
+from sklearn.metrics import (average_precision_score, confusion_matrix,
+                             root_mean_squared_error, roc_auc_score)
+from sklearn.model_selection import (GridSearchCV, KFold, cross_val_score,
+                                     train_test_split)
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"),
+                     logS=("logS", "median")).reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]
+X[huge] = np.log1p(X[huge].clip(lower=0))
+y = compounds.logS.to_numpy()
+
+X_train, X_test, y_train, y_test, train_rows, test_rows = train_test_split(
+    X, y, compounds.index, test_size=0.2, random_state=42)
+folds = KFold(5, shuffle=True, random_state=0)
+
+keep = ["MolLogP", "MolWt", "TPSA", "NumRotatableBonds", "NumHDonors",
+        "NumHAcceptors", "RingCount", "FractionCSP3"]
+scaler = StandardScaler().fit(X_train[keep])
+Z_train, Z_test = scaler.transform(X_train[keep]), scaler.transform(X_test[keep])
+gram_inverse = np.linalg.pinv(Z_train.T @ Z_train)
+warning_level = 3 * Z_train.shape[1] / Z_train.shape[0]
+print(f"{X.shape[1]} descriptors, train {len(X_train)}, test {len(X_test)}")
+```
+
+**★ 1. A test set of forty.**
+
+```python
+settings = [{"learning_rate": lr, "max_depth": d, "min_samples_leaf": leaf}
+            for lr in (0.03, 0.06, 0.1, 0.2, 0.4)
+            for d in (3, 5, 8)
+            for leaf in (10, 30)]
+
+for n_holdout in (224, 40):
+    inner_train, holdout, inner_y, holdout_y = train_test_split(
+        X_train, y_train, test_size=n_holdout, random_state=5)
+    cv_scores, holdout_scores = [], []
+    for setting in settings:
+        estimator = HistGradientBoostingRegressor(random_state=0, max_iter=200, **setting)
+        cv_scores.append(-cross_val_score(estimator, inner_train, inner_y, cv=folds,
+                                          scoring="neg_root_mean_squared_error").mean())
+        holdout_scores.append(root_mean_squared_error(
+            holdout_y, estimator.fit(inner_train, inner_y).predict(holdout)))
+    by_cv, by_holdout = int(np.argmin(cv_scores)), int(np.argmin(holdout_scores))
+    print(f"  holdout of {n_holdout:>3}: chosen by CV -> {holdout_scores[by_cv]:.3f}; "
+          f"chosen by the holdout -> {holdout_scores[by_holdout]:.3f}; "
+          f"average over settings {np.mean(holdout_scores):.3f}; "
+          f"optimism {np.mean(holdout_scores) - holdout_scores[by_holdout]:+.3f}; "
+          f"sd over settings {np.std(holdout_scores):.3f}")
+```
+
+```
+  holdout of 224: chosen by CV -> 0.635; chosen by the holdout -> 0.635; average over settings 0.667; optimism +0.032; sd over settings 0.021
+  holdout of  40: chosen by CV -> 0.537; chosen by the holdout -> 0.525; average over settings 0.607; optimism +0.082; sd over settings 0.041
+```
+
+The optimism — the gap between the best-looking setting's score and the average setting's score, which is what you overstate by picking the winner — is **+0.032** with 224 held-out compounds and **+0.082** with 40. It roughly doubles when the holdout shrinks by a factor of 5.6.
+
+The mechanism is in the last column. The standard deviation of the score *across the 30 settings* is 0.021 on the large holdout and 0.041 on the small one: the settings genuinely differ by only a little, and with a small holdout the measurement noise on each setting is larger than the differences between them. Taking the minimum of 30 noisy measurements is taking the most favourable error, and the expected size of that favourable error grows with the noise — roughly as the standard deviation times a factor that depends on how many options you tried. Fewer compounds means a noisier estimate per setting, which means a luckier winner.
+
+Note also the absolute scores. The 40-compound holdout reports 0.525 for its chosen setting, which is *better* than anything the 224-compound holdout reports, even though the model is trained on fewer compounds and is therefore worse. A small test set does not just make the estimate noisier; it makes the reported number look better, because the number being reported is a minimum over options. This is why a 40-compound external validation set in a published paper is a warning sign rather than a reassurance.
+
+**★ 2. The highest-leverage training compounds.**
+
+```python
+leverage_train = np.einsum("ij,jk,ik->i", Z_train, gram_inverse, Z_train)
+print(f"  warning level 3p/n = {warning_level:.3f}; "
+      f"{(leverage_train > warning_level).sum()} of {len(Z_train)} training compounds exceed it")
+train_names = compounds.name.to_numpy()[train_rows]
+train_smiles = compounds.smiles.to_numpy()[train_rows]
+for i in np.argsort(leverage_train)[-5:][::-1]:
+    print(f"    h={leverage_train[i]:.3f}  {train_names[i][:28]:<28} "
+          f"MW {X_train['MolWt'].to_numpy()[i]:7.1f}  "
+          f"cLogP {X_train['MolLogP'].to_numpy()[i]:6.2f}")
+```
+
+```
+  warning level 3p/n = 0.027; 31 of 893 training compounds exceed it
+    h=0.126  Raffinose                    MW   504.4  cLogP  -7.57
+    h=0.114  hexacosane                   MW   366.7  cLogP  10.39
+    h=0.063  Digoxin (L1=41,8mg/mL, L2=68 MW   780.9  cLogP   2.22
+    h=0.063  Sucrose                      MW   342.3  cLogP  -5.40
+    h=0.063  Lactose                      MW   342.3  cLogP  -5.40
+```
+
+The five are a trisaccharide, a C26 straight-chain alkane, a cardiac glycoside and two disaccharides — and what makes them unusual is immediately legible from two columns.
+
+**Raffinose, sucrose and lactose** are at the extreme polar end: cLogP from −5.4 to −7.6, where the training median is about +2, with eleven to seventeen hydroxyl hydrogen-bond donors each. **Hexacosane** is at the exact opposite extreme, cLogP +10.4 with zero donors, zero rings and 25 rotatable bonds. **Digoxin** is unusual in a third way: at 781 Da with three sugar rings and a steroid core it is far larger than anything else, while its cLogP of 2.2 is perfectly ordinary.
+
+Three points follow. First, leverage is a *multivariate* measure, and digoxin shows why that matters — no single descriptor flags it, but the combination of its weight, ring count and donor count puts it far from the training centroid. Second, high leverage does not mean "wrong": sucrose and lactose have identical descriptor profiles and near-identical measured solubilities, and the model predicts both well. Leverage measures unfamiliarity, not error, which is exactly the distinction Exercise 6 dissects. Third, the compounds that define the edges of the training distribution are the compounds that *anchor* the model's extrapolation, and removing them as "outliers" would shrink the domain rather than clean the data. In a dataset assembled for breadth, the leverage list is close to a list of the most valuable records.
+
+**★★ 3. A fourth domain measure.**
+
+```python
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+train_fps = [generator.GetFingerprint(m) for m in compounds.mol.to_numpy()[train_rows]]
+nearest = np.array([max(DataStructs.BulkTanimotoSimilarity(generator.GetFingerprint(m),
+                                                           train_fps))
+                    for m in compounds.mol.to_numpy()[test_rows]])
+ensemble = np.vstack([HistGradientBoostingRegressor(random_state=s, max_iter=200)
+                      .fit(X_train, y_train).predict(X_test) for s in range(5)])
+prediction, disagreement = ensemble.mean(axis=0), ensemble.std(axis=0)
+absolute_error = np.abs(prediction - y_test)
+leverage_test = np.einsum("ij,jk,ik->i", Z_test, gram_inverse, Z_test)
+
+pca = PCA(n_components=5).fit(Z_train)
+centre = pca.transform(Z_train).mean(axis=0)
+pca_distance = np.linalg.norm(pca.transform(Z_test) - centre, axis=1)
+
+measures = [("leverage", leverage_test, True),
+            ("nearest Tanimoto", nearest, False),
+            ("ensemble sd", disagreement, True),
+            ("PCA distance", pca_distance, True)]
+rows = []
+for fraction in (1.0, 0.9, 0.75, 0.5, 0.25):
+    row = {"coverage": f"{fraction:.0%}"}
+    for label, measure, ascending in measures:
+        k = int(round(fraction * len(absolute_error)))
+        order = np.argsort(measure if ascending else -measure)[:k]
+        row[label] = round(float(np.sqrt((absolute_error[order] ** 2).mean())), 3)
+    rows.append(row)
+print(pd.DataFrame(rows).set_index("coverage").to_string())
+for label, measure, _ in measures:
+    print(f"  Spearman(|error|, {label}) = "
+          f"{pd.Series(absolute_error).corr(pd.Series(measure), method='spearman'):+.3f}")
+print(f"  Spearman(leverage, PCA distance) = "
+      f"{pd.Series(leverage_test).corr(pd.Series(pca_distance), method='spearman'):.3f}")
+```
+
+```
+          leverage  nearest Tanimoto  ensemble sd  PCA distance
+coverage
+100%         0.546             0.546        0.546         0.546
+90%          0.536             0.517        0.558         0.531
+75%          0.511             0.520        0.584         0.536
+50%          0.437             0.529        0.650         0.555
+25%          0.404             0.548        0.681         0.594
+  Spearman(|error|, leverage) = +0.185
+  Spearman(|error|, nearest Tanimoto) = -0.027
+  Spearman(|error|, ensemble sd) = -0.013
+  Spearman(|error|, PCA distance) = +0.021
+  Spearman(leverage, PCA distance) = 0.593
+```
+
+**Leverage is the only one of the four that works on this test set.** Restricting to the 25 % most familiar compounds by leverage drops the RMSE from 0.546 to **0.404**, a 26 % reduction, and its rank correlation with the absolute error is +0.185 — modest, but the only one clearly above zero.
+
+The new measure, distance to the training mean in the first five principal components, **does almost nothing**: 0.594 at 25 % coverage, which is *worse* than the full test set, and a rank correlation of +0.021. It correlates with leverage at 0.593, so the two are measuring overlapping things, and yet one works and the other does not.
+
+The reason is instructive and is the real answer to the exercise. Leverage is *x*ᵀ(*Z*ᵀ*Z*)⁻¹*x*, which weights each direction by the inverse of the training variance along it: a compound that is unusual along a direction the training set barely explores gets a large value. Euclidean distance in PCA space weights every retained component equally and, because PCA orders components by variance, it is dominated by the directions the training set explores *most*. So the PCA distance largely measures "how extreme is this compound along the main axis of the data" — which here is molecular size, a direction the model handles well — while leverage measures "how far is this compound along directions the training set has little information about", which is the question a domain measure is supposed to ask. Whitening the components before measuring distance (dividing each by its standard deviation) would turn the PCA distance into leverage over five dimensions, and that is the fix.
+
+Two honest caveats. The ensemble standard deviation *anti*-correlates with error here, and its coverage curve goes the wrong way (0.546 up to 0.681). The ensemble was built by varying only the random seed of a gradient-boosting model, which is very nearly deterministic for a fixed dataset, so the disagreement it measures is tiny and mostly reflects binning noise rather than genuine model uncertainty. A bagged or feature-subsampled ensemble — a random forest's tree spread, as Chapter 22 uses — behaves quite differently. And all four correlations are small: on this dataset, with a random split, most of the test compounds are comfortably inside the domain, so there is little variation in familiarity for any measure to exploit. Chapter 19's scaffold split is where domain measures earn their keep.
+
+**★★ 4. The inner fold count.**
+
+```python
+grid = {"learning_rate": [0.03, 0.1, 0.3], "max_depth": [3, 5, None]}
+outer = KFold(5, shuffle=True, random_state=2)
+for k in (3, 5, 10):
+    inner = KFold(k, shuffle=True, random_state=1)
+    tuner = GridSearchCV(HistGradientBoostingRegressor(random_state=0, max_iter=200),
+                         grid, cv=inner, scoring="neg_root_mean_squared_error", n_jobs=1)
+    start = perf_counter()
+    nested = -cross_val_score(tuner, X_train, y_train, cv=outer,
+                              scoring="neg_root_mean_squared_error")
+    tuner.fit(X_train, y_train)
+    flat = -tuner.best_score_
+    print(f"  inner cv={k:>2}: non-nested {flat:.3f}, "
+          f"nested {nested.mean():.3f} ± {nested.std():.3f}, "
+          f"optimism {nested.mean() - flat:+.3f}, {perf_counter() - start:4.0f}s")
+```
+
+```
+  inner cv= 3: non-nested 0.666, nested 0.671 ± 0.017, optimism +0.005,   79s
+  inner cv= 5: non-nested 0.655, nested 0.664 ± 0.018, optimism +0.009,  163s
+  inner cv=10: non-nested 0.634, nested 0.671 ± 0.021, optimism +0.036,  326s
+```
+
+The nested estimate is remarkably stable — 0.671, 0.664, 0.671 — while the optimism **grows** with the inner fold count, from +0.005 to +0.036, and the running time grows linearly, 79 s to 326 s.
+
+That pattern looks paradoxical and is not. The *nested* number is an estimate of the whole tuning procedure's performance, and the procedure barely changes when the inner cross-validation gets finer, so the nested number barely changes. What changes is the *non-nested* number, the score the search reports for its own winner: 0.666 at cv=3 falling to 0.634 at cv=10. With ten inner folds each model trains on 90 % of the inner data rather than 67 %, so every candidate scores better, and the winner's reported score improves the most. The reported score gets more optimistic precisely because the inner evaluation gets more generous, not because the chosen model gets worse.
+
+The practical conclusions are three. **Use the nested number**, which is insensitive to this choice and is the only one that estimates anything. **Do not read an improving search score as an improving model** — at cv=10 the search would claim 0.634 for a procedure that actually delivers 0.671. And **pay for folds where they help**: quadrupling the cost from cv=3 to cv=10 bought no improvement in the honest estimate at all, so cv=3 or cv=5 inside and a proper outer loop is the better use of the same compute.
+
+**★★★ 5. A threshold from a cost model.**
+
+```python
+labels = (y < -4).astype(int)
+train_labels, test_labels = labels[train_rows], labels[test_rows]
+classifier = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(
+    X_train, train_labels)
+probability = classifier.predict_proba(X_test)[:, 1]
+print(f"  positives: train {train_labels.mean():.1%}, test {test_labels.mean():.1%}; "
+      f"ROC AUC {roc_auc_score(test_labels, probability):.3f}, "
+      f"PR AUC {average_precision_score(test_labels, probability):.3f}")
+
+MISS_COST, ALARM_COST = 10, 1
+grid_thresholds = np.arange(0.02, 1.0, 0.02)
+costs = []
+for threshold in grid_thresholds:
+    tn, fp, fn, tp = confusion_matrix(
+        test_labels, (probability >= threshold).astype(int), labels=[0, 1]).ravel()
+    costs.append(MISS_COST * fn + ALARM_COST * fp)
+costs = np.array(costs)
+best = int(np.argmin(costs))
+print(f"  optimal threshold {grid_thresholds[best]:.2f}, cost {costs[best]}")
+for threshold in (0.1, 0.2, 0.3, 0.5, 0.7, 0.9):
+    tn, fp, fn, tp = confusion_matrix(
+        test_labels, (probability >= threshold).astype(int), labels=[0, 1]).ravel()
+    print(f"    threshold {threshold:.2f}: misses {fn:>2}, false alarms {fp:>2}, "
+          f"cost {MISS_COST * fn + ALARM_COST * fp:>3} "
+          f"({100 * (MISS_COST * fn + fp) / costs[best] - 100:+.0f}% of optimum)")
+
+fig, ax = plt.subplots(figsize=(6.6, 4.2))
+ax.plot(grid_thresholds, costs, color=OCEAN, lw=2)
+ax.axvline(grid_thresholds[best], color=CORAL, ls="--", lw=1.2)
+ax.set(xlabel="probability threshold", ylabel="expected cost (10 x misses + 1 x alarms)",
+       title=f"Cheapest at {grid_thresholds[best]:.2f}, and the penalty is asymmetric")
+plt.tight_layout()
+```
+
+```
+  positives: train 30.7%, test 28.1%; ROC AUC 0.979, PR AUC 0.948
+  optimal threshold 0.04, cost 48
+    threshold 0.10: misses  4, false alarms  8, cost  48 (+0% of optimum)
+    threshold 0.20: misses  6, false alarms  7, cost  67 (+40% of optimum)
+    threshold 0.30: misses  6, false alarms  6, cost  66 (+38% of optimum)
+    threshold 0.50: misses  9, false alarms  6, cost  96 (+100% of optimum)
+    threshold 0.70: misses  9, false alarms  5, cost  95 (+98% of optimum)
+    threshold 0.90: misses 10, false alarms  5, cost 105 (+119% of optimum)
+```
+
+With a miss costing ten times a false alarm, the optimal threshold is **0.04**, not 0.5 — and the default costs **twice** as much as the optimum (96 against 48).
+
+The asymmetry of the curve is as important as its minimum. Moving *down* from the optimum costs almost nothing: the whole range from 0.02 to 0.10 gives a cost of about 48, because the classifier's probabilities for the genuinely soluble compounds are so close to zero that lowering the threshold adds few false alarms. Moving *up* is expensive and fast: by 0.20 the cost is 40 % above optimum, and by 0.50 it has doubled. In this cost model the safe direction is clear, and a practitioner who cannot decide on a threshold should err low.
+
+Two cautions about reading too much into the exact value. First, 0.04 was chosen *on the test set*, which is the very sin the first half of this chapter is about — in practice the threshold must be chosen on the inner folds and only then applied once to the test set, exactly like any other hyperparameter. Second, the integer costs mean the curve is a step function with plateaus: 0.04 and 0.10 are tied at 48, so "the optimum is 0.04" overstates the precision. Report the plateau (0.02–0.10) rather than a point.
+
+And the cost ratio itself is the real decision. Ten-to-one is a modelling assumption that should come from the project, not from the modeller: the right questions are what a failed formulation campaign costs and what a redundant solubility measurement costs, and those numbers are usually known to within a factor of two by whoever owns the budget. Getting that ratio approximately right matters far more than locating the minimum precisely.
+
+**★★★ 6. Uncertainty against unfamiliarity.**
+
+```python
+predicted_class = (probability >= 0.5).astype(int)
+wrong = predicted_class != test_labels
+uncertainty = np.abs(probability - 0.5)          # small = uncertain
+structural_out = (leverage_test > warning_level) | (nearest < 0.3)
+k = int(structural_out.sum())
+uncertain_out = np.zeros(len(test_labels), bool)
+uncertain_out[np.argsort(uncertainty)[:k]] = True
+
+print(f"  {wrong.sum()} of {len(test_labels)} misclassified at threshold 0.5")
+for label, flagged in [("structural domain", structural_out),
+                       ("probability near 0.5", uncertain_out)]:
+    print(f"  {label:<22} flags {int(flagged.sum()):>2}: "
+          f"error rate inside {wrong[~flagged].mean():5.1%}, "
+          f"outside {wrong[flagged].mean():5.1%}, "
+          f"captures {int(wrong[flagged].sum())}/{int(wrong.sum())} of all errors")
+print(f"  compounds flagged by both: {(structural_out & uncertain_out).sum()}")
+```
+
+```
+  15 of 224 misclassified at threshold 0.5
+  structural domain      flags 30: error rate inside  5.2%, outside 16.7%, captures 5/15 of all errors
+  probability near 0.5   flags 30: error rate inside  2.6%, outside 33.3%, captures 10/15 of all errors
+  compounds flagged by both: 4
+```
+
+**The probability-based domain identifies the misclassified compounds much better.** Flagging the 30 compounds with probabilities nearest 0.5 captures 10 of the 15 errors and leaves an error rate of 2.6 % among the remaining 194; flagging the 30 structural outliers captures 5 of 15 and leaves 5.2 %. And the two sets barely overlap: only **4 compounds of 30** are flagged by both.
+
+What that tells you about uncertainty and unfamiliarity is that they are nearly independent properties, and that each answers a different question.
+
+**Uncertainty** is a statement about the decision: the model has found training compounds on both sides of this one and cannot resolve which class it belongs to. It is well calibrated against error almost by construction — a probability of 0.5 *means* "I expect to be wrong half the time here" — so it is the better predictor of mistakes, and the right basis for deciding which compounds to send for measurement when the question is "which predictions should I not act on".
+
+**Unfamiliarity** is a statement about the evidence: there is little or no training data resembling this compound, so the model's probability — whatever it is — rests on extrapolation. A structurally distant compound can be assigned a probability of 0.99 with complete confidence and complete ignorance, and nothing in the probability reveals this. That is why unfamiliarity has to be reported separately: it is the warning that applies precisely to the confident predictions, the ones nobody thinks to check.
+
+The practical rule is to use both, for different purposes. Uncertainty tells you which predictions to triage today. Unfamiliarity tells you which predictions are not really predictions at all, and where the next batch of training data should come from. A model card that reports only one of them is reporting half the answer — and reporting only the probability is the more dangerous half to keep, because it is the one that sounds informative.
+
