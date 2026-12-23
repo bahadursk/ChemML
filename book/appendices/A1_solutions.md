@@ -1509,3 +1509,304 @@ The relationship is exponential, as the conformational space itself is: each add
 Ten CPU-hours for a hundred thousand compounds is cheap, and it is cheap for a reason worth noticing: the library above averages four rotatable bonds, and the pruning step means most molecules keep far fewer than fifty conformers. Change the input and the estimate moves by orders of magnitude. A library of peptide-like compounds with twelve rotatable bonds each would run at roughly 1.47⁸ ≈ 18 times the per-molecule cost of a four-bond library, putting the same hundred thousand compounds at about a week on one core — and the sampling would still be inadequate.
 
 The estimate also assumes a single core. Conformer generation is embarrassingly parallel, both across molecules and inside `EmbedMultipleConfs` (which takes `numThreads`), so the wall-clock figure on any modern machine is the CPU-hour figure divided by the core count. The number that does not improve with hardware is the quality of the sample.
+
+## Chapter 7 · Substructure Search and Reactions
+
+**Setup.**
+
+```python
+from collections import Counter
+
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Crippen, Descriptors, Draw
+from rdkit.Chem.Scaffolds import MurckoScaffold
+
+RDLogger.DisableLog("rdApp.*")
+
+library = {
+    "aspirin": "CC(=O)Oc1ccccc1C(=O)O",
+    "salicylic acid": "OC(=O)c1ccccc1O",
+    "paracetamol": "CC(=O)Nc1ccc(O)cc1",
+    "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+    "benzoic acid": "OC(=O)c1ccccc1",
+    "phenyl acetate": "CC(=O)Oc1ccccc1",
+    "cyclohexanecarboxylic acid": "OC(=O)C1CCCCC1",
+    "nicotine": "CN1CCC[C@H]1c1cccnc1",
+}
+```
+
+**★ 1. A phenol SMARTS.**
+
+```python
+phenol = Chem.MolFromSmarts("[OX2H][c]")
+naive = Chem.MolFromSmarts("[OH]")
+
+for name, smiles in library.items():
+    mol = Chem.MolFromSmiles(smiles)
+    print(f"{name:<28} phenol {len(mol.GetSubstructMatches(phenol))}  "
+          f"any OH {len(mol.GetSubstructMatches(naive))}")
+
+hits = [Chem.MolFromSmiles(s) for s in library.values()
+        if Chem.MolFromSmiles(s).HasSubstructMatch(phenol)]
+labels = [n for n, s in library.items()
+          if Chem.MolFromSmiles(s).HasSubstructMatch(phenol)]
+Draw.MolsToGridImage(hits, legends=labels, molsPerRow=2,
+                     subImgSize=(300, 220),
+                     highlightAtomLists=[m.GetSubstructMatch(phenol) for m in hits])
+```
+
+```
+aspirin                      phenol 0  any OH 1
+salicylic acid               phenol 1  any OH 2
+paracetamol                  phenol 1  any OH 1
+ibuprofen                    phenol 0  any OH 1
+benzoic acid                 phenol 0  any OH 1
+phenyl acetate               phenol 0  any OH 0
+cyclohexanecarboxylic acid   phenol 0  any OH 1
+nicotine                     phenol 0  any OH 0
+```
+
+Two hits, salicylic acid and paracetamol, and the highlighted drawings confirm that the matched oxygen is the ring hydroxyl in both.
+
+The second column is the point of the exercise. A naïve `[OH]` matches six of the eight, because every carboxylic acid has a hydroxyl too — it would report aspirin, ibuprofen, benzoic acid and cyclohexanecarboxylic acid as phenols. `[OX2H]` fixes the oxygen as two-connected (which a carboxylic OH also is, so this alone is not enough) and the lower-case `[c]` requires an *aromatic* carbon neighbour, which is what makes a phenol a phenol.
+
+Two near-misses are worth checking by eye. Aspirin and phenyl acetate both have an oxygen bonded to an aromatic ring, and neither matches, because in both that oxygen is an ester with no hydrogen. Salicylic acid matches once and not twice, even though it has two oxygens with hydrogens attached, because only one of them sits on the ring.
+
+**★ 2. Bemis–Murcko scaffolds for fifteen drugs.**
+
+```python
+drugs = {
+    "aspirin": "CC(=O)Oc1ccccc1C(=O)O", "paracetamol": "CC(=O)Nc1ccc(O)cc1",
+    "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+    "naproxen": "COc1ccc2cc(ccc2c1)[C@@H](C)C(=O)O",
+    "diclofenac": "OC(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl",
+    "celecoxib": "Cc1ccc(cc1)-c1cc(nn1-c1ccc(cc1)S(N)(=O)=O)C(F)(F)F",
+    "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+    "theophylline": "Cn1c(=O)c2[nH]cnc2n(C)c1=O",
+    "propranolol": "CC(C)NCC(O)COc1cccc2ccccc12",
+    "atenolol": "CC(C)NCC(O)COc1ccc(CC(N)=O)cc1",
+    "metoprolol": "COCCc1ccc(OCC(O)CNC(C)C)cc1",
+    "diphenhydramine": "CN(C)CCOC(c1ccccc1)c1ccccc1",
+    "chlorpheniramine": "CN(C)CCC(c1ccccc1)c1ccccn1",
+    "fluoxetine": "CNCCC(Oc1ccc(cc1)C(F)(F)F)c1ccccc1",
+    "sertraline": "CN[C@H]1CC[C@@H](c2ccc(Cl)c(Cl)c2)c2ccccc21",
+}
+
+scaffolds = Counter(MurckoScaffold.MurckoScaffoldSmiles(s) for s in drugs.values())
+print(f"{len(drugs)} drugs, {len(scaffolds)} distinct scaffolds")
+for smiles, count in scaffolds.most_common():
+    print(f"{count:>2}  {smiles}")
+
+top = [Chem.MolFromSmiles(s) for s, _ in scaffolds.most_common(3)]
+Draw.MolsToGridImage(top, molsPerRow=3, subImgSize=(260, 220),
+                     legends=[f"{c} drugs" for _, c in scaffolds.most_common(3)])
+```
+
+```
+15 drugs, 9 distinct scaffolds
+ 5  c1ccccc1
+ 2  c1ccc2ccccc2c1
+ 2  O=c1[nH]c(=O)c2[nH]cnc2[nH]1
+ 1  c1ccc(Nc2ccccc2)cc1
+ 1  c1ccc(-c2ccnn2-c2ccccc2)cc1
+ ...
+```
+
+Nine scaffolds for fifteen drugs. The three most common are **benzene** (aspirin, paracetamol, ibuprofen, atenolol, metoprolol), **naphthalene** (naproxen and propranolol) and the **xanthine** core shared by caffeine and theophylline.
+
+That benzene tops the list for a third of the set is the headline, and it is as much a statement about the algorithm as about the drugs. Bemis–Murcko strips every side chain and keeps the ring systems plus the linkers between them. Atenolol and metoprolol are β-blockers with a long aminopropanol side chain carrying all of their pharmacology, and all of it is discarded; what remains is a bare ring. Aspirin and ibuprofen are left with the same ring, so three unrelated drug classes collapse onto one scaffold.
+
+Note also what counts as *one* scaffold: diphenhydramine and chlorpheniramine each have two rings joined through an sp³ carbon, and that carbon is retained as a linker, so their scaffolds are diaryl systems rather than two separate benzenes. Sertraline keeps its fused tetralin and its dichlorophenyl, including the stereocentres — Bemis–Murcko preserves stereochemistry unless you ask it not to, which is a frequent surprise when scaffolds are used as grouping keys.
+
+**★★ 3. A reductive amination template with exclusions.**
+
+```python
+SMARTS = ("[#6:1][CX3;H1,H0;!$([CX3]~[NX3]);!$([CX3]~[OX2]):2]=[OX1]"
+          ".[NX3;H1,H2;!$(N[C,S,P]=[O,S,N]);!$(N=*);!$([N+]):3]"
+          ">>[#6:1][C:2][N:3]")
+reductive_amination = AllChem.ReactionFromSmarts(SMARTS)
+
+def repair(mol):
+    """Let RDKit recount hydrogens on carbon after the C=O becomes C-H."""
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() == 6:
+            atom.SetNoImplicit(False)
+            atom.SetNumExplicitHs(0)
+    Chem.SanitizeMol(mol)
+    return mol
+
+def products(carbonyl, amine):
+    out = set()
+    for pair in reductive_amination.RunReactants(
+            (Chem.MolFromSmiles(carbonyl), Chem.MolFromSmiles(amine))):
+        out.add(Chem.MolToSmiles(repair(pair[0])))
+    return sorted(out)
+
+tests = [("CC=O", "CNC", "aldehyde + secondary amine  (should react)"),
+         ("CC(C)=O", "NCC", "ketone + primary amine     (should react)"),
+         ("O=Cc1ccccc1", "Nc1ccccc1", "aldehyde + aniline         (should react)"),
+         ("CC(=O)N", "CNC", "amide carbonyl             (must not)"),
+         ("CCOC(C)=O", "CNC", "ester                      (must not)"),
+         ("CC=O", "CC(=O)N", "amide nitrogen             (must not)"),
+         ("CC=O", "CS(N)(=O)=O", "sulfonamide nitrogen       (must not)")]
+for carbonyl, amine, note in tests:
+    print(f"{carbonyl:<13}+{amine:<13}{note:<43}-> {products(carbonyl, amine)}")
+```
+
+```
+CC=O         +CNC          aldehyde + secondary amine  (should react)  -> ['CCN(C)C']
+CC(C)=O      +NCC          ketone + primary amine     (should react)  -> ['CCNC(C)C']
+O=Cc1ccccc1  +Nc1ccccc1    aldehyde + aniline         (should react)  -> ['c1ccc(CNc2ccccc2)cc1']
+CC(=O)N      +CNC          amide carbonyl             (must not)      -> []
+CCOC(C)=O    +CNC          ester                      (must not)      -> []
+CC=O         +CC(=O)N      amide nitrogen             (must not)      -> []
+CC=O         +CS(N)(=O)=O  sulfonamide nitrogen       (must not)      -> []
+```
+
+Three fire, four do not, which is what the exercise asks for.
+
+The exclusions do the real work and each one is there for a reason. On the carbonyl side, `!$([CX3]~[NX3])` rules out amides and `!$([CX3]~[OX2])` rules out esters, acids and anhydrides; without them the template happily "reduces" acetamide to a gem-diamine, as the first draft of this answer did. The `H1,H0` allows an aldehyde or a ketone but the leading `[#6:1]` requires a carbon substituent, so formaldehyde and formic acid derivatives are out. On the amine side, `!$(N[C,S,P]=[O,S,N])` is one pattern covering amides, sulfonamides, phosphoramides and guanidine-like nitrogens in a single stroke, `!$(N=*)` keeps imines and nitriles out, and `!$([N+])` keeps quaternary and protonated nitrogens out.
+
+The `repair` function is the part nobody warns you about. The reactant's carbonyl carbon is matched by a query atom with its hydrogen count fixed, and RDKit carries that count into the product — so the raw output of `RunReactants` is `C[CH]N(C)C`, a carbon with one hydrogen where chemistry demands two. Clearing `NoImplicit` on every carbon and re-sanitising lets RDKit recount from valence. Any template that changes a carbon's hydrogen count needs this step, and a library enumerated without it is full of molecules that look right in a drawing and are wrong in every descriptor.
+
+**★★ 4. A sixteen-member library.**
+
+```python
+aldehydes = {"acetaldehyde": "CC=O", "benzaldehyde": "O=Cc1ccccc1",
+             "cyclohexanecarbaldehyde": "O=CC1CCCCC1",
+             "4-nitrobenzaldehyde": "O=Cc1ccc(cc1)[N+](=O)[O-]"}
+amines = {"dimethylamine": "CNC", "ethylamine": "NCC",
+          "piperidine": "C1CCNCC1", "benzylamine": "NCc1ccccc1"}
+
+attempted = product_sets = 0
+enumerated = []
+for aldehyde in aldehydes.values():
+    for amine in amines.values():
+        attempted += 1
+        pairs = reductive_amination.RunReactants(
+            (Chem.MolFromSmiles(aldehyde), Chem.MolFromSmiles(amine)))
+        product_sets += len(pairs)
+        enumerated.extend(Chem.MolToSmiles(repair(pair[0])) for pair in pairs)
+
+distinct = sorted(set(enumerated))
+passing = [s for s in distinct
+           if Descriptors.MolWt(Chem.MolFromSmiles(s)) <= 300
+           and Crippen.MolLogP(Chem.MolFromSmiles(s)) <= 3]
+print(f"combinations attempted {attempted}, product sets returned {product_sets}, "
+      f"products collected {len(enumerated)}, distinct {len(distinct)}, "
+      f"passing the filter {len(passing)}")
+for smiles in distinct:
+    mol = Chem.MolFromSmiles(smiles)
+    print(f"  {smiles:<34} MW {Descriptors.MolWt(mol):6.1f}  "
+          f"cLogP {Crippen.MolLogP(mol):5.2f}  "
+          f"{'pass' if smiles in passing else 'FAIL'}")
+```
+
+```
+combinations attempted 16, product sets returned 16, products collected 16, distinct 15, passing the filter 13
+  C1CCC(CN2CCCCC2)CC1                MW  181.3  cLogP  3.05  FAIL
+  CCN(C)C                            MW   73.1  cLogP  0.57  pass
+  CCN1CCCCC1                         MW  113.2  cLogP  1.49  pass
+  CCNCC                              MW   73.1  cLogP  0.62  pass
+  ...
+  c1ccc(CNCC2CCCCC2)cc1              MW  203.3  cLogP  3.36  FAIL
+  c1ccc(CNCc2ccccc2)cc1              MW  197.3  cLogP  2.98  pass
+```
+
+Sixteen attempted, sixteen product sets, sixteen products, **fifteen** distinct, thirteen through the filter.
+
+The missing one is the interesting number. Acetaldehyde plus benzylamine and benzaldehyde plus ethylamine give the same molecule, `CCNCc1ccccc1` — two different reactions converging on one product because reductive amination joins the two halves symmetrically around the new C–N bond. Any enumeration over a matrix of reagents will produce such collisions, and a library counted by multiplying reagent counts is always an overcount. Here it is one in sixteen; for larger and more symmetric reagent sets it can be far worse.
+
+Both failures are cLogP failures by a small margin (3.05 and 3.36 against a limit of 3.0), not molecular-weight failures — nothing in this library comes close to 300 Da. That is a reminder that filter thresholds near the bulk of a distribution are arbitrary separators: `C1CCC(CN2CCCCC2)CC1` at 3.05 is not meaningfully greasier than `c1ccc(CNCc2ccccc2)cc1` at 2.98, and a filter that calls one a hit and the other a miss is reporting precision it does not have.
+
+**★★★ 5. A substrate with three identical sites.**
+
+```python
+trialdehyde = "O=Cc1cc(C=O)cc(C=O)c1"        # benzene-1,3,5-tricarbaldehyde
+
+pairs = reductive_amination.RunReactants(
+    (Chem.MolFromSmiles(trialdehyde), Chem.MolFromSmiles("CNC")))
+print(f"RunReactants returned {len(pairs)} product sets")
+
+def distinct_products(reaction, substrate, reagent):
+    """Deduplicate by canonical SMILES; symmetry makes most of them identical."""
+    out = set()
+    for pair in reaction.RunReactants(
+            (Chem.MolFromSmiles(substrate), Chem.MolFromSmiles(reagent))):
+        out.add(Chem.MolToSmiles(repair(pair[0])))
+    return sorted(out)
+
+singly = distinct_products(reductive_amination, trialdehyde, "CNC")
+print(f"distinct single products: {len(singly)}  {singly}")
+
+doubly = sorted({p for s in singly
+                 for p in distinct_products(reductive_amination, s, "CNC")})
+print(f"distinct double products: {len(doubly)}  {doubly}")
+
+triply = sorted({p for s in doubly
+                 for p in distinct_products(reductive_amination, s, "CNC")})
+print(f"distinct triple products: {len(triply)}  {triply}")
+```
+
+```
+RunReactants returned 3 product sets
+distinct single products: 1  ['CN(C)Cc1cc(C=O)cc(C=O)c1']
+distinct double products: 1  ['CN(C)Cc1cc(C=O)cc(CN(C)C)c1']
+distinct triple products: 1  ['CN(C)Cc1cc(CN(C)C)cc(CN(C)C)c1']
+```
+
+Three product sets, one product. `RunReactants` enumerates *matches*, not products: the template matches each of the three aldehyde groups in turn and returns a product set for each, and because the three positions are equivalent by symmetry all three products are the same molecule. Canonical SMILES is what collapses them — which is exactly what Chapter 1's canonicalisation was for.
+
+Running the template again on its own output walks up the ladder, and the counts stay at one all the way: the mono-aminated product has two remaining aldehydes that are still equivalent to each other, and the bis product has one. A 1,2,4-substituted substrate would behave quite differently, returning three *different* mono products, and that difference — same reagent, same template, different answer depending only on the substitution pattern — is why deduplication has to happen on structures rather than on counts.
+
+Two honest caveats about the ladder. It gives no control over stoichiometry: in a flask, one equivalent of amine on a trialdehyde yields a mixture of mono, bis, tris and unreacted starting material, and this enumeration says nothing about the proportions. And it grows combinatorially with a mixture of reagents — three sites and four amines give 4 mono, 10 bis and 20 tris products, which is manageable, but five sites and twenty amines is not.
+
+**★★★ 6. An honest report on ten enumerated products.**
+
+```python
+# the ten heaviest; the light fragments are not worth a chemist's time
+chosen = sorted(distinct, key=lambda s: Descriptors.MolWt(Chem.MolFromSmiles(s)))[-10:]
+report = []
+for smiles in chosen:
+    mol = Chem.MolFromSmiles(smiles)
+    report.append({"product": smiles, "MW": Descriptors.MolWt(mol),
+                   "cLogP": Crippen.MolLogP(mol),
+                   "TPSA": Descriptors.TPSA(mol),
+                   "HBD": Descriptors.NumHDonors(mol),
+                   "rotatable": Descriptors.NumRotatableBonds(mol)})
+summary = pd.DataFrame(report)
+print(summary.to_string(index=False, float_format="{:.1f}".format))
+print(f"\nMW {summary.MW.min():.0f}-{summary.MW.max():.0f}, "
+      f"cLogP {summary.cLogP.min():.2f}-{summary.cLogP.max():.2f}, "
+      f"TPSA {summary.TPSA.min():.1f}-{summary.TPSA.max():.1f}")
+```
+
+```
+                          product    MW  cLogP  TPSA  HBD  rotatable
+                     CCNCC1CCCCC1 141.3    2.2  12.0    1          3
+                   CN(C)CC1CCCCC1 141.3    2.1   3.2    0          2
+              c1ccc(CN2CCCCC2)cc1 175.3    2.7   3.2    0          2
+       CCNCc1ccc([N+](=O)[O-])cc1 180.2    1.7  55.2    1          4
+     CN(C)Cc1ccc([N+](=O)[O-])cc1 180.2    1.7  46.4    0          3
+              C1CCC(CN2CCCCC2)CC1 181.3    3.1   3.2    0          2
+            c1ccc(CNCc2ccccc2)cc1 197.3    3.0  12.0    1          4
+            c1ccc(CNCC2CCCCC2)cc1 203.3    3.4  12.0    1          4
+  O=[N+]([O-])c1ccc(CN2CCCCC2)cc1 220.3    2.6  46.4    0          3
+O=[N+]([O-])c1ccc(CNCc2ccccc2)cc1 242.3    2.9  55.2    1          5
+
+MW 141-242, cLogP 1.66-3.36, TPSA 3.2-55.2
+```
+
+**The template.** One reductive amination: an aldehyde or ketone plus a primary or secondary amine, giving a secondary or tertiary amine. Exclusions prevent it from firing on amide or ester carbonyls and on amide, sulfonamide and imine nitrogens.
+
+**What it assumes.** That the reaction goes at all, in one step, at the single site the template matched, in whatever solvent and with whatever reducing agent a chemist would choose; that the reagents are available; and that nothing else in either partner interferes. Every one of those assumptions is doing work. Reductive amination is a genuinely reliable transformation, which is why it is a reasonable template to enumerate with — a template for a low-yielding or substrate-sensitive reaction would produce a library of fictions.
+
+**What it cannot model.** Yield, selectivity between multiple reactive sites, stoichiometry (Exercise 5's ladder is a sequence of structures, not a mixture), stereochemistry at a new stereocentre from a prochiral ketone, protecting-group strategy, functional-group compatibility with the reducing agent, purification, cost or availability. It also cannot model over-alkylation: a primary amine plus excess aldehyde gives the tertiary amine in practice, which the template reports only if you run it twice on purpose.
+
+**The property distribution.** The report covers the ten heaviest products; the five dropped are the acetaldehyde and diethylamine fragments at 73–135 Da, which no chemist needs to be asked for. Even the ten that remain are small, at 141–242 Da against a drug-like median nearer 350, with cLogP from 1.66 to 3.36 — two of them fail a cLogP ≤ 3 filter by less than 0.4 log units. Every member has at most one hydrogen-bond donor, and the only members with a TPSA above 12 Å² are the four carrying a nitro group. That is not a property of this particular reagent choice: the reaction consumes a carbonyl and an N–H and makes an amine, so a reductive-amination library is *constitutionally* biased towards basic, low-TPSA compounds, and the only polarity in the set is whatever the reagents brought with them.
+
+**The three I would ask for.** `c1ccc(CNCc2ccccc2)cc1` (dibenzylamine) as the positive control — it is commercially available, so the chemistry can be validated against an authentic sample before anything novel is attempted. `O=[N+]([O-])c1ccc(CNCc2ccccc2)cc1` because the nitro group is the one handle in the set for further chemistry (reduction to the aniline opens the whole amide and sulfonamide space) and because it tests whether the chosen reducing agent is chemoselective, which is a question worth answering early. And `CCNCc1ccc([N+](=O)[O-])cc1` as the smallest nitro-bearing member, to see whether the nitro result depends on the amine partner.
+
+What I would not ask for is anything in the half of the library that the report already drops. Diethylamine and dimethylethylamine are volatile liquids sold by the bottle, and making them to prove a template works is a waste of a chemist's week. An enumeration is only as useful as the filter you put after it, and "is this already on a shelf" is the cheapest filter there is.
+
