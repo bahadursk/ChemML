@@ -14,6 +14,8 @@ import re
 import sys
 from pathlib import Path
 
+import hashlib
+
 import jupytext
 import nbformat
 
@@ -102,6 +104,14 @@ def add_further_reading(nb):
     return nb
 
 
+def stable_cell_ids(nb, name):
+    """Give every cell an id derived from its content, so that rebuilding a
+    chapter that has not changed produces a byte-identical notebook."""
+    for index, cell in enumerate(nb.cells):
+        digest = hashlib.sha1(f"{name}:{index}:{cell.source}".encode()).hexdigest()
+        cell["id"] = digest[:8]
+    return nb
+
 def placeholder(title: str, track: int, topics: list[str]):
     body = "\n".join(f"- {t}" for t in topics)
     nb = nbformat.v4.new_notebook()
@@ -132,7 +142,7 @@ def build(only: list[str] | None = None) -> None:
                 nb = add_further_reading(number_headings(nb, int(name.split("_")[0])))
                 nb.metadata["kernelspec"] = KERNEL
                 nb.metadata.pop("jupytext", None)
-                nbformat.write(nb, out)
+                nbformat.write(stable_cell_ids(nb, name), out)
                 print("built     ", out.relative_to(ROOT))
             elif not out.exists():
                 nbformat.write(placeholder(title, track, topics), out)
