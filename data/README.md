@@ -43,3 +43,20 @@ solubility training set and modern approved chemistry.
   molecule, and a few entries (for example phenobarbital) carry a recent year because of a
   later formulation or jurisdiction record rather than a first-in-human approval. The
   exercise reports this rather than silently filtering it.
+
+## `manifest.json`
+
+Content hashes (SHA-256), byte counts, sources, licences and retrieval dates for every
+data file shipped here, in the format Chapter 23 describes. Verify a copy with:
+
+```bash
+python - <<'PY'
+import hashlib, json, pathlib
+for entry in json.loads(pathlib.Path("data/manifest.json").read_text())["files"]:
+    digest = hashlib.sha256(pathlib.Path(entry["path"]).read_bytes()).hexdigest()
+    print(f"{'ok  ' if digest == entry['sha256'] else 'FAIL'} {entry['path']}")
+PY
+```
+
+Synthetic data is generated inside the notebooks that use it and is deliberately not
+listed: its provenance is the code, and Appendix A2 says which chapter makes which set.

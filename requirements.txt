@@ -1,16 +1,18 @@
-jupyter-book>=1.0,<2
-jupytext
-nbclient
-rdkit
-numpy
-pandas
-scipy
-scikit-learn
-matplotlib
-seaborn
-plotly
-umap-learn>=0.6
-shap
-py3Dmol
-ipykernel
-ipywidgets
+# Exact versions used to execute every notebook in this book (23 December 2026).
+# Relax a pin only if you are prepared to re-run the chapters and check the numbers.
+jupyter-book==1.0.4.post1   # must stay <2: pip's default now installs the mystmd v2 CLI
+jupytext==1.19.8
+nbclient==0.11.0
+rdkit==2026.9.3
+numpy==2.5.3
+pandas==3.0.5
+scipy==1.18.1
+scikit-learn==1.10.0
+matplotlib==3.11.2
+seaborn==0.13.2
+plotly==7.2.0
+umap-learn==0.6.1
+shap==0.54.1
+py3Dmol==3.0.0
+ipykernel==7.4.0
+ipywidgets==8.1.9

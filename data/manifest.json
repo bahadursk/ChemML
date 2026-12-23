@@ -1,0 +1,28 @@
+{
+  "generated": "2026-12-23",
+  "note": "Content hashes of every data file shipped with this book. Synthetic data is generated inside the notebooks and is not listed here.",
+  "files": [
+    {
+      "path": "data/esol_delaney.csv",
+      "sha256": "8c06a76f0c6487d29ab0f903e6a7a7139f189ab3c1178f159c8be8964602f189",
+      "bytes": 96699,
+      "description": "Measured aqueous solubility (log mol/L) for 1128 small organic compounds; 1117 unique after merging by InChIKey.",
+      "source": "Delaney, J. S. (2004) J. Chem. Inf. Comput. Sci. 44, 1000-1005, doi:10.1021/ci034243x",
+      "retrieved_from": "https://deepchemdata.s3-us-west-1.amazonaws.com/datasets/delaney-processed.csv",
+      "retrieved_on": "2026-12-23",
+      "licence": "MIT (DeepChem mirror); measurements credited to Delaney (2004)",
+      "used_in": "Chapters 13-16, 18-20, 22-26 and the corresponding answers in Appendix A1"
+    },
+    {
+      "path": "data/recent_drugs_chembl.csv",
+      "sha256": "440193f34a7e5448d2db257e15a4d0c414f355820fd2f7ee0713a792f4d76c2d",
+      "bytes": 4264,
+      "description": "50 approved small-molecule drugs with a ChEMBL first_approval year of 2015 or later.",
+      "source": "ChEMBL 34, EMBL-EBI; cite Zdrazil et al. (2024) doi:10.1093/nar/gkad1004",
+      "retrieved_from": "https://www.ebi.ac.uk/chembl/api/data/molecule.json?max_phase=4&first_approval__gte=2015",
+      "retrieved_on": "2026-12-23",
+      "licence": "CC BY-SA 3.0",
+      "used_in": "Chapter 23 exercise 5 (Appendix A1)"
+    }
+  ]
+}
