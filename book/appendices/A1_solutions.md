@@ -994,3 +994,257 @@ aspirin sodium       -> CC(=O)Oc1ccccc1C(=O)O
 All four are now right, including the two the size rule handles correctly anyway — which is the property to check. A better rule must not break the cases the simple rule got right, and here it does not, because the list only ever *removes* fragments and the size heuristic still decides anything left over.
 
 Two honest limitations. The list is finite, so an unusual counter-ion falls through to the size rule and may still be wrong; a production version uses RDKit's own `rdMolStandardize.FragmentRemover`, whose default catalogue holds some sixty entries, and extends it. And the rule fails completely on a genuine co-crystal or a legitimate two-component drug, where no fragment is a counter-ion and the question "which one is the drug?" has no structural answer. Those records need a human, and the right behaviour is to flag them rather than to guess: if more than one fragment survives the salt list and both have more than, say, eight heavy atoms, return the record for review.
+
+## Chapter 5 · RDKit Fundamentals
+
+**Setup.**
+
+```python
+import copy
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Crippen, Descriptors, Draw, rdDepictor, rdMolDescriptors
+from rdkit.Chem.Draw import rdMolDraw2D
+import pandas as pd
+
+RDLogger.DisableLog("rdApp.*")
+```
+
+**★ 1. Three small rings.**
+
+```python
+for smiles in ["c1ccc1", "C1=CC=C1", "C1=CC=CC=C1"]:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raw = Chem.MolFromSmiles(smiles, sanitize=False)
+        problems = Chem.DetectChemistryProblems(raw)
+        print(f"{smiles:<14} FAILED: {[p.GetType() for p in problems]}")
+    else:
+        print(f"{smiles:<14} parses -> {Chem.MolToSmiles(mol):<12} "
+              f"aromatic atoms: {sum(a.GetIsAromatic() for a in mol.GetAtoms())}")
+```
+
+```
+c1ccc1         parses -> C1=CC=C1     aromatic atoms: 0
+C1=CC=C1       parses -> C1=CC=C1     aromatic atoms: 0
+C1=CC=CC=C1    parses -> c1ccccc1     aromatic atoms: 6
+```
+
+All three parse in RDKit 2026.09, which is not what the question expects, and the reason is the interesting part.
+
+Writing `c1ccc1` with lowercase atoms is a *request* for aromaticity, not an assertion of it. Sanitisation perceives aromaticity itself, and RDKit's default model requires a ring to satisfy Hückel's rule; a four-π-electron ring does not, so the request is declined and the molecule is kekulised to cyclobutadiene. The output is identical to that of `C1=CC=C1` and carries zero aromatic atoms. The string is accepted and the chemistry you asked for is quietly not what you got — which is worse than a failure and is why `GetIsAromatic` is worth checking when aromaticity matters.
+
+`C1=CC=CC=C1` is the opposite case: written as alternating single and double bonds, it comes back as `c1ccccc1`, because six π electrons do satisfy the rule and perception promotes it.
+
+For a case that genuinely fails, add a nitrogen:
+
+```python
+for smiles in ["c1ccnc1", "c1ccccc1(C)(C)", "FC(F)(F)(F)F", "CO(C)C"]:
+    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    problems = Chem.DetectChemistryProblems(raw)
+    print(f"{smiles:<18} {[(p.GetType(), p.Message()[:46]) for p in problems]}")
+```
+
+```
+c1ccnc1            [('KekulizeException', "Can't kekulize mol.  Unkekulized atoms")]
+c1ccccc1(C)(C)     [('KekulizeException', "Can't kekulize mol.  Unkekulized atoms")]
+FC(F)(F)(F)F       [('AtomValenceException', 'Explicit valence for atom # 1 C, 5, i')]
+CO(C)C             [('AtomValenceException', 'Explicit valence for atom # 1 O, 3, i')]
+```
+
+`DetectChemistryProblems` is the tool for this question: it runs sanitisation without raising and returns a list of objects naming each failure. `c1ccnc1` is a five-membered aromatic ring with a pyridine-type nitrogen and no way to place the hydrogens, so kekulisation fails; `c1ccccc1(C)(C)` fails for the same reason, because a benzene carbon that already carries two substituents has no electron left for the ring.
+
+**★ 2. Rings, aromatic atoms and hydrogens.**
+
+```python
+def describe(mol):
+    return {"rings": rdMolDescriptors.CalcNumRings(mol),
+            "aromatic atoms": sum(a.GetIsAromatic() for a in mol.GetAtoms()),
+            "implicit H": sum(a.GetTotalNumHs() for a in mol.GetAtoms())}
+
+for name, smiles in [("benzene", "c1ccccc1"), ("cyclohexane", "C1CCCCC1"),
+                     ("pyridine", "c1ccncc1"), ("pyrrole", "c1cc[nH]c1")]:
+    print(f"{name:<12} {describe(Chem.MolFromSmiles(smiles))}")
+```
+
+```
+benzene      {'rings': 1, 'aromatic atoms': 6, 'implicit H': 6}
+cyclohexane  {'rings': 1, 'aromatic atoms': 0, 'implicit H': 12}
+pyridine     {'rings': 1, 'aromatic atoms': 6, 'implicit H': 5}
+pyrrole      {'rings': 1, 'aromatic atoms': 5, 'implicit H': 5}
+```
+
+Four molecules, four different stories in nine numbers.
+
+Benzene and cyclohexane differ only in the bonds, and that single difference halves the hydrogen count: each sp² carbon carries one hydrogen, each sp³ carbon two.
+
+Pyridine has six aromatic atoms but five hydrogens, because one ring position is a nitrogen with a lone pair where a C–H would be. Pyrrole has only five aromatic atoms — it is a five-membered ring — and still five hydrogens, because its nitrogen contributes an N–H. That N–H is the whole difference between the two nitrogens: pyridine's lone pair sits in the plane and is basic, pyrrole's is in the π system and is not, and the hydrogen count is where a toolkit records that distinction.
+
+Note that `GetTotalNumHs()` is the right call here. `GetNumImplicitHs()` returns zero for an atom whose hydrogens were written explicitly in brackets, as pyrrole's `[nH]` was, and a function built on it would report four for pyrrole and be wrong for a reason that is hard to see.
+
+**★★ 3. Repairing a three-coordinate oxygen too.**
+
+```python
+def repair_valence(smiles):
+    """Repair a neutral four-coordinate N or three-coordinate O by adding a charge."""
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    if mol is None:
+        return None, "unparseable syntax"
+    fixed = []
+    for atom in mol.GetAtoms():
+        order = sum(int(b.GetBondTypeAsDouble()) for b in atom.GetBonds())
+        if atom.GetFormalCharge() != 0:
+            continue
+        if (atom.GetSymbol() == "N" and order == 4) or \
+           (atom.GetSymbol() == "O" and order == 3):
+            atom.SetFormalCharge(1)
+            atom.SetNoImplicit(True)
+            fixed.append(atom.GetSymbol())
+    if Chem.SanitizeMol(mol, catchErrors=True):
+        return None, "still broken after repair"
+    return Chem.MolToSmiles(mol), f"charged {', '.join(fixed)}" if fixed else "no change needed"
+
+broken = ["CN(C)(C)C", "CO(C)C", "CN(C)(C)CCO", "FC(F)(F)(F)F", "c1ccccc1(C)(C)"]
+recovered = 0
+for smiles in broken:
+    result, note = repair_valence(smiles)
+    recovered += result is not None
+    print(f"{smiles:<18} {str(result):<22} [{note}]")
+print(f"\nrecovered {recovered} of {len(broken)}")
+```
+
+```
+CN(C)(C)C          C[N+](C)(C)C           [charged N]
+CO(C)C             C[O+](C)C              [charged O]
+CN(C)(C)CCO        C[N+](C)(C)CCO         [charged N]
+FC(F)(F)(F)F       None                   [still broken after repair]
+c1ccccc1(C)(C)     None                   [still broken after repair]
+```
+
+Three of five recovered, and the two failures are the right ones to fail. A pentavalent carbon is not a missing charge — it is a typo, an extra atom, or a drawing error — and there is no chemically sensible repair. The over-substituted benzene is a kekulisation failure, not a valence one, and adding charges does nothing for it.
+
+The design principle is in the last line of the function: repair only the patterns whose correct form is unambiguous, and return `None` for everything else. A repair function that tries hard enough to fix anything will eventually turn a broken record into a plausible wrong molecule, which is far more damaging than dropping it.
+
+**★★ 4. Nine products with `molzip`.**
+
+```python
+cores = {"phenyl": "c1ccc(cc1)[*:1]", "pyridyl": "c1ccc(nc1)[*:1]",
+         "cyclohexyl": "C1CCC(CC1)[*:1]"}
+groups = {"methyl": "C[*:1]", "isopropyl": "CC(C)[*:1]",
+          "trifluoromethyl": "FC(F)(F)[*:1]"}
+
+products, legends = [], []
+for core_name, core_smiles in cores.items():
+    for group_name, group_smiles in groups.items():
+        product = Chem.molzip(Chem.MolFromSmiles(core_smiles),
+                              Chem.MolFromSmiles(group_smiles))
+        products.append(product)
+        legends.append(f"{core_name}-{group_name}\nMW {Descriptors.MolWt(product):.1f}")
+        print(f"{core_name:<11}+ {group_name:<16} {Chem.MolToSmiles(product):<22} "
+              f"MW {Descriptors.MolWt(product):.2f}")
+
+template = Chem.MolFromSmiles("C1CCCCC1")
+rdDepictor.Compute2DCoords(template)
+for product in products:
+    rdDepictor.GenerateDepictionMatching2DStructure(product, template,
+                                                    acceptFailure=True)
+Draw.MolsToGridImage(products, legends=legends, molsPerRow=3, subImgSize=(230, 200))
+```
+
+```
+phenyl     + methyl           Cc1ccccc1              MW 92.14
+phenyl     + isopropyl        CC(C)c1ccccc1          MW 120.19
+phenyl     + trifluoromethyl  FC(F)(F)c1ccccc1       MW 146.11
+pyridyl    + methyl           Cc1ccccn1              MW 93.13
+pyridyl    + isopropyl        CC(C)c1ccccn1          MW 121.18
+pyridyl    + trifluoromethyl  FC(F)(F)c1ccccn1       MW 147.10
+cyclohexyl + methyl           CC1CCCCC1              MW 98.19
+cyclohexyl + isopropyl        CC(C)C1CCCCC1          MW 126.24
+cyclohexyl + trifluoromethyl  FC(F)(F)C1CCCCC1       MW 152.16
+```
+
+Nine products from six inputs, with no index arithmetic anywhere. `molzip` joins atoms carrying the same map number, so the only thing you have to get right is that both fragments use `[*:1]` — and if one of them does not, the product simply comes back disconnected rather than silently wrong.
+
+The alignment step uses a six-membered carbocycle as a template for all nine, with `acceptFailure=True` so that the pyridines still draw when the match is imperfect. The grid is then readable as a matrix: columns share a substituent, rows share a core, and the molecular weight column shows the familiar 28-dalton methyl-to-isopropyl step and the much larger jump to CF₃.
+
+**★★★ 5. A loader that records the failure mode.**
+
+```python
+def load_with_diagnosis(smiles_list):
+    rows = []
+    for smiles in smiles_list:
+        raw = Chem.MolFromSmiles(smiles, sanitize=False)
+        if raw is None:
+            rows.append({"smiles": smiles, "ok": False, "failure": "SMILES syntax"})
+            continue
+        problems = Chem.DetectChemistryProblems(raw)
+        if not problems:
+            rows.append({"smiles": smiles, "ok": True, "failure": "-"})
+        else:
+            rows.append({"smiles": smiles, "ok": False,
+                         "failure": problems[0].GetType()})
+    return pd.DataFrame(rows)
+
+messy = ["CCO", "c1ccccc1", "CN(C)(C)C", "CO(C)C",                 # valence
+         "FC(F)(F)(F)F", "c1ccnc1", "c1ccccc1(C)(C)",              # kekulisation
+         "C1CCCC", "CC(=O", "c1ccccc",                             # syntax
+         "[Xx]CC", "CC(=O)Oc1ccccc1C(=O)O"]
+report = load_with_diagnosis(messy)
+print(report.failure.value_counts().to_string())
+print(f"\n{int(report.ok.sum())} of {len(report)} usable")
+```
+
+```
+failure
+SMILES syntax           4
+-                       3
+AtomValenceException    3
+KekulizeException       2
+
+3 of 12 usable
+```
+
+Three distinct failure modes and three clean molecules. In a real project the decision splits cleanly in two.
+
+**Repair** the valence exceptions. A neutral four-coordinate nitrogen or three-coordinate oxygen is a known, mechanical defect of structures drawn in older software, the correct fix is unambiguous, and the repair of Exercise 3 recovers them. Vendor catalogues and older in-house databases are full of them.
+
+**Drop** everything else, and log it. A SMILES syntax error means the string was truncated or corrupted — you do not know what the compound was, and guessing is how a dataset acquires a plausible wrong structure. Kekulisation failures are usually a drawing error in an aromatic system, and the "repair" would require deciding which bond was meant to be double, which is chemistry the file did not record.
+
+The ratio matters more than the rule. If 1 % of a file fails, drop it and note the number in the manifest. If 15 % fails, something is wrong with the export, and the right action is to go back to the source rather than to write a cleverer loader.
+
+**★★★ 6. A substituent-effect figure.**
+
+```python
+series = {"4-H": "O=C(N)c1ccccc1", "4-OMe": "COc1ccc(C(N)=O)cc1",
+          "4-Cl": "NC(=O)c1ccc(Cl)cc1", "4-NO2": "NC(=O)c1ccc([N+](=O)[O-])cc1"}
+core = Chem.MolFromSmiles("NC(=O)c1ccccc1")
+rdDepictor.Compute2DCoords(core)
+
+molecules, legends, core_atoms, substituent_atoms = [], [], [], []
+for label, smiles in series.items():
+    mol = Chem.MolFromSmiles(smiles)
+    rdDepictor.GenerateDepictionMatching2DStructure(mol, core, acceptFailure=True)
+    match = set(mol.GetSubstructMatch(core))
+    molecules.append(mol)
+    core_atoms.append(sorted(match))
+    substituent_atoms.append([a.GetIdx() for a in mol.GetAtoms()
+                              if a.GetIdx() not in match])
+    legends.append(f"{label}   MW {Descriptors.MolWt(mol):.1f}   "
+                   f"cLogP {Crippen.MolLogP(mol):+.2f}")
+    print(legends[-1])
+
+highlights = [c + s for c, s in zip(core_atoms, substituent_atoms)]
+colours = [{**{i: (0.04, 0.36, 0.54) for i in c},
+            **{i: (0.94, 0.42, 0.30) for i in s}}
+           for c, s in zip(core_atoms, substituent_atoms)]
+Draw.MolsToGridImage(molecules, legends=legends, molsPerRow=4, subImgSize=(250, 220),
+                     highlightAtomLists=highlights, highlightAtomColors=colours)
+```
+
+```
+4-H     MW 121.1   cLogP +0.79
+4-OMe   MW 151.2   cLogP +0.79
+4-Cl    MW 155.6   cLogP +1.44
+4-NO2   MW 166.1   cLogP +0.69
+```
+
+Two sentences on what the figure adds. First, the four molecules are drawn in the same orientation with the benzamide core in blue and only the substituent in orange, so the eye registers immediately that this is one series with one point of variation — a table of four SMILES strings does not, and a set of four unaligned depictions actively obscures it. Second, the legend puts the numbers where the structure is, which makes a non-monotone relationship visible at a glance: chlorine raises cLogP by 0.65 while a methoxy group changes it by nothing at all and a nitro group *lowers* it by 0.10, and seeing that beside the drawn substituents provokes the right question — why do two very different polar groups behave so differently? — in a way a column of numbers does not.
