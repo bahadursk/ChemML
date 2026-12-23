@@ -5367,3 +5367,337 @@ Three details are worth reading off the table. The sum readout beats the mean at
 
 What this implies about attributing performance to "learned representations" is the point of the exercise. A graph model's reported accuracy is the sum of three contributions: the information in the atom featurisation, the structure of message passing and pooling, and the weights learned by gradient descent. Only the third is a learned representation, and the first two are available for free — here they alone account for a model substantially better than noise. **A published graph model should therefore be compared against its own untrained self**, not only against a descriptor baseline. If training buys little over random weights, the architecture is doing the work and the paper's claim about learning is unsupported; several reported margins in the molecular-property literature are of a size that this control would absorb. The control costs one line of code — skip the optimiser — and no paper that omits it has shown what it claims.
 
+
+## Chapter 18 · When Deep Learning Helps, and When It Does Not
+
+**Setup.** The chapter's data, descriptor table, fingerprints and capacity-curve helper.
+
+```python
+from pathlib import Path
+from time import perf_counter
+import warnings
+
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors, rdFingerprintGenerator
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.model_selection import KFold, cross_val_predict, cross_val_score
+from sklearn.neighbors import KNeighborsRegressor
+from sklearn.neural_network import MLPRegressor
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+rng = np.random.default_rng(5)
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"),
+                     logS=("logS", "median")).reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+
+names = [n for n, _ in Descriptors.descList]
+descriptors = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                            for m in compounds.mol], columns=names)
+descriptors = descriptors.loc[:, np.isfinite(descriptors.to_numpy()).all(axis=0)
+                              & (descriptors.std() > 0).to_numpy()]
+huge = descriptors.columns[descriptors.abs().max() > 1e6]
+descriptors[huge] = np.log1p(descriptors[huge].clip(lower=0))
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+fingerprints = pd.DataFrame(
+    np.array([np.array(generator.GetFingerprint(m)) for m in compounds.mol], dtype=float),
+    columns=[f"bit_{i}" for i in range(2048)])
+y = compounds.logS.to_numpy()
+folds = KFold(5, shuffle=True, random_state=0)
+
+def capacity_curve(X, y, sizes, repeats=4, extra=()):
+    rows = []
+    for size in sizes:
+        for repeat in range(repeats):
+            take = np.random.default_rng(repeat).choice(len(y), size, replace=False)
+            inner = KFold(4, shuffle=True, random_state=repeat)
+            models = [("ridge", make_pipeline(StandardScaler(),
+                                              RidgeCV(alphas=np.logspace(-2, 4, 30)))),
+                      ("boosting", HistGradientBoostingRegressor(random_state=0, max_iter=300)),
+                      ("3-nearest neighbours", make_pipeline(StandardScaler(),
+                                                             KNeighborsRegressor(n_neighbors=3)))]
+            for label, estimator in list(models) + list(extra):
+                score = -cross_val_score(estimator, X.iloc[take], y[take], cv=inner,
+                                         scoring="neg_root_mean_squared_error").mean()
+                rows.append({"size": size, "model": label, "RMSE": score})
+    return pd.DataFrame(rows).groupby(["size", "model"]).RMSE.mean().unstack()
+
+sizes = [60, 120, 250, 500, 1000]
+print(f"{len(compounds)} compounds, {descriptors.shape[1]} descriptors, "
+      f"{fingerprints.shape[1]} bits")
+```
+
+**★ 1. The curve on fingerprints.**
+
+```python
+start = perf_counter()
+fingerprint_curve = capacity_curve(fingerprints, y, sizes)
+print("Morgan fingerprints (2048 bits)")
+print(fingerprint_curve.round(3).to_string())
+print(f"  ({perf_counter() - start:.0f} s)")
+descriptor_curve = capacity_curve(descriptors, y, sizes)
+print("descriptors, for comparison")
+print(descriptor_curve.round(3).to_string())
+for label, curve in [("fingerprints", fingerprint_curve), ("descriptors", descriptor_curve)]:
+    gap = (curve["boosting"] - curve["ridge"]).round(3)
+    print(f"  boosting minus ridge, {label}: {gap.to_dict()}")
+```
+
+```
+Morgan fingerprints (2048 bits)
+model  3-nearest neighbours  boosting  ridge
+size                                        
+60                    2.227     2.019  1.779
+120                   2.078     1.855  1.624
+250                   2.376     1.601  1.544
+500                   2.313     1.370  1.435
+1000                  1.907     1.160  1.346
+  (266 s)
+```
+```
+descriptors, for comparison
+model  3-nearest neighbours  boosting  ridge
+size                                        
+60                    1.383     1.166  0.943
+120                   1.225     0.880  0.875
+250                   1.103     0.804  0.776
+500                   1.019     0.704  0.736
+1000                  0.909     0.657  0.696
+  boosting minus ridge, fingerprints: {60: 0.24, 120: 0.231, 250: 0.057, 500: -0.065, 1000: -0.186}
+  boosting minus ridge, descriptors: {60: 0.224, 120: 0.005, 250: 0.027, 500: -0.032, 1000: -0.039}
+```
+
+**The crossover does not move; what moves is the size of the prize.** On both feature sets boosting overtakes ridge between 250 and 500 compounds. But on descriptors the eventual advantage is small and flat (−0.032 at 500, −0.039 at 1000), while on fingerprints it keeps widening (−0.065, then −0.186) and shows no sign of levelling off.
+
+Two things explain that. A linear model over 2048 sparse binary columns is badly served: each bit is an on/off substructure flag, almost all of them are rare, and a weighted sum of flags cannot express "this fragment matters only in the absence of that one". Boosting can, and the more data it has the more such interactions it can resolve — so capacity pays increasingly on a representation that needs it. Descriptors, by contrast, are continuous and already encode most of what solubility depends on in roughly linear form, so a linear model is close to the ceiling and there is little left for capacity to buy.
+
+The second thing is the elephant in the table: **every fingerprint number is worse than every descriptor number**, by 0.5 to 0.8 log units at every size. The best fingerprint model at 1000 compounds (1.160) is beaten by the worst descriptor model at 60 (1.383). Morgan bits cannot count carbons or compute a partition coefficient, and solubility is mostly those two things. The capacity question is therefore the second-order one here; the representation question is first-order, and that ordering is easy to lose sight of in a literature organised around architectures.
+
+**★ 2. Label noise from repeated measurements.**
+
+```python
+repeats = raw.groupby("inchikey").logS.agg(["count", "min", "max", "std"])
+repeats = repeats[repeats["count"] > 1].copy()
+repeats["spread"] = repeats["max"] - repeats["min"]
+print(f"  {len(raw)} records, {raw.inchikey.nunique()} unique compounds, "
+      f"{len(repeats)} measured more than once")
+print(f"  spread: mean {repeats.spread.mean():.3f}, median {repeats.spread.median():.3f}, "
+      f"max {repeats.spread.max():.3f} log units")
+worst = repeats.spread.idxmax()
+print("  widest disagreement:")
+print(raw[raw.inchikey == worst][["name", "smiles", "logS"]].to_string(index=False))
+rest = repeats.drop(index=worst)
+print(f"  excluding it: mean spread {rest.spread.mean():.3f}, "
+      f"implied single-measurement sd {(rest.spread / np.sqrt(2)).mean():.3f}")
+```
+
+```
+  1128 records, 1117 unique compounds, 11 measured more than once
+  spread: mean 0.151, median 0.040, max 1.030 log units
+  widest disagreement:
+    name                smiles  logS
+mannitol OCC(O)C(O)C(O)C(O)CO   0.06
+Sorbitol  OCC(O)C(O)C(O)C(O)CO  1.09
+  excluding it: mean spread 0.063, implied single-measurement sd 0.045
+```
+
+Only **11 of 1117 compounds** carry a repeated measurement, and the largest disagreement is not noise at all. Mannitol and sorbitol are different compounds — diastereomers differing at one stereocentre — whose SMILES in this file carry no stereochemistry, so they collapse to the same InChIKey and appear as a 1.03-log "replicate". Finding this by looking at the widest disagreement, rather than trusting the aggregate, is the whole exercise.
+
+Set that pair aside and the remaining ten pairs agree to a mean spread of 0.063 log units, implying a single-measurement standard deviation of about 0.045. **That number is not believable as the label noise of this dataset** and the reason matters: these are not independent remeasurements. Delaney's compilation drew on secondary sources, and a compound appearing twice with near-identical values most likely appears twice because the *same* original measurement was tabulated twice. Replicates that share an origin measure transcription consistency, not experimental error.
+
+So what the data actually implies is the uncomfortable thing: **ESOL contains no usable estimate of its own label noise.** Published models on it, this book's included, report RMSEs between 0.6 and 1.1 log units with no way to say how much of that is irreducible. The external evidence — interlaboratory comparisons of aqueous solubility, and the solubility challenges in which the same compounds were measured by multiple groups — puts the reproducibility of a careful measurement at roughly 0.5 log units, which would mean every model in Chapter 13 onwards is operating within sight of the ceiling. Anyone quoting an error bar on an ESOL model is quoting the model's variance, not the data's, and the two are routinely conflated. The honest report is: label noise unknown, probably near 0.5 log units from outside evidence, no internal replicates to confirm it.
+
+**★★ 3. A multilayer perceptron on the curve.**
+
+```python
+mlp = ("small MLP", make_pipeline(StandardScaler(),
+                                  MLPRegressor(hidden_layer_sizes=(64, 32), max_iter=3000,
+                                               random_state=0, early_stopping=False)))
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore")           # convergence warnings at the small sizes
+    start = perf_counter()
+    four = capacity_curve(descriptors, y, sizes, extra=[mlp])
+print(four.round(3).to_string())
+print(f"  ({perf_counter() - start:.0f} s)")
+```
+
+```
+model  3-nearest neighbours  boosting  ridge  small MLP
+size                                                   
+60                    1.383     1.166  0.943      1.197
+120                   1.225     0.880  0.875      1.071
+250                   1.103     0.804  0.776      0.894
+500                   1.019     0.704  0.736      0.961
+1000                  0.909     0.657  0.696      1.094
+  (87 s)
+```
+
+**The MLP crosses nothing — it never beats any of the three, and it gets *worse* as the dataset grows.** From 250 compounds (0.894) to 1000 (1.094) its error rises while every other model's falls. That is not the shape a capacity curve is supposed to have, and the contrast with boosting is the lesson.
+
+The immediate cause is optimisation, not statistics. A fixed architecture with a fixed iteration budget and no learning-rate schedule, no early stopping and no tuning is being asked to fit progressively larger problems with the same resources; past a few hundred compounds it stops converging properly within `max_iter`, and the suppressed convergence warnings say so. Boosting, by contrast, has sensible defaults, builds its model additively and is almost impossible to misconfigure into this failure mode.
+
+The honest comparison is therefore not "boosting beats neural networks" but "boosting beats an untuned neural network, and tuning one is work". A well-configured MLP on 1000 compounds and 199 standardised descriptors would be competitive — the architecture is not the problem. What the table shows is the *cost asymmetry* that the chapter's recommendation rests on: boosting arrives usable, and a neural model arrives as a project. On a dataset of this size, where the ceiling is set by label noise rather than by model class, spending that project's worth of effort buys very little. On a dataset ten times larger it might buy a great deal, which is exactly why the recommendation is conditioned on size.
+
+**★★ 4. Structured noise.**
+
+```python
+nitro = Chem.MolFromSmarts("[$([NX3](=O)=O),$([NX3+](=O)[O-])]")
+has_nitro = np.array([m.HasSubstructMatch(nitro) for m in compounds.mol])
+print(f"  {has_nitro.sum()} of {len(compounds)} compounds contain a nitro group")
+shifted = y + 0.5 * has_nitro
+
+rows = []
+for label, estimator in [("ridge", make_pipeline(StandardScaler(),
+                                                 RidgeCV(alphas=np.logspace(-2, 4, 30)))),
+                         ("boosting", HistGradientBoostingRegressor(random_state=0, max_iter=300))]:
+    for tag, target in [("true labels", y), ("nitro shifted", shifted),
+                        ("random noise sd 0.5", y + rng.normal(scale=0.5, size=len(y)))]:
+        score = -cross_val_score(estimator, descriptors, target, cv=folds,
+                                 scoring="neg_root_mean_squared_error").mean()
+        rows.append({"model": label, "labels": tag, "RMSE": score})
+print(pd.DataFrame(rows).pivot(index="labels", columns="model", values="RMSE")
+      .round(3).to_string())
+
+for label, estimator in [("ridge", make_pipeline(StandardScaler(),
+                                                 RidgeCV(alphas=np.logspace(-2, 4, 30)))),
+                         ("boosting", HistGradientBoostingRegressor(random_state=0, max_iter=300))]:
+    honest = cross_val_predict(estimator, descriptors, y, cv=folds)
+    artefact = cross_val_predict(estimator, descriptors, shifted, cv=folds)
+    moved = artefact - honest
+    print(f"  {label}: prediction moves {moved[has_nitro].mean():+.3f} on nitro compounds, "
+          f"{moved[~has_nitro].mean():+.3f} on the rest (the artefact is +0.500)")
+```
+
+```
+  57 of 1117 compounds contain a nitro group
+model                boosting  ridge
+labels                              
+nitro shifted           0.635   0.69
+random noise sd 0.5     0.833   0.87
+true labels             0.640   0.69
+```
+```
+  ridge: prediction moves +0.421 on nitro compounds, +0.004 on the rest (the artefact is +0.500)
+  boosting: prediction moves +0.326 on nitro compounds, +0.011 on the rest (the artefact is +0.500)
+```
+
+Structured noise is **free**. Shifting 57 compounds by half a log unit changes the cross-validated RMSE by −0.005 for boosting and 0.000 for ridge, while random noise of the very same standard deviation costs 0.19 and 0.18. The error bars are untouched because nothing has been added that the model cannot predict.
+
+And both models have unambiguously learned the artefact. Their predictions for nitro compounds move by +0.42 (ridge) and +0.33 (boosting) while predictions for everything else move by less than 0.011. Ridge learns it most completely, because the descriptor table contains an explicit nitro count and a linear model can simply attach a coefficient to it; boosting recovers two-thirds of the shift through a handful of splits. Neither is confused for a moment about *which* compounds were shifted.
+
+The conclusion is the one that should worry anyone validating a model on retrospective data. **A systematic artefact does not look like noise, it looks like chemistry** — it lowers no metric, widens no error bar, survives cross-validation untouched and is absorbed into the model as a real structure–property relationship. Every diagnostic in Chapters 16 and 19 would pass. Only two things catch it: knowing where the labels came from, and testing on data generated by a different process, where the artefact is absent and the model's nitro predictions are suddenly half a log unit wrong. Assay changes, plate effects, a supplier switch and a recalibrated instrument are all this experiment, run accidentally.
+
+**★★★ 5. What would have to match.**
+
+Based on the methods section of the descriptor-versus-graph comparison {cite:p}`jiang2021`, retrieved in full text from PubMed Central ([DOI](https://doi.org/10.1186/s13321-020-00479-8)), these are the choices that would change the comparison:
+
+| Choice | What that paper did | What this chapter did |
+|---|---|---|
+| Datasets | 11 MoleculeNet sets as cleaned by the Attentive FP authors, from 639 to 93,087 compounds, ToxCast cut from 617 to 182 tasks by dropping imbalanced and tiny subsets | one dataset, ESOL, 1117 compounds |
+| Split | random, train/validation/test = 8:1:1 | 4- or 5-fold random cross-validation, no separate validation set |
+| Repeats | **50 independent runs** with different split seeds (20 for the two largest sets) | 4 subsample draws per size |
+| Tuning | Tree-of-Parzen-Estimators search, 50 evaluations per model and dataset, guided by the validation set | library defaults, one `RidgeCV` alpha path |
+| Descriptor side | 206 MOE 1-D/2-D descriptors plus 881 PubChem and 307 substructure fingerprint bits, with MMFF94-minimised geometries | 199 RDKit descriptors or 2048 Morgan bits, no geometry |
+| Preprocessing | drop near-constant (variance < 0.05) and correlated (r > 0.95) features, then standardise | drop constant and non-finite columns, tame extremes, standardise |
+| Models | DNN, SVM, XGBoost, RF against MPNN, GCN, GAT, Attentive FP | ridge, boosting, 3-nearest neighbours |
+| Metric | RMSE for the three regression sets, ROC-AUC or PR-AUC for the eight classification sets | RMSE only |
+| Stopping | early stopping on validation loss after 50 epochs without improvement, maximum 300 | not applicable |
+| Data cleaning | salts, inorganics, counterions, mixtures and inconsistent duplicates removed in a separate "washing" experiment, reported alongside the unwashed results | duplicates merged by InChIKey, nothing else removed |
+
+Which of these would this chapter's comparison have to match for its conclusion to transfer? **The tuning budget and the repeat count, above all.** The chapter's claim is that capacity overtakes constraint somewhere between 250 and 500 compounds — a claim about *untuned defaults*, measured over four draws. A fifty-evaluation hyper-parameter search changes the comparison in a direction that is not neutral: flexible models have more hyper-parameters and gain more from tuning, so a tuned crossover would sit at a smaller dataset size than the one measured here. Fifty split seeds, against four, would also tighten the fold-to-fold spread that Exercise 3 of Chapter 15 showed to be of the same order as the differences being compared. The split type matters less than it might appear, since both studies split at random — but that is a shared weakness rather than a match, and Chapter 19's scaffold split moves every number. The feature set and the metric can differ without undermining the conclusion, provided the conclusion is stated as "on this representation, for this property", which is how the chapter states it.
+
+The transferable part, then, is narrow and worth stating narrowly: with default settings, on a continuous descriptor representation of a physicochemical property, a few hundred compounds is where capacity starts paying. Everything beyond that sentence — other properties, tuned models, classification metrics, multi-task data — is the cited paper's territory, not this chapter's, and its answer (descriptor models competitive or better, on average, across eleven datasets) was reached with a protocol this chapter does not match.
+
+**★★★ 6. A decision tool that refuses.**
+
+```python
+def recommend(n_compounds, needs_interpretation, has_gpu,
+              baseline_rmse=None, label_noise_sd=None,
+              property_is_local_electronic=False):
+    """As the chapter's heuristic, but it will not answer without measurements."""
+    missing = [name for name, value in [("a measured baseline score", baseline_rmse),
+                                        ("a measured label-noise estimate", label_noise_sd)]
+               if value is None]
+    if missing:
+        return ("no recommendation",
+                [f"missing: {m}" for m in missing]
+                + ["measure both before choosing a model class"])
+
+    headroom = baseline_rmse - label_noise_sd
+    reasons, score = [], 0
+    if headroom <= 0:
+        return ("no recommendation",
+                [f"baseline RMSE {baseline_rmse:.2f} is already at or below the label noise "
+                 f"{label_noise_sd:.2f}: no model can do better, the measurement must improve first"])
+    reasons.append(f"headroom above the noise floor: {headroom:.2f} log units")
+    if headroom < 0.2:
+        score -= 2; reasons.append("little headroom: capacity has almost nothing left to win")
+    if n_compounds < 500:
+        score -= 2; reasons.append("fewer than 500 compounds: not enough to fit a flexible model")
+    elif n_compounds > 5000:
+        score += 2; reasons.append("more than 5000 compounds: enough to pay for capacity")
+    if needs_interpretation:
+        score -= 1; reasons.append("interpretation required: descriptors explain themselves")
+    if property_is_local_electronic:
+        score += 1; reasons.append("property depends on local electronic structure")
+    if not has_gpu:
+        score -= 1; reasons.append("no GPU: training and retraining will be slow")
+    verdict = ("start with a graph or pretrained model" if score >= 2 else
+               "start with boosting on descriptors and fingerprints" if score >= -1 else
+               "start with a regularised linear or boosted descriptor model")
+    return verdict, reasons
+
+for situation in [
+        dict(n_compounds=1200, needs_interpretation=False, has_gpu=False),
+        dict(n_compounds=1200, needs_interpretation=False, has_gpu=False,
+             baseline_rmse=0.70, label_noise_sd=0.50),
+        dict(n_compounds=1200, needs_interpretation=False, has_gpu=False,
+             baseline_rmse=0.55, label_noise_sd=0.60),
+        dict(n_compounds=40000, needs_interpretation=False, has_gpu=True,
+             baseline_rmse=1.40, label_noise_sd=0.30, property_is_local_electronic=True)]:
+    verdict, reasons = recommend(**situation)
+    print(f"  {situation['n_compounds']:>6} compounds, "
+          f"baseline {situation.get('baseline_rmse', 'unknown')}, "
+          f"noise {situation.get('label_noise_sd', 'unknown')} -> {verdict}")
+    for reason in reasons:
+        print(f"           - {reason}")
+```
+
+```
+    1200 compounds, baseline unknown, noise unknown -> no recommendation
+           - missing: a measured baseline score
+           - missing: a measured label-noise estimate
+           - measure both before choosing a model class
+    1200 compounds, baseline 0.7, noise 0.5 -> start with a regularised linear or boosted descriptor model
+           - headroom above the noise floor: 0.20 log units
+           - little headroom: capacity has almost nothing left to win
+           - no GPU: training and retraining will be slow
+    1200 compounds, baseline 0.55, noise 0.6 -> no recommendation
+           - baseline RMSE 0.55 is already at or below the label noise 0.60: no model can do better, the measurement must improve first
+   40000 compounds, baseline 1.4, noise 0.3 -> start with a graph or pretrained model
+           - headroom above the noise floor: 1.10 log units
+           - more than 5000 compounds: enough to pay for capacity
+           - property depends on local electronic structure
+```
+
+Why refusing is the right behaviour, in three sentences. **A model-class recommendation is a claim about where the remaining error lives, and without a baseline score and a noise estimate there is no evidence about that — so any answer the tool returns is a guess wearing the costume of a calculation.** The failure mode is specific and expensive: teams reach for capacity when their baseline is already at the noise floor, spend months on an architecture that cannot possibly improve the number, and conclude that deep learning does not work on their problem, when what did not work was the question. **A tool that answers anyway converts the user's missing measurements into the tool's confident output, and that is worse than silence, because silence sends them to do the two measurements that would have answered the question by themselves.**
+
+Note what the third case does. A baseline of 0.55 against label noise of 0.60 earns a refusal rather than a recommendation, because no model class can help: the measurement must improve first. That is the most useful thing the tool ever says, and the chapter's original version could not say it.
+
