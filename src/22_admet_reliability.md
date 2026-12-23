@@ -423,7 +423,7 @@ Three rules make reports like this useful rather than decorative. State the inte
 
 ## Exercises
 
-**★ 1.** Recompute the conformal intervals with a calibration set of 50 compounds instead of 209. How much does the 90 % half-width move between three different random calibration splits, and what does that say about how large a calibration set needs to be?
+**★ 1.** Recompute the conformal intervals with a calibration set of 50 compounds instead of the chapter's 224. How much does the 90 % half-width move between three different random calibration splits, and what does that say about how large a calibration set needs to be?
 
 **★ 2.** Build the drift table for a stream ordered by `MolLogP` instead of `MolWt`. Which watched descriptors raise the alarm, and does the RMSE decay as sharply?
 

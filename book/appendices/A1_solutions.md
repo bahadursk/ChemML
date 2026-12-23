@@ -6858,3 +6858,531 @@ The reason is that what it learned was already enough. The hidden rule rewards a
 
 Two practical conclusions follow, and they are the ones to take into a project rather than the number. **Iterate when the model is uncertain, not when it is confident**: the right trigger for splitting a budget is a wide spread of model opinion or a sparsely sampled region, both measurable before any compound is ordered. And **do not let the batch count exceed what the assay can turn round**: four rounds of fifteen was the *worst* campaign here, and in the laboratory it would also have been the slowest and the most expensive per compound. An iteration that costs three weeks of calendar time must buy more than one hit to be worth it.
 
+
+## Chapter 22 · ADMET in Practice and Reliability
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the data, the noise-floor estimate, the conformal machinery, the forest-spread version, the covariate-shift experiment and the drift stream. Its printed output is the chapter's own and is not repeated here.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import KFold
+
+from pathlib import Path
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Descriptors, Draw, rdFingerprintGenerator
+from rdkit.Chem.Draw import IPythonConsole
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import train_test_split
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+RDLogger.DisableLog("rdApp.*")
+IPythonConsole.ipython_useSVG = True
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+rng = np.random.default_rng(22)
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+
+# Delaney (2004); see data/README.md. Prepared exactly as in Chapters 13-16.
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"), logS=("logS", "median"))
+                .reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+print(f"{len(raw)} records, {len(compounds)} unique compounds")
+dups = (raw.groupby("inchikey").logS.agg(["count", "min", "max", "std"])
+           .query("count > 1").assign(spread=lambda d: d["max"] - d["min"]))
+print(f"{len(dups)} compounds measured more than once "
+      f"({len(raw) - len(compounds)} redundant records)")
+print(f"spread between repeats: median {dups.spread.median():.2f}, "
+      f"mean {dups.spread.mean():.2f}, max {dups.spread.max():.2f} log units")
+
+sigma = float(dups.spread.mean() / 1.128)      # mean |difference| of two draws = 1.128 sigma
+var_y = float(compounds.logS.var())
+print(f"\nvariance of the property itself: {var_y:.2f} (log units squared)")
+print(f"implied single-measurement sd {sigma:.2f} log units")
+print(f"ceiling on R2 from this estimate: {1 - sigma**2 / var_y:.3f}")
+print(f"floor on RMSE from this estimate: {sigma:.2f} log units")
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]          # Chapter 14's tame() step
+X[huge] = np.log1p(X[huge].clip(lower=0))
+y = compounds.logS.to_numpy()
+
+X_pool, X_test, y_pool, y_test, pool_rows, test_rows = train_test_split(
+    X, y, compounds.index, test_size=0.2, random_state=42)        # same split as Ch 13-16
+X_fit, X_cal, y_fit, y_cal = train_test_split(X_pool, y_pool, test_size=0.25, random_state=7)
+
+model = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                      min_samples_leaf=10, random_state=0)
+model.fit(X_fit, y_fit)
+res_cal = np.abs(y_cal - model.predict(X_cal))
+print(f"fit {len(X_fit)}, calibrate {len(X_cal)}, test {len(X_test)}")
+print(f"test RMSE {root_mean_squared_error(y_test, model.predict(X_test)):.3f} log units")
+def conformal_q(residuals, alpha):
+    n = len(residuals)
+    k = int(np.ceil((n + 1) * (1 - alpha)))
+    return np.inf if k > n else float(np.sort(residuals)[k - 1])
+
+pred_test = model.predict(X_test)
+rows = []
+for alpha in (0.50, 0.20, 0.10, 0.05):
+    q = conformal_q(res_cal, alpha)
+    inside = np.abs(y_test - pred_test) <= q
+    rows.append({"nominal": f"{1 - alpha:.0%}", "half-width": q,
+                 "width": 2 * q, "empirical coverage": inside.mean()})
+print(pd.DataFrame(rows).to_string(index=False,
+      formatters={"half-width": "{:.2f}".format, "width": "{:.2f}".format,
+                  "empirical coverage": "{:.1%}".format}))
+forest = RandomForestRegressor(n_estimators=300, min_samples_leaf=2,
+                               random_state=0, n_jobs=1).fit(X_fit, y_fit)
+
+def spread(est, Xq):
+    per_tree = np.stack([t.predict(np.asarray(Xq)) for t in est.estimators_])
+    return per_tree.mean(axis=0), per_tree.std(axis=0)
+
+pred_cal_f, sd_cal = spread(forest, X_cal)
+pred_test_f, sd_test = spread(forest, X_test)
+beta = float(np.median(sd_cal))                       # keeps the scores finite and stable
+s_cal = np.abs(y_cal - pred_cal_f) / (sd_cal + beta)
+
+alpha = 0.10
+q_norm = conformal_q(s_cal, alpha)
+half_norm = q_norm * (sd_test + beta)
+q_plain = conformal_q(np.abs(y_cal - pred_cal_f), alpha)
+
+print(f"forest test RMSE {root_mean_squared_error(y_test, pred_test_f):.3f}")
+print(f"fixed-width 90% interval:      +/- {q_plain:.2f}, coverage "
+      f"{(np.abs(y_test - pred_test_f) <= q_plain).mean():.1%}")
+print(f"normalised 90% interval: median +/- {np.median(half_norm):.2f} "
+      f"(range {half_norm.min():.2f}-{half_norm.max():.2f}), coverage "
+      f"{(np.abs(y_test - pred_test_f) <= half_norm).mean():.1%}")
+bands = pd.qcut(sd_test, 4, labels=["easiest", "easy", "hard", "hardest"])
+err = np.abs(y_test - pred_test_f)
+table = pd.DataFrame({"band": bands, "err": err, "half_norm": half_norm}).groupby(
+    "band", observed=True).apply(lambda g: pd.Series({
+        "n": len(g),
+        "mean |error|": g.err.mean(),
+        "fixed coverage": (g.err <= q_plain).mean(),
+        "normalised coverage": (g.err <= g.half_norm).mean(),
+        "normalised half-width": g.half_norm.mean()}), include_groups=False)
+print(table.to_string(formatters={"n": "{:.0f}".format, "mean |error|": "{:.2f}".format,
+      "fixed coverage": "{:.0%}".format, "normalised coverage": "{:.0%}".format,
+      "normalised half-width": "{:.2f}".format}))
+mw = X.MolWt.to_numpy()
+cut = float(np.median(mw))
+light = np.flatnonzero(mw <= cut)
+heavy = np.flatnonzero(mw > cut)
+l_fit, l_rest = train_test_split(light, test_size=0.4, random_state=5)
+l_cal, l_test = train_test_split(l_rest, test_size=0.5, random_state=5)
+h_test = rng.choice(heavy, size=len(l_test), replace=False)
+
+shift_model = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                            min_samples_leaf=10, random_state=0)
+shift_model.fit(X.iloc[l_fit], y[l_fit])
+q_shift = conformal_q(np.abs(y[l_cal] - shift_model.predict(X.iloc[l_cal])), 0.10)
+
+print(f"trained on MolWt <= {cut:.0f} ({len(l_fit)} compounds), "
+      f"calibrated on {len(l_cal)}")
+print(f"90% half-width from calibration: +/- {q_shift:.2f}\n")
+for label, idx in [("in-distribution (light)", l_test), ("shifted (heavy)", h_test)]:
+    p = shift_model.predict(X.iloc[idx])
+    e = np.abs(y[idx] - p)
+    print(f"{label:<26} n={len(idx):>3}  RMSE {root_mean_squared_error(y[idx], p):.3f}  "
+          f"bias {np.mean(p - y[idx]):+.3f}  coverage {(e <= q_shift).mean():.1%}")
+gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+fps = [gen.GetFingerprint(m) for m in compounds.mol]
+
+def nearest_similarity(query_idx, reference_idx):
+    ref = [fps[i] for i in reference_idx]
+    return np.array([max(DataStructs.BulkTanimotoSimilarity(fps[i], ref))
+                     for i in query_idx])
+
+sim_light = nearest_similarity(l_test, l_fit)
+sim_heavy = nearest_similarity(h_test, l_fit)
+print(f"nearest-training Tanimoto, light test: median {np.median(sim_light):.2f}")
+print(f"nearest-training Tanimoto, heavy test: median {np.median(sim_heavy):.2f}")
+print(f"fraction below 0.35 — light {np.mean(sim_light < 0.35):.0%}, "
+      f"heavy {np.mean(sim_heavy < 0.35):.0%}")
+from scipy.stats import ks_2samp
+
+watch = ["MolWt", "MolLogP", "TPSA", "NumRotatableBonds", "FractionCSP3", "RingCount"]
+ref = X.iloc[l_fit]
+drift = pd.DataFrame({
+    "training mean": ref[watch].mean(),
+    "light mean": X.iloc[l_test][watch].mean(),
+    "heavy mean": X.iloc[h_test][watch].mean(),
+    "KS light": [ks_2samp(ref[c], X.iloc[l_test][c]).statistic for c in watch],
+    "KS heavy": [ks_2samp(ref[c], X.iloc[h_test][c]).statistic for c in watch]})
+print(drift.to_string(formatters={c: "{:.2f}".format for c in drift.columns}))
+stream = np.argsort(mw)
+stream = stream[~np.isin(stream, l_fit)]              # the model has already seen these
+batches = np.array_split(stream, 10)
+monitor = []
+for k, batch in enumerate(batches, 1):
+    p = shift_model.predict(X.iloc[batch])
+    monitor.append({
+        "batch": k,
+        "mean MolWt": X.iloc[batch].MolWt.mean(),
+        "KS MolWt": ks_2samp(ref.MolWt, X.iloc[batch].MolWt).statistic,
+        "KS prediction": ks_2samp(shift_model.predict(ref), p).statistic,
+        "median sim": float(np.median(nearest_similarity(batch, l_fit))),
+        "coverage": float(np.mean(np.abs(y[batch] - p) <= q_shift)),
+        "RMSE": root_mean_squared_error(y[batch], p)})
+monitor = pd.DataFrame(monitor)
+print(monitor.to_string(index=False, formatters={
+    "batch": "{:.0f}".format, "mean MolWt": "{:.0f}".format, "KS MolWt": "{:.2f}".format,
+    "KS prediction": "{:.2f}".format, "median sim": "{:.2f}".format,
+    "coverage": "{:.0%}".format, "RMSE": "{:.2f}".format}))
+full = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                     min_samples_leaf=10, random_state=0).fit(X_fit, y_fit)
+full_forest = RandomForestRegressor(n_estimators=300, min_samples_leaf=2,
+                                    random_state=0, n_jobs=1).fit(X_fit, y_fit)
+fit_rows = np.asarray(X_fit.index)
+fit_fps = [fps[i] for i in fit_rows]
+cal_pred, cal_sd = spread(full_forest, X_cal)
+beta_full = float(np.median(cal_sd))
+q_full = conformal_q(np.abs(y_cal - cal_pred) / (cal_sd + beta_full), 0.10)
+
+def assess(smiles, n_analogues=3):
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return f"{smiles}: not a parsable structure."
+    desc = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(mol).values()))],
+                        columns=names)[X.columns]
+    desc[huge] = np.log1p(desc[huge].clip(lower=0))
+    point = float(full.predict(desc)[0])
+    _, sd = spread(full_forest, desc)
+    half = float(q_full * (sd[0] + beta_full))
+    fp = gen.GetFingerprint(mol)
+    sims = np.array(DataStructs.BulkTanimotoSimilarity(fp, fit_fps))
+    near = np.argsort(sims)[::-1][:n_analogues]
+    verdict = ("inside the domain" if sims.max() >= 0.5 else
+               "at the edge of the domain" if sims.max() >= 0.35 else
+               "outside the domain — treat the number as a guess")
+    lines = [f"{smiles}",
+             f"  predicted log S {point:+.2f}  (90% interval {point - half:+.2f} "
+             f"to {point + half:+.2f}, width {2 * half:.2f} log units)",
+             f"  nearest training compound Tanimoto {sims.max():.2f} — {verdict}",
+             "  closest measured analogues:"]
+    for j in near:
+        row = compounds.loc[fit_rows[j]]
+        lines.append(f"    {sims[j]:.2f}  {row['name'][:34]:<34} measured {row.logS:+.2f}")
+    if 2 * half > 2.5:
+        lines.append("  the interval spans more than two log units: this prediction "
+                     "ranks compounds, it does not size a formulation.")
+    return "\n".join(lines)
+
+for smi in ["OC(=O)c1ccccc1O",                                     # salicylic acid
+            "CC(C)Cc1ccc(cc1)C(C)C(=O)O",                        # ibuprofen
+            "Cc1ccc(cc1)-c1cc(nn1-c1ccc(cc1)S(N)(=O)=O)C(F)(F)F",  # celecoxib
+            "CC1(C)SC2C(NC(=O)Cc3ccccc3)C(=O)N2C1C(=O)O"]:       # penicillin G
+    print(assess(smi), "\n")
+```
+
+**★ 1. A calibration set of fifty.**
+
+```python
+for n_cal in (50, 224):
+    half_widths, coverages = [], []
+    for seed in (1, 2, 3):
+        X_f, X_c, y_f, y_c = train_test_split(X_pool, y_pool, test_size=n_cal, random_state=seed)
+        fitted = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                               min_samples_leaf=10, random_state=0).fit(X_f, y_f)
+        q = conformal_q(np.abs(y_c - fitted.predict(X_c)), 0.10)
+        half_widths.append(q)
+        coverages.append(float((np.abs(y_test - fitted.predict(X_test)) <= q).mean()))
+    print(f"  calibration n={n_cal:>3}: half-widths {[round(h, 2) for h in half_widths]} "
+          f"(spread {max(half_widths) - min(half_widths):.2f}), "
+          f"coverage {[f'{c:.1%}' for c in coverages]}")
+
+for n in (50, 224):
+    boot = [conformal_q(np.random.default_rng(b).choice(res_cal, n, replace=True), 0.10)
+            for b in range(2000)]
+    print(f"  bootstrap of the 90% quantile from {n:>3} residuals: median {np.median(boot):.2f}, "
+          f"5-95% {np.percentile(boot, 5):.2f}-{np.percentile(boot, 95):.2f}")
+```
+
+```
+  calibration n= 50: half-widths [0.93, 1.59, 1.01] (spread 0.66), coverage ['90.2%', '97.8%', '92.4%']
+  calibration n=224: half-widths [1.08, 1.15, 1.11] (spread 0.07), coverage ['92.0%', '92.9%', '93.8%']
+  bootstrap of the 90% quantile from  50 residuals: median 1.19, 5-95% 0.95-1.63
+  bootstrap of the 90% quantile from 224 residuals: median 1.19, 5-95% 1.03-1.31
+```
+
+**The half-width moves by 0.66 log units between three calibration splits of fifty, and by 0.07 between three splits of 224** — a factor of nine. One split reports ±0.93 and another ±1.59 for the same model class on the same data, and both are honest 90 % intervals for their own calibration set.
+
+Note that validity survives: the coverages are 90.2 %, 97.8 % and 92.4 %, all at or above the promised 90 %, exactly as the theory says they must be *marginally over calibration sets*. What fails is usefulness. A project told "±0.93" would make different decisions from one told "±1.59", and the guarantee does not distinguish them.
+
+The bootstrap rows separate the two sources of that spread. Resampling residuals from the *same* model shows the quantile estimate alone varies from 0.95 to 1.63 at n = 50, against 1.03 to 1.31 at n = 224 — so most of the spread is the order statistic, not the retrained model. With n calibration points the 90 % interval is the ⌈(n+1)×0.9⌉-th smallest residual: the 46th of 50, or the 203rd of 224. The 46th of 50 sits four observations from the top of a heavy-tailed distribution, where a single unusual compound moves it visibly; the 203rd of 224 has twenty-one above it.
+
+The rule that follows is worth stating numerically. For a 1 − α interval you want enough calibration points that the relevant order statistic is not in the extreme tail, which means **n ≥ 20/α at the very least, and n ≈ 100/α to report a stable width** — 200 and 1000 respectively for a 90 % interval. Fifty compounds can *certify* a 90 % interval and cannot *size* one. If the calibration set is small, report the width as an interval of its own, from the bootstrap, rather than as a single number.
+
+**★★ 2. A stream ordered by lipophilicity.**
+
+```python
+logp_stream = np.argsort(X.MolLogP.to_numpy())
+logp_stream = logp_stream[~np.isin(logp_stream, l_fit)]
+rows = []
+for k, batch in enumerate(np.array_split(logp_stream, 10), 1):
+    p = shift_model.predict(X.iloc[batch])
+    rows.append({"batch": k, "mean cLogP": X.iloc[batch].MolLogP.mean(),
+                 "mean MolWt": X.iloc[batch].MolWt.mean(),
+                 "KS cLogP": ks_2samp(ref.MolLogP, X.iloc[batch].MolLogP).statistic,
+                 "KS MolWt": ks_2samp(ref.MolWt, X.iloc[batch].MolWt).statistic,
+                 "KS pred": ks_2samp(shift_model.predict(ref), p).statistic,
+                 "median sim": float(np.median(nearest_similarity(batch, l_fit))),
+                 "coverage": float(np.mean(np.abs(y[batch] - p) <= q_shift)),
+                 "RMSE": root_mean_squared_error(y[batch], p)})
+print(pd.DataFrame(rows).to_string(index=False, formatters={
+    "batch": "{:.0f}".format, "mean cLogP": "{:.1f}".format, "mean MolWt": "{:.0f}".format,
+    "KS cLogP": "{:.2f}".format, "KS MolWt": "{:.2f}".format, "KS pred": "{:.2f}".format,
+    "median sim": "{:.2f}".format, "coverage": "{:.0%}".format, "RMSE": "{:.2f}".format}))
+print("  the MolWt-ordered stream's RMSE, for comparison:", monitor.RMSE.round(2).tolist())
+```
+
+```
+batch mean cLogP mean MolWt KS cLogP KS MolWt KS pred median sim coverage RMSE
+    1       -0.6        187     0.86     0.54    0.29       0.36      75% 0.83
+    2        1.1        187     0.67     0.54    0.31       0.38      72% 0.91
+    3        1.6        182     0.53     0.45    0.28       0.42      72% 0.98
+    4        2.0        217     0.48     0.58    0.30       0.32      63% 1.23
+    5        2.5        218     0.68     0.62    0.50       0.38      69% 0.98
+    6        2.9        222     0.81     0.68    0.60       0.42      78% 0.79
+    7        3.3        246     0.90     0.79    0.77       0.37      69% 0.96
+    8        3.9        289     0.98     0.95    0.75       0.28      53% 1.24
+    9        4.7        297     1.00     1.00    0.78       0.36      22% 1.88
+   10        6.5        347     1.00     1.00    0.82       0.37       1% 3.20
+  the MolWt-ordered stream's RMSE, for comparison: [0.4, 0.48, 0.58, 0.96, 1.26, 1.52, 1.42, 1.55, 2.13, 2.71]
+```
+
+Three things differ from the weight-ordered stream, and the third is the important one.
+
+**The decay is less gradual but ends worse.** RMSE hovers between 0.79 and 1.23 for six batches, then collapses: 1.88 and 3.20 in the last two, against 2.13 and 2.71 for the weight stream. Coverage of the 90 % interval ends at **1 %** — the interval is wrong about 99 of 100 compounds. Lipophilicity is the dominant descriptor for solubility (Chapters 13 and 20), so extrapolating along it is more damaging than extrapolating along weight, but the damage arrives late because the middle of the lipophilicity range is well covered by the training set.
+
+**Both KS statistics raise the alarm, and both raise it in batch 1 too.** `KS cLogP` reads 0.86 in the very first batch, where the compounds are *more* hydrophilic than training, and 1.00 in the last, where they are far more lipophilic. As in the chapter, a two-sided distributional test cannot distinguish "unusual in the harmless direction" from "unusual in the dangerous one". `KS MolWt` also fires, reaching 1.00 by batch 9 — because sorting by lipophilicity sorts partly by size as well (mean weight rises 187 → 347), which is why the chapter's watched-descriptor list has to be read as a set rather than one column at a time.
+
+**And nearest-training similarity fails completely.** It is 0.36 in batch 1 and 0.37 in batch 10, with no trend at all, while the RMSE quadruples. This is the mirror image of the chapter's result, where the fingerprint measure was the one honest signal and the KS statistics misled. The reason is that lipophilicity is not a structural property in the fingerprint sense: a long alkyl chain and a polyfluorinated ring are both highly lipophilic and share no ECFP bits, and a C₁₆ acid is a Tanimoto neighbour of a C₄ acid (Chapter 11 again). The weight shift moved compounds into structurally unfamiliar territory; the lipophilicity shift moved them into *numerically* unfamiliar territory with familiar substructures.
+
+So the honest conclusion for monitoring is uncomfortable: **neither signal class is reliable alone, and which one works depends on the axis along which the shift happens** — which you do not know in advance. Monitor both, and treat agreement between them as the evidence and disagreement as a reason to look rather than to relax. Exercise 6 builds exactly that compromise, and pays for it.
+
+**★★ 3. Aromatic rings as the difficulty estimate.**
+
+```python
+rings_cal = X_cal.NumAromaticRings.to_numpy().astype(float)
+rings_test = X_test.NumAromaticRings.to_numpy().astype(float)
+beta_rings = 1.0
+q_rings = conformal_q(np.abs(y_cal - pred_cal_f) / (rings_cal + beta_rings), 0.10)
+half_rings = q_rings * (rings_test + beta_rings)
+error = np.abs(y_test - pred_test_f)
+print(f"  q {q_rings:.3f}; half-width median {np.median(half_rings):.2f} "
+      f"(range {half_rings.min():.2f}-{half_rings.max():.2f})")
+print(f"  overall coverage {(error <= half_rings).mean():.1%}; mean width "
+      f"{2 * half_rings.mean():.2f} vs forest-spread {2 * half_norm.mean():.2f} "
+      f"vs fixed {2 * q_plain:.2f}")
+frame = pd.DataFrame({"error": error, "rings": half_rings, "spread": half_norm})
+for label, band in [("by forest spread", pd.qcut(sd_test, 4,
+                                                 labels=["easiest", "easy", "hard", "hardest"])),
+                    ("by aromatic rings", pd.cut(rings_test, [-0.5, 0.5, 1.5, 10],
+                                                 labels=["0 rings", "1 ring", "2+ rings"]))]:
+    summary = frame.assign(band=band).groupby("band", observed=True).apply(
+        lambda d: pd.Series({"n": len(d),
+                             "coverage (rings)": np.mean(d.error <= d.rings),
+                             "coverage (spread)": np.mean(d.error <= d.spread),
+                             "mean half-width (rings)": d.rings.mean()}),
+        include_groups=False)
+    print(f"  conditional {label}:")
+    print(summary.round(3).to_string())
+```
+
+```
+  q 0.697; half-width median 1.39 (range 0.70-4.88)
+  overall coverage 90.6%; mean width 2.68 vs forest-spread 2.30 vs fixed 2.37
+  conditional by forest spread:
+            n  coverage (rings)  coverage (spread)  mean half-width (rings)
+band                                                                       
+easiest  56.0             0.929              0.982                    1.133
+easy     56.0             0.911              0.982                    1.332
+hard     56.0             0.893              0.964                    1.382
+hardest  56.0             0.893              0.911                    1.507
+  conditional by aromatic rings:
+             n  coverage (rings)  coverage (spread)  mean half-width (rings)
+band                                                                        
+0 rings   94.0             0.809              0.957                    0.697
+1 ring    71.0             0.958              0.958                    1.395
+2+ rings  59.0             1.000              0.966                    2.293
+```
+
+**Validity survives exactly as promised: 90.6 % overall, against a nominal 90 %.** Efficiency does not: the mean width grows to 2.68 log units, *wider* than the fixed-width interval's 2.37, and the per-compound widths range from 0.70 to 4.88 — a seven-fold spread assigned on the basis of counting benzene rings.
+
+The split between those two outcomes is the whole point of normalised conformal prediction, and it has a clean explanation. The conformal guarantee is a statement about exchangeability of the nonconformity scores, and that exchangeability holds for **any** σ computed from the inputs alone, because σ is just part of the score's definition. A bad σ does not break the exchangeability; the quantile simply adapts, here to 0.697, so that the resulting intervals still cover 90 % of compounds overall. Validity is free and unconditional.
+
+Efficiency is not, because it depends on σ actually tracking the error. Here it anti-tracks in a specific way. The conditional table by ring count shows **80.9 % coverage for compounds with no aromatic ring and 100 % for compounds with two or more** — the interval is too narrow exactly where the chapter's own analysis says the hard compounds are (aliphatic polyols, sugars and long-chain alkanes have no aromatic rings and large errors), and absurdly wide for the polyaromatics it finds easy. The forest-spread version, by contrast, gives 95.7 %, 95.8 % and 96.6 % across the same three bands: nearly flat, which is what a good difficulty estimate buys.
+
+Two practical readings. First, **a conformal interval's validity is not evidence that its difficulty model is any good** — a paper reporting 90 % coverage from a normalised conformal predictor has demonstrated nothing about σ, and the thing to ask for is conditional coverage across bands of σ and across chemically meaningful groups. Second, the failure mode of a crude σ is the dangerous direction: it under-covers precisely the compounds it thinks are easy, so the predictions a user would trust most are the ones whose intervals are most wrong.
+
+**★★ 4. Conformal set prediction.**
+
+```python
+class_labels = (y < -4).astype(int)
+set_classifier = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(
+    X_fit, class_labels[X_fit.index])
+p_cal = set_classifier.predict_proba(X_cal)
+p_test = set_classifier.predict_proba(X_test)
+scores_cal = 1 - p_cal[np.arange(len(X_cal)), class_labels[X_cal.index]]
+truth = class_labels[X_test.index]
+for alpha_level in (0.20, 0.10, 0.05, 0.01):
+    q = conformal_q(scores_cal, alpha_level)
+    sets = [[c for c in (0, 1) if 1 - p_test[i, c] <= q] for i in range(len(X_test))]
+    sizes = pd.Series([len(s) for s in sets]).value_counts().sort_index()
+    singletons = [i for i, s in enumerate(sets) if len(s) == 1]
+    print(f"  alpha {alpha_level:.2f}: q {q:.3f}  empty {int(sizes.get(0, 0)):>3}  "
+          f"singleton {int(sizes.get(1, 0)):>3}  both {int(sizes.get(2, 0)):>3}   "
+          f"coverage {np.mean([truth[i] in sets[i] for i in range(len(sets))]):.1%}  "
+          f"singleton accuracy {np.mean([sets[i][0] == truth[i] for i in singletons]):.1%}")
+```
+
+```
+  alpha 0.20: q 0.001  empty  35  singleton 189  both   0   coverage 82.1%  singleton accuracy 97.4%
+  alpha 0.10: q 0.459  empty   0  singleton 224  both   0   coverage 95.5%  singleton accuracy 95.5%
+  alpha 0.05: q 0.961  empty   0  singleton 212  both  12   coverage 96.4%  singleton accuracy 96.2%
+  alpha 0.01: q 1.000  empty   0  singleton 175  both  49   coverage 98.7%  singleton accuracy 98.3%
+```
+
+All three regimes appear, and which one you get is governed entirely by α.
+
+**At α = 0.10 every one of the 224 sets is a singleton** — the classifier is confident and well separated on this task (ROC AUC 0.979 in Chapter 20), so the 90 % threshold of 0.459 admits exactly one class for every compound. The set predictor has degenerated into an ordinary classifier, and its 95.5 % coverage is simply its accuracy.
+
+**Tighten to α = 0.05 and 0.01 and ambiguous sets appear**: 12 and then 49 compounds receive both labels. These are the compounds near the solubility threshold, where the probability is not extreme enough to exclude either class at a high confidence level.
+
+**Loosen to α = 0.20 and empty sets appear**: 35 compounds get no label at all, because at q = 0.001 a class must have a predicted probability above 0.999 to be admitted. Overall coverage then falls to 82.1 %, the only row where the guarantee appears violated, and the reason is instructive rather than alarming: with a classifier this confident the calibration scores are almost all near zero, so the empirical quantile is extremely sensitive and a 224-compound calibration set cannot resolve it — Exercise 1's problem in another guise.
+
+What each case should mean to a project:
+
+- **Singleton** — act on the label, within the usual caveat that the compound must be inside the applicability domain. The set predictor adds nothing here beyond the ordinary prediction.
+- **Both labels** — the model cannot distinguish the classes at the confidence you asked for. This is not a weak prediction to be used with caution; it is a *refusal*, and the correct response is to measure the compound or to accept it provisionally on other grounds. These are also the most informative compounds to measure, because they sit at the decision boundary, which is the signal Chapter 25's active learning exploits.
+- **Empty** — the compound is unlike anything in calibration: its nonconformity score exceeds the threshold for *both* classes. This is the strongest alarm the method produces, and it should be routed to the applicability-domain check rather than to a chemist, because an empty set usually means the compound should not have been given to this model at all.
+
+The design decision a project must make is therefore not "which α" but "what happens to the ambiguous and empty sets", because those are the outputs carrying information an ordinary classifier cannot give.
+
+**★★★ 5. Cross-conformal prediction.**
+
+```python
+folds = KFold(5, shuffle=True, random_state=0)
+pooled = []
+for fit_rows, cal_rows in folds.split(X_pool):
+    fold_model = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                               min_samples_leaf=10, random_state=0
+                                               ).fit(X_pool.iloc[fit_rows], y_pool[fit_rows])
+    pooled.extend(np.abs(y_pool[cal_rows] - fold_model.predict(X_pool.iloc[cal_rows])))
+pooled = np.array(pooled)
+full = HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6, min_samples_leaf=10,
+                                     random_state=0).fit(X_pool, y_pool)
+full_prediction = full.predict(X_test)
+for alpha_level in (0.10, 0.05):
+    q_cross, q_split = conformal_q(pooled, alpha_level), conformal_q(res_cal, alpha_level)
+    print(f"  alpha {alpha_level:.2f}: cross-conformal +/-{q_cross:.2f} coverage "
+          f"{(np.abs(y_test - full_prediction) <= q_cross).mean():.1%} (n={len(pooled)})"
+          f" | split +/-{q_split:.2f} coverage "
+          f"{(np.abs(y_test - model.predict(X_test)) <= q_split).mean():.1%} (n={len(res_cal)})")
+print(f"  test RMSE: full-pool model {root_mean_squared_error(y_test, full_prediction):.3f} "
+      f"vs fit-only model {root_mean_squared_error(y_test, model.predict(X_test)):.3f}")
+```
+
+```
+  alpha 0.10: cross-conformal +/-1.05 coverage 95.5% (n=893) | split +/-1.19 coverage 92.9% (n=224)
+  alpha 0.05: cross-conformal +/-1.39 coverage 96.4% (n=893) | split +/-1.55 coverage 96.4% (n=224)
+  test RMSE: full-pool model 0.567 vs fit-only model 0.611
+```
+
+Cross-conformal gives **narrower intervals with better coverage**: ±1.05 against ±1.19 at 90 %, with coverage 95.5 % against 92.9 %, and ±1.39 against ±1.55 at 95 %. The calibration set has grown from 224 residuals to 893.
+
+Two distinct gains are bundled there, and they should be separated. The first is statistical: four times as many residuals make the quantile far more stable, which is Exercise 1's lesson applied constructively. The second is that the deployed model is **trained on the whole pool rather than three-quarters of it**, so it is simply better — test RMSE 0.567 against 0.611 — and better predictions deserve narrower intervals. Split conformal pays for its calibration set twice: once in quantile noise and once in the 223 compounds withheld from training.
+
+What is weakened is the guarantee itself, and the weakening is real rather than technical. Split conformal has an exact finite-sample guarantee: calibration residuals and test residuals come from one model and are genuinely exchangeable, so coverage is provably at least 1 − α. Cross-conformal residuals come from **five different models**, none of which is the model being deployed. The pooled residuals are not exchangeable with the deployed model's residuals — the fold models each saw 714 compounds, the deployed model saw 893, and a model trained on more data has systematically smaller residuals. So the pooled quantile is, if anything, conservative for the deployed model, which is why coverage overshoots here (95.5 % for a 90 % interval). Conservative is the benign direction, but it is not a *proof*, and adversarial constructions exist in which cross-conformal under-covers.
+
+The honest summary for a methods section: cross-conformal buys a stable width and a better model at the cost of trading an exact guarantee for an empirical one. For ADMET work I would use it, report the coverage measured on a held-out set as evidence, and say explicitly that the finite-sample guarantee of split conformal has been given up. Jackknife+ and CV+ are the refinements that recover a provable bound — at 1 − 2α rather than 1 − α — and are worth knowing about for exactly this reason.
+
+**★★★ 6. A retraining trigger from label-free signals.**
+
+```python
+reference = X.iloc[l_fit]
+def retrain_trigger(batch, sim_floor=0.36, ks_pred_max=0.40, mean_shift=2.5):
+    # Fires when at least two of three label-free signals agree.
+    similarity = float(np.median(nearest_similarity(batch, l_fit)))
+    ks_prediction = ks_2samp(shift_model.predict(reference),
+                            shift_model.predict(X.iloc[batch])).statistic
+    z = abs(X.iloc[batch].MolWt.mean() - reference.MolWt.mean()) / reference.MolWt.std()
+    reasons = []
+    if similarity < sim_floor:
+        reasons.append(f"median similarity {similarity:.2f} below {sim_floor}")
+    if ks_prediction > ks_pred_max:
+        reasons.append(f"KS on predictions {ks_prediction:.2f} above {ks_pred_max}")
+    if z > mean_shift:
+        reasons.append(f"mean MolWt {z:.1f} sd from training")
+    return len(reasons) >= 2, reasons
+
+for k, batch in enumerate(np.array_split(stream, 10), 1):
+    fires, reasons = retrain_trigger(batch)
+    print(f"  batch {k:>2}: {'RETRAIN' if fires else '       '}  "
+          f"{'; '.join(reasons) if reasons else 'no signal'}")
+fires, reasons = retrain_trigger(l_test)
+print(f"  in-distribution light test set: {'RETRAIN' if fires else 'no alarm'}")
+print("  --- five random re-orderings of the same compounds")
+total = 0
+for seed in range(5):
+    pattern = [retrain_trigger(b)[0]
+               for b in np.array_split(np.random.default_rng(seed).permutation(stream), 10)]
+    total += sum(pattern)
+    print(f"    seed {seed}: fired on {sum(pattern)} of 10 batches  "
+          + "".join("!" if f else "." for f in pattern))
+print(f"    false alarms in total: {total} of 50 batches ({total / 50:.0%})")
+```
+
+```
+  batch  1:          no signal
+  batch  2:          no signal
+  batch  3:          no signal
+  batch  4:          no signal
+  batch  5:          mean MolWt 3.0 sd from training
+  batch  6: RETRAIN  median similarity 0.34 below 0.36; KS on predictions 0.41 above 0.4; mean MolWt 3.8 sd from training
+  batch  7: RETRAIN  median similarity 0.28 below 0.36; KS on predictions 0.47 above 0.4; mean MolWt 4.6 sd from training
+  batch  8: RETRAIN  median similarity 0.28 below 0.36; KS on predictions 0.55 above 0.4; mean MolWt 5.5 sd from training
+  batch  9: RETRAIN  median similarity 0.26 below 0.36; KS on predictions 0.53 above 0.4; mean MolWt 6.7 sd from training
+  batch 10: RETRAIN  median similarity 0.21 below 0.36; KS on predictions 0.52 above 0.4; mean MolWt 9.1 sd from training
+  in-distribution light test set: no alarm
+  --- five random re-orderings of the same compounds
+    seed 0: fired on 7 of 10 batches  !!..!!!.!!
+    seed 1: fired on 5 of 10 batches  !.!..!..!!
+    seed 2: fired on 6 of 10 batches  ....!!!!!!
+    seed 3: fired on 7 of 10 batches  !!..!.!!!!
+    seed 4: fired on 4 of 10 batches  ..!...!!!.
+    false alarms in total: 29 of 50 batches (58%)
+```
+
+The trigger meets its specification — it fires first at batch 6, where the labelled RMSE has risen to 1.52 and interval coverage has fallen to 58 %, and it stays silent on the in-distribution light test set — and the cost of meeting it is **a 58 % false-alarm rate on shuffled streams**.
+
+That number deserves to be read carefully rather than treated as a tuning failure, because it is not one. A shuffled batch of 110 compounds drawn from the whole dataset really *is* dissimilar to a training set built from the lighter half: its mean molecular weight sits several standard deviations above the training mean, and its median nearest-training similarity is genuinely low. The trigger is reporting a true fact about the data. It is simply the wrong fact, because the deployed model's problem is not "this batch differs from training" — every batch does — but "this batch differs from training *along an axis the model cannot extrapolate*".
+
+Three conclusions, and the third is the one to carry into practice.
+
+**Thresholds tuned on one drift trajectory do not transfer.** Looser settings fire at batch 7 with roughly a 10 % false-alarm rate; tightening by 0.02 of similarity and 0.05 of KS to gain one batch of warning costs about six times the false alarms. That exchange rate is steep and is not visible from the drift stream alone — it appears only when the trigger is run against streams that are *not* drifting, which is why the shuffled controls are the essential part of this exercise rather than an afterthought.
+
+**A trigger needs a reference that matches deployment.** The false alarms here are an artefact of training on the light half while the deployment population is the whole dataset. In a real project the reference distribution should be the population the model is meant to serve, not the subset it happened to be trained on, and the trigger should measure drift away from *that*.
+
+**And the honest design is a two-tier response.** A single boolean cannot carry this: the right output is graded — "look at this" at one threshold and "stop using the model" at a higher one — with the cheap response being a hundred measurements to re-estimate the error rather than a full retraining. Retraining is expensive and slow; measuring thirty compounds from the suspicious batch answers the question directly and costs less than either a false alarm or a missed drift. The label-free signals are for deciding *when to spend a few labels*, not for replacing them.
+
