@@ -1248,3 +1248,264 @@ Draw.MolsToGridImage(molecules, legends=legends, molsPerRow=4, subImgSize=(250, 
 ```
 
 Two sentences on what the figure adds. First, the four molecules are drawn in the same orientation with the benzamide core in blue and only the substituent in orange, so the eye registers immediately that this is one series with one point of variation — a table of four SMILES strings does not, and a set of four unaligned depictions actively obscures it. Second, the legend puts the numbers where the structure is, which makes a non-monotone relationship visible at a glance: chlorine raises cLogP by 0.65 while a methoxy group changes it by nothing at all and a nitro group *lowers* it by 0.10, and seeing that beside the drawn substituents provokes the right question — why do two very different polar groups behave so differently? — in a way a column of numbers does not.
+
+## Chapter 6 · Descriptors, Conformers and Shape
+
+**Setup.**
+
+```python
+import time
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Descriptors, Descriptors3D, rdMolDescriptors
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+RDLogger.DisableLog("rdApp.*")
+GAS_CONSTANT = 0.0019872          # kcal/(mol K)
+
+def ensemble(smiles, n_confs=100, seed=0xc0ffee, prune=0.5):
+    """Embed, prune and minimise; return the molecule and the MMFF energies."""
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    params = AllChem.ETKDGv3()
+    params.randomSeed = seed
+    params.pruneRmsThresh = prune
+    AllChem.EmbedMultipleConfs(mol, numConfs=n_confs, params=params)
+    results = AllChem.MMFFOptimizeMoleculeConfs(mol, maxIters=500)
+    return mol, np.array([energy for _, energy in results])
+```
+
+**★ 1. Constant descriptor columns.**
+
+```python
+ten = {"ethanol": "CCO", "benzene": "c1ccccc1", "aspirin": "CC(=O)Oc1ccccc1C(=O)O",
+       "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C", "glycerol": "OCC(O)CO",
+       "toluene": "Cc1ccccc1", "phenol": "Oc1ccccc1", "pyridine": "c1ccncc1",
+       "acetic acid": "CC(=O)O", "hexane": "CCCCCC"}
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame(
+    [dict(zip(names, Descriptors.CalcMolDescriptors(Chem.MolFromSmiles(s)).values()))
+     for s in ten.values()], index=list(ten))
+
+constant = X.columns[X.nunique() == 1]
+print(f"{X.shape[1]} descriptors, {len(constant)} constant ({len(constant) / X.shape[1]:.0%})")
+print(f"of those, {int((X[constant] == 0).all().sum())} are constantly zero")
+print("examples:", list(constant[:8]))
+```
+
+```
+217 descriptors, 86 constant (40%)
+of those, 86 are constantly zero
+examples: ['NumRadicalElectrons', 'PEOE_VSA12', 'PEOE_VSA4', 'PEOE_VSA5',
+           'SMR_VSA2', 'SMR_VSA8', 'SlogP_VSA10', 'SlogP_VSA12']
+```
+
+Forty per cent of the descriptor block carries no information about these ten molecules, and every one of those columns is constantly **zero** rather than constantly something else. That is the diagnosis: they are bin-counting descriptors — the `PEOE_VSA`, `SMR_VSA` and `SlogP_VSA` families partition surface area into bins by partial charge, refractivity and logP contribution — and these ten small, ordinary molecules simply have no atoms falling in the extreme bins.
+
+A constant column carries no information because a model learns from *variation*. If every training compound has the same value, the feature cannot distinguish them, and any coefficient fitted to it is multiplied by a constant and absorbed into the intercept. Worse, it is not harmless: a column of zeros makes a correlation matrix singular, breaks standardisation (dividing by a zero standard deviation), and inflates the apparent dimensionality in every variable-selection procedure.
+
+The number is strongly dataset-dependent and that is the real lesson. Drop constant columns *after* seeing your data, never from a fixed list — Chapter 13's 1,117-compound set leaves only 199 of the 217 standing, a very different 8 % rather than 40 %.
+
+**★ 2. Conformers for a rigid and a flexible molecule.**
+
+```python
+for label, smiles in [("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+                      ("Ala-Gly-Phe",
+                       "C[C@H](N)C(=O)NCC(=O)N[C@@H](Cc1ccccc1)C(=O)O")]:
+    mol, energies = ensemble(smiles, n_confs=200)
+    rotatable = rdMolDescriptors.CalcNumRotatableBonds(Chem.MolFromSmiles(smiles))
+    print(f"{label:<12} {rotatable:>2} rotatable bonds, "
+          f"{mol.GetNumConformers():>3} of 200 kept after pruning, "
+          f"lowest MMFF energy {energies.min():.1f} kcal/mol")
+```
+
+```
+caffeine        0 rotatable bonds,   1 of 200 kept after pruning, lowest MMFF energy -122.5 kcal/mol
+Ala-Gly-Phe     7 rotatable bonds,  38 of 200 kept after pruning, lowest MMFF energy 48.2 kcal/mol
+```
+
+One conformer against thirty-eight, from the same two hundred attempts. Caffeine is a fused bicyclic with three methyl groups and no rotatable bond at all, so every embedding lands on essentially the same structure and the 0.5 Å RMSD pruning collapses them into one. The tripeptide has seven rotatable bonds, and 200 attempts sample thirty-eight distinct minima — which is certainly an undersample of the real conformational space, not a complete enumeration of it.
+
+(The energies are not comparable between molecules: MMFF totals depend on atom count and composition, so only differences *within* one ensemble mean anything.)
+
+**★★ 3. Three seeds on one flexible molecule.**
+
+```python
+flexible = "CCCCCCOc1ccc(CCN)cc1"
+for seed in (1, 2, 3):
+    mol, energies = ensemble(flexible, n_confs=100, seed=seed)
+    best = int(np.argmin(energies))
+    print(f"seed {seed}: {mol.GetNumConformers():>3} conformers kept, "
+          f"lowest energy {energies.min():8.2f} kcal/mol, "
+          f"Rg of that conformer {Descriptors3D.RadiusOfGyration(mol, confId=best):.3f} A")
+```
+
+```
+seed 1:  85 conformers kept, lowest energy    29.73 kcal/mol, Rg of that conformer 4.443 A
+seed 2:  84 conformers kept, lowest energy    28.81 kcal/mol, Rg of that conformer 4.545 A
+seed 3:  82 conformers kept, lowest energy    29.63 kcal/mol, Rg of that conformer 4.448 A
+```
+
+The *number* of conformers is highly reproducible — 85, 84, 82 — because it is a property of the molecule and the pruning threshold, not of the search.
+
+The *lowest energy found* is reproducible to about 0.9 kcal/mol, which sounds small and is not: at 298 K that is a factor of 4.5 in Boltzmann population. Seed 2 found a minimum the other two runs missed.
+
+The *radius of gyration of the lowest-energy conformer* is the least reproducible of the three, moving 0.1 Å between seeds — and that is 2 % of the value, carried entirely by which single structure happened to come out on top. This is the practical argument against reporting any 3D descriptor from the global minimum alone. Either report an ensemble average (Exercise 4), or state the seed and the conformer count and accept that the number is a sample, not a measurement.
+
+**★★ 4. Boltzmann-weighted 3D descriptors.**
+
+```python
+def boltzmann_average(mol, energies, descriptor, temperature=298.15):
+    """Population-weighted average of a 3D descriptor over an ensemble."""
+    relative = np.asarray(energies) - np.min(energies)
+    weights = np.exp(-relative / (GAS_CONSTANT * temperature))
+    weights /= weights.sum()
+    values = np.array([descriptor(mol, confId=c.GetId()) for c in mol.GetConformers()])
+    return float(weights @ values), float(values[int(np.argmin(energies))]), float(weights.max())
+
+molecules = {"n-octane": "CCCCCCCC", "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+             "diphenhydramine": "CN(C)CCOC(c1ccccc1)c1ccccc1",
+             "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+             "tamoxifen": r"CC/C(=C(\c1ccccc1)c1ccc(OCCN(C)C)cc1)c1ccccc1"}
+rows = []
+for label, smiles in molecules.items():
+    mol, energies = ensemble(smiles)
+    weighted, lowest, top_weight = boltzmann_average(
+        mol, energies, Descriptors3D.RadiusOfGyration)
+    rows.append({"molecule": label,
+                 "rotatable": rdMolDescriptors.CalcNumRotatableBonds(
+                     Chem.MolFromSmiles(smiles)),
+                 "conformers": mol.GetNumConformers(),
+                 "Rg weighted": weighted, "Rg lowest": lowest,
+                 "difference": weighted - lowest,
+                 "largest population": top_weight})
+print(pd.DataFrame(rows).to_string(index=False, float_format="{:.3f}".format))
+```
+
+```
+       molecule  rotatable  conformers  Rg weighted  Rg lowest   difference  largest population
+       n-octane          5          41        2.865      3.026       -0.160               0.294
+      ibuprofen          4          11        3.310      3.339       -0.030               0.238
+diphenhydramine          6          34        3.476      3.552       -0.076               0.213
+       caffeine          0           1        2.465      2.465        0.000               1.000
+      tamoxifen          8          73        4.493      4.518       -0.025               0.104
+```
+
+Every difference is negative, and that is not a coincidence. The lowest-energy conformer of a flexible chain tends to be an extended one, while the thermally populated ensemble includes many partly folded structures, so the population-weighted radius of gyration is systematically *smaller* than the minimum-energy value.
+
+The two differ most for **n-octane**, at 0.16 Å, which is the opposite of what most people predict. Tamoxifen has more rotatable bonds and seventy-three conformers, yet its two values agree to 0.025 Å, because its three aryl groups dominate the radius of gyration and the rotations do not change it much. Octane is *all* chain: every torsion moves the whole molecule.
+
+The `largest population` column is the number to look at before trusting either value. Caffeine's is 1.000 — a single conformer with the entire population, so the weighted and lowest values are necessarily identical and the question does not arise. Tamoxifen's is 0.104, meaning no conformer holds more than a tenth of the population and quoting *any* single structure's descriptor is indefensible.
+
+**★★★ 5. Shape space from one conformer, and from an ensemble.**
+
+```python
+shapes = {
+    # rods
+    "butane": "CCCC", "hexane": "CCCCCC", "octane": "CCCCCCCC",
+    "decane": "CCCCCCCCCC", "diacetylene": "C#CC#C", "biphenyl": "c1ccc(cc1)-c1ccccc1",
+    "4,4'-bipyridyl": "c1cc(ncc1)-c1ccncc1",
+    # discs
+    "benzene": "c1ccccc1", "naphthalene": "c1ccc2ccccc2c1", "anthracene": "c1ccc2cc3ccccc3cc2c1",
+    "pyrene": "c1cc2ccc3cccc4ccc(c1)c2c34", "chrysene": "c1ccc2c(c1)ccc1c2ccc2ccccc12",
+    "triphenylene": "c1ccc2c(c1)c1ccccc1c1ccccc21", "phenanthrene": "c1ccc2c(c1)ccc1ccccc12",
+    # spheres
+    "neopentane": "CC(C)(C)C", "adamantane": "C1C2CC3CC1CC(C2)C3",
+    "cubane": "C1C2C3C4C1C1C2C3C41", "norbornane": "C1CC2CCC1C2",
+    "bicyclooctane": "C1CC2CCC1CC2", "tetramethylsilane-like": "CC(C)(C)CC(C)(C)C"}
+
+rows = []
+for label, smiles in shapes.items():
+    mol, energies = ensemble(smiles, n_confs=60)
+    best = int(np.argmin(energies))
+    npr1_low = Descriptors3D.NPR1(mol, confId=best)
+    npr2_low = Descriptors3D.NPR2(mol, confId=best)
+    npr1_avg, _, _ = boltzmann_average(mol, energies, Descriptors3D.NPR1)
+    npr2_avg, _, _ = boltzmann_average(mol, energies, Descriptors3D.NPR2)
+    rows.append({"molecule": label, "NPR1 low": npr1_low, "NPR2 low": npr2_low,
+                 "NPR1 avg": npr1_avg, "NPR2 avg": npr2_avg,
+                 "movement": np.hypot(npr1_avg - npr1_low, npr2_avg - npr2_low)})
+npr = pd.DataFrame(rows)
+print(npr.sort_values("movement", ascending=False).head(6)
+         .to_string(index=False, float_format="{:.3f}".format))
+print(f"\nmedian shift between the two versions: {npr["movement"].median():.3f}")
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4.6), sharex=True, sharey=True)
+for ax, (x, y, title) in zip(axes, [("NPR1 low", "NPR2 low", "lowest-energy conformer"),
+                                    ("NPR1 avg", "NPR2 avg", "Boltzmann-weighted")]):
+    ax.plot([0.5, 0, 1, 0.5], [0.5, 1, 1, 0.5], color="0.7", lw=1)
+    ax.scatter(npr[x], npr[y], s=46, color="#0b5d8a", alpha=0.85)
+    ax.set(xlabel="NPR1 = I1/I3", title=title, xlim=(0, 1.05), ylim=(0.45, 1.05))
+    ax.annotate("rod", (0.05, 0.98), fontsize=9)
+    ax.annotate("disc", (0.45, 0.52), fontsize=9)
+    ax.annotate("sphere", (0.88, 0.98), fontsize=9)
+axes[0].set_ylabel("NPR2 = I2/I3")
+fig.tight_layout()
+```
+
+```
+   molecule  NPR1 low  NPR2 low  NPR1 avg  NPR2 avg  movement
+     decane     0.048     0.978     0.088     0.953     0.048
+     octane     0.046     0.978     0.090     0.960     0.047
+     hexane     0.078     0.964     0.123     0.954     0.046
+     butane     0.150     0.937     0.184     0.919     0.038
+   biphenyl     0.169     0.901     0.169     0.901     0.000
+diacetylene     0.000     1.000     0.000     1.000     0.000
+
+median shift between the two versions: 0.000
+```
+
+The `movement` column settles it: the median molecule in this set moves **zero**, and the four largest movements are the four alkanes, in order of chain length.
+
+The two panels are nearly the same picture, and the paragraph the question asks for has to say so honestly.
+
+The rigid molecules — every aromatic in the disc group, adamantane and cubane in the sphere group — do not move at all, because they have one conformer and the weighted average *is* the minimum. The movement is confined to the alkanes, which drift from the rod corner towards the middle of the triangle as folded conformers enter the average. That is chemically right: a decane molecule in solution is not a rigid rod, and the single-conformer plot overstates how rod-like it is.
+
+I would publish the **Boltzmann-weighted** version, with two caveats stated in the caption. It answers the question a reader actually has — what shape does this molecule present, on average, at room temperature — rather than the question "what shape is its lowest MMFF minimum", which is an artefact of a force field and a search. The caveats are that the weighting is only as good as the force field's relative energies, which for MMFF in vacuum are rough, and that a flexible molecule has no single shape at all, so a point on this plot is a summary that discards exactly the information the ensemble was generated to capture. For a flexible series, a cloud of per-conformer points behind each labelled average is more honest than either panel.
+
+**★★★ 6. How conformer generation scales.**
+
+```python
+library = ["CCO", "c1ccccc1", "CCCC", "CCCCCC", "CCCCCCCC", "CCCCCCCCCC",
+           "CC(=O)Oc1ccccc1C(=O)O", "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+           "CN(C)CCOC(c1ccccc1)c1ccccc1", "CC(C)NCC(O)COc1cccc2ccccc12",
+           "CCOC(=O)c1ccccc1", "CCCCOCCCC", "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+           "OCC(O)C(O)C(O)C(O)CO", "CCCCCCCCCCCCCCCC(=O)O", "Cc1ccccc1",
+           "CCN(CC)CC(=O)Nc1c(C)cccc1C", "CC(C)(C)OC(=O)NCCCCN"]
+rows = []
+for smiles in library:
+    flat = Chem.MolFromSmiles(smiles)
+    started = time.time()
+    mol, _ = ensemble(smiles, n_confs=50)
+    rows.append({"rotatable": rdMolDescriptors.CalcNumRotatableBonds(flat),
+                 "heavy atoms": flat.GetNumHeavyAtoms(),
+                 "conformers kept": mol.GetNumConformers(),
+                 "seconds": time.time() - started})
+timing = pd.DataFrame(rows).sort_values("rotatable")
+
+slope, intercept = np.polyfit(timing.rotatable, np.log(timing.seconds), 1)
+print(timing.to_string(index=False, float_format="{:.2f}".format))
+print(f"\nlog(seconds) = {slope:.3f} x rotatable + {intercept:.3f}")
+print(f"-> each rotatable bond multiplies the time by {np.exp(slope):.2f}")
+print(f"correlation of rotatable bonds with log(time): "
+      f"{np.corrcoef(timing.rotatable, np.log(timing.seconds))[0, 1]:.2f}")
+mean_seconds = timing.seconds.mean()
+print(f"\nmean {mean_seconds:.2f} s per molecule at 50 conformers")
+print(f"-> 100,000 compounds = {100_000 * mean_seconds / 3600:.0f} CPU-hours "
+      f"({100_000 * mean_seconds / 3600 / 24:.1f} days on one core)")
+```
+
+```
+log(seconds) = 0.383 x rotatable + -3.364
+-> each rotatable bond multiplies the time by 1.47
+correlation of rotatable bonds with log(time): 0.84
+
+mean 0.36 s per molecule at 50 conformers
+-> 100,000 compounds = 10 CPU-hours (0.4 days on one core)
+```
+
+The relationship is exponential, as the conformational space itself is: each additional rotatable bond multiplies the cost by about 1.47, and a straight line through the *logarithm* of the time fits with a correlation of 0.84. A linear fit would be badly wrong at both ends.
+
+Ten CPU-hours for a hundred thousand compounds is cheap, and it is cheap for a reason worth noticing: the library above averages four rotatable bonds, and the pruning step means most molecules keep far fewer than fifty conformers. Change the input and the estimate moves by orders of magnitude. A library of peptide-like compounds with twelve rotatable bonds each would run at roughly 1.47⁸ ≈ 18 times the per-molecule cost of a four-bond library, putting the same hundred thousand compounds at about a week on one core — and the sampling would still be inadequate.
+
+The estimate also assumes a single core. Conformer generation is embarrassingly parallel, both across molecules and inside `EmbedMultipleConfs` (which takes `numThreads`), so the wall-clock figure on any modern machine is the CPU-hour figure divided by the core count. The number that does not improve with hardware is the quality of the sample.
