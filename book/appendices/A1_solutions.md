@@ -1940,9 +1940,9 @@ print(pd.DataFrame(matrix, columns=names, index=["aspirin", "caffeine", "glucose
 ```
 matrix (3, 15), names (15,), in step: True
              MolWt   qed  BertzCT  NumSaturatedRings
-aspirin     180.16  0.55   356.33                0.0
-caffeine    194.19  0.54   581.91                0.0
-glucose     180.16  0.43   246.81                1.0
+aspirin     180.16  0.55   343.22                0.0
+caffeine    194.19  0.54   616.53                0.0
+glucose     180.16  0.29   146.22                1.0
 ```
 
 Fifteen columns, fifteen names, in step — and they stay in step for a structural reason rather than by luck. `get_feature_names_out` returns `self.names` and `transform` iterates `self.functions_`, which is built from `self.names` in `fit`. Python dictionaries preserve insertion order, so the two orders cannot diverge. A featuriser that built its names in one place and its columns in another would be one refactor away from silently mislabelling every column, and that failure is invisible: the matrix still has the right shape, the model still trains, and the feature importances point at the wrong descriptors.
@@ -1973,23 +1973,41 @@ check = pd.DataFrame({"scaler mean": scaler.mean_,
 print(check.round(2).to_string())
 print(f"\nscaler means equal the eight: "
       f"{np.allclose(scaler.mean_, raw_eight.mean(axis=0))}")
-print(f"mean of the transformed three: {transformed.mean(axis=0).round(2)[:4]} ... "
-      f"(not zero, as it should not be)")
+print("\nstandardised values of the three, in training standard deviations:")
+print(pd.DataFrame(transformed.round(2), columns=DESCRIPTORS,
+                   index=["stearic acid", "benzene", "glucose"]).T.to_string())
 ```
 
 ```
                    scaler mean  mean of the eight  mean of the three
-MolWt                   180.48             180.48             176.84
-MolLogP                   1.12               1.12               2.63
-TPSA                     55.96              55.96              54.53
+MolWt                   166.82             166.82             180.92
+MolLogP                   1.27               1.27               1.60
+TPSA                     46.29              46.29              49.23
+NumHDonors                1.12               1.12               2.00
 ...
 scaler means equal the eight: True
-mean of the transformed three: [ 0.09  2.81 -0.07 -0.19] ... (not zero, as it should not be)
+
+standardised values of the three, in training standard deviations:
+                   stearic acid  benzene  glucose
+MolWt                      4.99    -3.76     0.57
+MolLogP                    4.72     0.38    -4.19
+TPSA                      -0.61    -3.15     4.36
+NumHDonors                -0.16    -1.44     4.96
+NumHAcceptors             -1.88    -3.54     6.46
+NumRotatableBonds         12.94    -1.46    -0.56
+RingCount                 -2.89    -0.58    -0.58
+FractionCSP3               4.15    -1.54     4.48
+NumAromaticRings          -3.40    -0.38    -3.40
+HeavyAtomCount             4.66    -3.62    -0.07
+NHOHCount                 -0.26    -1.29     3.87
+NOCount                   -0.89    -2.46     2.27
 ```
 
 The scaler's means match the eight exactly and the three not at all, which is the whole point. A `StandardScaler` fitted inside a pipeline learns its means and standard deviations during `fit` and merely applies them during `transform`.
 
-The second line is the one to look at. The transformed three do **not** have mean zero — cLogP comes out at +2.81, nearly three standard deviations above the training mean, because stearic acid is far greasier than anything in the eight. That is correct and informative behaviour: the held-out molecules are being measured against the training distribution, and a large standardised value is a signal that a compound sits outside the training set's range, which is the applicability-domain question of Chapter 16 in its simplest form. If the three had come out centred on zero, the scaler would have been refitted on them, and the model's view of its own test set would have been quietly rescaled.
+The second table is the one to look at. The transformed three are nowhere near centred on zero, and the sizes are startling: stearic acid's rotatable-bond count is **12.94 training standard deviations** above the training mean, and its cLogP is 4.72 above. Glucose is 6.46 standard deviations high on hydrogen-bond acceptors and 4.19 *below* on cLogP. Even benzene, which is as ordinary a molecule as exists, is 3.76 standard deviations light.
+
+That is correct and informative behaviour. The held-out molecules are being measured against the training distribution, and a standardised value of thirteen is not a number — it is an alarm. All three of these compounds sit far outside the range of the eight, which is the applicability-domain question of Chapter 16 arriving uninvited at the scaling step. Had the three come out centred on zero, the scaler would have been refitted on them, the alarm would have been silenced, and the model's view of its own test set would have been quietly rescaled to look familiar.
 
 **★★ 3. A functional-group featuriser.**
 
@@ -2044,18 +2062,28 @@ print(counts.sum().sort_values(ascending=False).to_string())
 ```
 {'deterministic': True, 'spelling-invariant': True, 'batch == single': True}
 
-20 molecules x 10 groups; group hit in at least one: 10
+20 molecules x 10 groups; group hit in at least one: 9
 aromatic ring      14
-ether               6
-amide               3
-...
+ether               8
+halogen             5
+carboxylic acid     4
+ester               3
+phenol              3
+primary amine       3
+amide               2
+sulfonamide         2
+nitro               0
 ```
 
 All three tests pass, which they should: substructure counts come from the graph, so they cannot depend on the SMILES spelling, and nothing is fitted on the batch.
 
 Two details in the implementation are deliberate. The SMARTS are compiled once in `fit` rather than per molecule in `transform` — compilation is not free, and a 100,000-compound run with ten patterns would otherwise pay for a million needless compilations. And `fit` checks for `None` patterns and raises, because `Chem.MolFromSmarts` returns `None` for a typo without printing anything, and a silently-dropped pattern is a column of zeros that looks like a chemically meaningful absence.
 
-The failure mode here differs from the descriptor featuriser's: an unparseable molecule returns a row of zeros, not `NaN`, because the matrix is counts. That is the fingerprint failure of the chapter's warning box, in a new place. For production use this class needs a `valid_` mask too.
+And then the output catches a bug that no amount of interface discipline would have found: **nitro scores zero**, in a set that contains nitrobenzene. The SMARTS `[NX3](=O)=O` describes a neutral pentavalent nitrogen, and RDKit writes nitro groups in the charge-separated form `[N+](=O)[O-]`, where the nitrogen carries a formal charge. The pattern that matches both is `[$([NX3](=O)=O),$([NX3+](=O)[O-])]`. This is Chapter 2's lesson arriving in production: a SMARTS that is chemically sensible and computationally wrong fails silently, and a column of zeros reads as "none of these compounds has a nitro group" rather than as "this pattern is broken".
+
+The ether count of 8 across 20 molecules deserves a second look too, because `[OD2]([#6])[#6]` matches an ester's single-bonded oxygen as well, and veratrole contributes two on its own. Counting functional groups by SMARTS means deciding, deliberately, which overlaps you will tolerate.
+
+The failure mode here also differs from the descriptor featuriser's: an unparseable molecule returns a row of zeros, not `NaN`, because the matrix is counts. That is the fingerprint failure of the chapter's warning box, in a new place. For production use this class needs a `valid_` mask too.
 
 **★★ 4. A cache that survives the process.**
 
@@ -2120,9 +2148,11 @@ shutil.rmtree(scratch)
 ```
 
 ```
-cold run: 3 computed, 2 from cache, file 9f7a0c4e2b11.json
+cold run: 3 computed, 2 from cache, file be05b2d7526a.json
 warm run: 0 computed, 5 from cache
-settings changed: 3 computed, 2 from cache, file 3d1c8f05ab72.json
+settings changed: 3 computed, 2 from cache, file 57f302b45ce7.json
+
+cache files written: ['57f302b45ce7.json', 'be05b2d7526a.json']
 ```
 
 Three behaviours, all as required. The cold run computes **three** of the five molecules, not five, because the canonical-SMILES key collapses the two spellings of aspirin and the two of ethanol before any descriptor is calculated. The warm run — a completely new object, with no shared memory, exactly as a fresh interpreter would build — computes nothing. And changing the featuriser's settings writes to a different file, so the old numbers cannot leak into the new configuration.
@@ -2204,17 +2234,19 @@ print(f"\nMorgan bits set per molecule: median "
 ```
 
 ```
-  representation  rows  columns      KiB  seconds  constant columns  constant %
-descriptors (12)   200       12     18.75     0.09                 0        0.00
-     Morgan 1024   200     1024    200.00     0.03               720       70.31
-            both   200     1036  1657.19     0.12               720       69.50
+  representation  rows  columns     KiB  seconds  constant columns  constant %
+descriptors (12)   200       12   18.75     0.08                 0        0.00
+     Morgan 1024   200     1024  200.00     0.02               238       23.24
+            both   200     1036 1618.75     0.10               238       22.97
 ```
 
 Three numbers in that table are worth dwelling on.
 
-The **constant-column fraction** is the big one: zero for the descriptors, 70 % for the fingerprint. Seven hundred and twenty of the 1024 Morgan bits are never set by any of these 200 molecules, so they are dead weight — and they are not the same 720 bits as for a different 200 molecules, which is why dropping them is a decision that has to be remade for every dataset and must never be made using the test set.
+The **constant-column fraction** is the big one: zero for the descriptors, 23 % for the fingerprint. Two hundred and thirty-eight of the 1024 Morgan bits are never set by any of these 200 molecules, so they are dead weight — and they are not the same 238 bits as for a different 200 molecules, which is why dropping them is a decision that has to be remade for every dataset and must never be made using the test set.
 
-The **memory** column is misleading as printed, and the reason is instructive. The Morgan matrix is `int8`, one byte a cell, so 200 × 1024 bytes is 200 KiB; the descriptor matrix is `float64` at eight bytes a cell. Concatenating them with `np.hstack` promotes everything to `float64`, which is why "both" comes out at 1.6 MiB rather than the 219 KiB you would get by adding the two rows. An eightfold memory increase for no information gained is the kind of thing that turns a comfortable run into an out-of-memory error at 100,000 compounds.
+Set against the median of **19 bits set per molecule**, though, 23 % understates the sparsity badly. A column counts as constant here only if not one of the 200 molecules sets it; the typical *row* leaves 1005 of its 1024 columns at zero. The matrix is 98 % zeros, and the fingerprint's information lives in a handful of columns whose identity changes from molecule to molecule. That is what a sparse representation looks like, and it is why Chapter 11 reaches for Tanimoto similarity rather than Euclidean distance.
+
+The **memory** column is misleading as printed, and the reason is instructive. The Morgan matrix is `int8`, one byte a cell, so 200 × 1024 bytes is 200 KiB; the descriptor matrix is `float64` at eight bytes a cell. Concatenating them with `np.hstack` promotes everything to `float64`, which is why "both" comes out at 1,618 KiB rather than the 219 KiB you would get by adding the two rows. An eightfold memory increase for no information gained is the kind of thing that turns a comfortable run into an out-of-memory error at 100,000 compounds.
 
 The **time** column says the fingerprint is *faster* than twelve descriptors, which surprises most people. Morgan generation is a single pass of C++ over the graph; the descriptor featuriser makes twelve separate Python-level calls per molecule, several of which do real work (cLogP sums contributions over an atom-typing table).
 
