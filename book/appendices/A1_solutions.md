@@ -673,3 +673,324 @@ in both, differing: [('caffeine', -0.07, -0.55)]
 Three kinds of difference, three different follow-up actions, which is why they must be reported separately. "Only in A" and "only in B" are coverage questions — did one file come from a newer release, or was something filtered? "In both but differing" is a data-quality question, and it is the one worth most attention: two sources that agree on a structure and disagree on its measurement tell you the real spread of the assay, exactly as Chapter 22 used repeated records to estimate the noise floor.
 
 Joining on InChIKey rather than on name is what makes the function trustworthy. Names are free text — `"caffeine"`, `"Caffeine"`, `"1,3,7-trimethylxanthine"` — and a comparison keyed on them reports differences that are purely clerical.
+
+## Chapter 4 · Databases, Licences and Standardisation
+
+**Setup.**
+
+```python
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors
+from rdkit.Chem.MolStandardize import rdMolStandardize
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+RDLogger.DisableLog("rdApp.*")
+_chooser = rdMolStandardize.LargestFragmentChooser()
+_uncharger = rdMolStandardize.Uncharger()
+_tautomers = rdMolStandardize.TautomerEnumerator()
+
+def standardise(smiles, canonical_tautomer=True):
+    """Chapter 4's pipeline, repeated here."""
+    mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else None
+    if mol is None or mol.GetNumAtoms() == 0:
+        return None, None, "unparseable"
+    notes = []
+    mol = rdMolStandardize.Cleanup(mol)
+    if len(Chem.GetMolFrags(mol)) > 1:
+        mol = _chooser.choose(mol)
+        notes.append("fragments removed")
+    if any(a.GetFormalCharge() for a in mol.GetAtoms()):
+        before = Chem.MolToSmiles(mol)
+        mol = _uncharger.uncharge(mol)
+        if Chem.MolToSmiles(mol) != before:
+            notes.append("neutralised")
+    if canonical_tautomer:
+        before = Chem.MolToSmiles(mol)
+        mol = _tautomers.Canonicalize(mol)
+        if Chem.MolToSmiles(mol) != before:
+            notes.append("tautomer changed")
+    if not any(a.GetSymbol() == "C" for a in mol.GetAtoms()):
+        return None, None, "no carbon: not an organic compound"
+    return Chem.MolToSmiles(mol), Chem.MolToInchiKey(mol), "; ".join(notes) or "unchanged"
+
+raw = pd.DataFrame({
+    "source_id": [f"DB-{i:02d}" for i in range(1, 11)],
+    "smiles": ["CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Oc1ccccc1C(=O)[O-].[Na+]",
+               "CN(C)CCOC(c1ccccc1)c1ccccc1.Cl", "CN(C)CCOC(c1ccccc1)c1ccccc1",
+               "Oc1ccccn1", "O=c1cccc[nH]1", "CC(=O)Nc1ccc(O)cc1.O",
+               "[NH3+]CCc1ccc(O)cc1",
+               "CC(=O)Oc1ccccc1C(=O)O.CC(=O)Oc1ccccc1C(=O)O", "[Na+].[Cl-]"],
+    "activity_pIC50": [5.1, 5.3, 7.8, 7.6, 4.2, 4.4, 6.0, 6.2, 5.0, None]})
+```
+
+**★ 1. Three forms of diclofenac.**
+
+```python
+forms = {"diclofenac free acid": "OC(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl",
+         "sodium diclofenac": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl.[Na+]",
+         "diclofenac potassium": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl.[K+]"}
+for label, smiles in forms.items():
+    standard, key, changed = standardise(smiles)
+    print(f"{label:<22} {key}   [{changed}]")
+```
+
+```
+diclofenac free acid   DCOPUUMXTXDBNB-UHFFFAOYSA-N   [unchanged]
+sodium diclofenac      DCOPUUMXTXDBNB-UHFFFAOYSA-N   [fragments removed; neutralised]
+diclofenac potassium   DCOPUUMXTXDBNB-UHFFFAOYSA-N   [fragments removed; neutralised]
+```
+
+All three converge on `DCOPUUMXTXDBNB-UHFFFAOYSA-N`, which is what the pipeline is for. The free acid reports `unchanged` — it was already in standard form. Both salts report two steps: `fragments removed` discarded the metal ion, and `neutralised` put the proton back on the carboxylate.
+
+The order matters and is easy to get wrong. Remove the fragment first and the remaining anion is neutralised correctly; neutralise first and you have a carboxylic acid alongside a bare sodium cation, which is chemically nonsensical and may or may not survive the fragment step depending on how the chooser breaks ties.
+
+**★ 2. Three molecules that only `Cleanup` changes.**
+
+```python
+cases = {"sodium acetate drawn with a covalent bond": "CC(=O)O[Na]",
+         "dimethyl sulfoxide drawn hypervalent": "CS(C)=O",
+         "a proton on the wrong acid": "[O-]C(=O)c1ccc(cc1)S(=O)(=O)O"}
+for label, smiles in cases.items():
+    mol = Chem.MolFromSmiles(smiles)
+    before = Chem.MolToSmiles(mol)
+    after = Chem.MolToSmiles(rdMolStandardize.Cleanup(mol))
+    print(f"{label}\n   parsed as {before}\n   cleaned to {after}\n")
+```
+
+```
+sodium acetate drawn with a covalent bond
+   parsed as CC(=O)[O][Na]
+   cleaned to CC(=O)[O-].[Na+]
+
+dimethyl sulfoxide drawn hypervalent
+   parsed as CS(C)=O
+   cleaned to C[S+](C)[O-]
+
+a proton on the wrong acid
+   parsed as O=C([O-])c1ccc(S(=O)(=O)O)cc1
+   cleaned to O=C(O)c1ccc(S(=O)(=O)[O-])cc1
+```
+
+One sentence each. The first is **metal disconnection**: a bond drawn from a carboxylate oxygen to sodium is not a covalent bond in reality, and `Cleanup` breaks it into an ion pair. The second is **functional-group normalisation**: a sulfoxide written with a hypervalent S=O double bond becomes the charge-separated form that RDKit treats as canonical. The third is **reionisation**: with one acidic proton to place between a carboxylic acid (pKa ≈ 4) and a sulfonic acid (pKa ≈ −2), `Cleanup` moves it to the weaker acid and leaves the stronger one ionised.
+
+Finding these three takes some hunting, and the reason is worth knowing: RDKit's SMILES *parser* already normalises a great deal before `Cleanup` ever runs. Write `C[N](=O)=O` and it is read as `C[N+](=O)[O-]` immediately. `Cleanup`'s visible contribution is narrower than its reputation — metals, a short list of hypervalent groups, and proton placement — and a pipeline that relies on it for anything else is relying on something that is not there.
+
+**★★ 3. Keeping the counter-ions.**
+
+```python
+def split_salt(smiles):
+    mol = rdMolStandardize.Cleanup(Chem.MolFromSmiles(smiles))
+    fragments = Chem.GetMolFrags(mol, asMols=True)
+    main = max(fragments, key=lambda f: f.GetNumHeavyAtoms())
+    others = [f for f in fragments if f is not main]
+    total = Descriptors.MolWt(mol)
+    return {"drug": Chem.MolToSmiles(main),
+            "counter-ion": ".".join(Chem.MolToSmiles(f) for f in others) or "-",
+            "drug MW": Descriptors.MolWt(main),
+            "counter-ion mass %": 100 * sum(Descriptors.MolWt(f) for f in others) / total}
+
+salts = {"diclofenac sodium": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl.[Na+]",
+         "diphenhydramine HCl": "CN(C)CCOC(c1ccccc1)c1ccccc1.Cl",
+         "metformin HCl": "CN(C)C(=N)NC(N)=N.Cl",
+         "atenolol maleate": r"CC(C)NCC(O)COc1ccc(CC(N)=O)cc1.OC(=O)/C=C\C(O)=O",
+         "amlodipine besylate":
+             "CCOC(=O)C1=C(COCCN)NC(C)=C(C(=O)OC)C1c1ccccc1Cl.OS(=O)(=O)c1ccccc1"}
+table = pd.DataFrame([{"salt": name, **split_salt(smiles)}
+                      for name, smiles in salts.items()])
+print(table[["salt", "counter-ion", "drug MW", "counter-ion mass %"]]
+      .to_string(index=False, float_format="{:.1f}".format))
+```
+
+```
+               salt       counter-ion  drug MW  counter-ion mass %
+  diclofenac sodium             [Na+]    295.1                 7.2
+diphenhydramine HCl                Cl    255.4                12.5
+      metformin HCl                Cl    129.2                22.0
+   atenolol maleate O=C(O)/C=C\C(=O)O    266.3                30.4
+amlodipine besylate O=S(=O)(O)c1ccccc1    408.9                27.9
+```
+
+The mass fractions are the reason this column is worth keeping rather than discarding. A 50 mg dose of amlodipine besylate contains 36 mg of amlodipine; atenolol maleate is 30 % maleic acid by mass. Any dataset that records "50 mg" against a salt and "50 mg" against a free base, and then models potency, has a systematic error of up to a third built into its labels.
+
+Keeping the counter-ion also preserves a real piece of information about the record. A compound deposited as a hydrochloride was, at some point, a basic amine someone chose to isolate as a salt — that is a fact about the chemistry, and discarding it silently is a small loss that costs nothing to avoid.
+
+**★★ 4. Tautomer canonicalisation on and off.**
+
+```python
+for tautomer in (True, False):
+    results = [standardise(s, canonical_tautomer=tautomer) for s in raw.smiles]
+    keys = [r[1] for r in results if r[1]]
+    smiles = [r[0] for r in results if r[0]]
+    print(f"canonical_tautomer={tautomer!s:<5} {len(keys)} records survive, "
+          f"{len(set(keys))} distinct InChIKeys, {len(set(smiles))} distinct SMILES")
+
+for label, smiles in [("2-hydroxypyridine", "Oc1ccccn1"), ("2-pyridone", "O=c1cccc[nH]1")]:
+    print(f"{label:<18} with {standardise(smiles, True)[0]:<14} "
+          f"without {standardise(smiles, False)[0]}")
+```
+
+```
+canonical_tautomer=True  9 records survive, 5 distinct InChIKeys, 5 distinct SMILES
+canonical_tautomer=False 9 records survive, 5 distinct InChIKeys, 6 distinct SMILES
+2-hydroxypyridine  with O=c1cccc[nH]1  without Oc1ccccn1
+2-pyridone         with O=c1cccc[nH]1  without O=c1cccc[nH]1
+```
+
+The result is more interesting than the question expected, and it is worth not glossing over. Nine records survive either way — sodium chloride is dropped for having no carbon — and the number of distinct **InChIKeys** is five in both runs. Tautomer canonicalisation changed nothing about the de-duplication.
+
+The reason is Chapter 2's finding: standard InChI already merges mobile-hydrogen tautomers, and 2-hydroxypyridine / 2-pyridone is exactly that kind of pair. The key does the work whether or not the SMILES was canonicalised. What *does* change is the SMILES column — six distinct strings without canonicalisation, five with — and that matters for any join, cache or feature table keyed on SMILES rather than on InChIKey.
+
+So the tautomer step earns its place in two situations, neither of which is the one the question implies:
+
+```python
+keto_enol = ["CC(=O)CC(C)=O", "CC(O)=CC(C)=O"]       # not merged by InChI
+for tautomer in (True, False):
+    keys = {standardise(s, canonical_tautomer=tautomer)[1] for s in keto_enol}
+    print(f"canonical_tautomer={tautomer!s:<5} acetylacetone pair -> "
+          f"{len(keys)} distinct compound(s)")
+```
+
+```
+canonical_tautomer=True  acetylacetone pair -> 1 distinct compound(s)
+canonical_tautomer=False acetylacetone pair -> 2 distinct compound(s)
+```
+
+Here it is decisive. Keto–enol pairs move a hydrogen from carbon, InChI keeps them apart, and only the canonicaliser merges them. The second situation is descriptor calculation: `MolLogP`, hydrogen-bond donor counts and fingerprints all differ between tautomers even when the key does not, so a model trained on un-canonicalised structures sees two different feature vectors for one substance.
+
+For a **binding** dataset, canonicalise. The tautomers are one species in solution and their activities measure the same thing.
+
+For **aqueous solubility** the answer is genuinely less clear. Solubility is a property of a solid, and two tautomers can crystallise as different solids with different lattice energies and different measured solubilities. In principle you would keep them apart. In practice almost no public solubility record says which tautomer was measured, so the information is not there to keep, and canonicalising is the lesser error — it at least makes the duplicate visible rather than hiding it as two apparently distinct compounds.
+
+**★★★ 5. Merging duplicates with a spread threshold.**
+
+```python
+rng = np.random.default_rng(4)
+base = ["CCO", "CC(=O)O", "c1ccccc1", "CCN", "CCCl", "OCC(O)CO", "c1ccncc1",
+        "CC(C)O", "CCOC", "CC#N", "C1CCCCC1", "CC(=O)N", "Oc1ccccc1", "CCBr",
+        "CCCCO"]
+records = []
+for index, smiles in enumerate(base):
+    truth = float(rng.normal(-2, 1.5))
+    spread = [0.1, 0.5, 2.5][index % 3]
+    n_repeats = 2 if index % 2 else 3
+    for _ in range(n_repeats):
+        records.append({"smiles": smiles,
+                        "logS": truth + rng.uniform(-spread / 2, spread / 2)})
+data = pd.DataFrame(records)
+data["inchikey"] = [Chem.MolToInchiKey(Chem.MolFromSmiles(s)) for s in data.smiles]
+print(f"{len(data)} records covering {data.inchikey.nunique()} compounds")
+
+def merge_duplicates(frame, max_spread):
+    grouped = frame.groupby("inchikey").agg(
+        smiles=("smiles", "first"), logS=("logS", "median"),
+        n=("logS", "size"), spread=("logS", lambda s: s.max() - s.min()))
+    kept = grouped[grouped.spread <= max_spread]
+    return kept, len(grouped) - len(kept)
+
+for threshold in (0.2, 0.5, 1.0, 2.0, 3.0):
+    kept, dropped = merge_duplicates(data, threshold)
+    print(f"threshold {threshold:>4.1f} log units: keep {len(kept):>2}, drop {dropped}")
+
+thresholds = np.linspace(0.05, 3.0, 60)
+retained = [len(merge_duplicates(data, t)[0]) for t in thresholds]
+fig, ax = plt.subplots(figsize=(7, 3.6))
+ax.step(thresholds, retained, where="post", color="#0b5d8a")
+ax.axvline(1.0, color="#ef6a4c", ls="--")
+ax.annotate("1 log unit", (1.05, 2), color="#ef6a4c", fontsize=9)
+ax.set(xlabel="maximum permitted spread / log units", ylabel="compounds retained",
+       title="how many compounds survive a disagreement filter")
+fig.tight_layout()
+```
+
+```
+38 records covering 15 compounds
+threshold  0.2 log units: keep  7, drop 8
+threshold  0.5 log units: keep 11, drop 4
+threshold  1.0 log units: keep 14, drop 1
+threshold  2.0 log units: keep 15, drop 0
+threshold  3.0 log units: keep 15, drop 0
+```
+
+The curve is a staircase, because the synthetic data has three designed disagreement levels. A threshold of 0.2 keeps only the seven well-measured compounds; 1.0 keeps fourteen of the fifteen; by 2.0 everything is kept, including the compounds whose repeats disagree by two and a half log units.
+
+I would set the threshold at **1 log unit**, for a reason that is not about the curve. Chapter 22 estimated the reproducibility of this kind of literature compilation at roughly 0.5 log units, and two independent measurements of the same compound therefore differ by more than 1 log unit only about 7 % of the time by chance. A spread above that is evidence of something other than assay noise — a transcription error, a different salt form, a different temperature, or two different compounds sharing a name — and none of those should enter a training set silently.
+
+The important part is the second output, not the first: record the spread as a column even for the compounds you keep. It is the per-compound noise estimate, and Chapter 22 shows what it is good for.
+
+**★★★ 6. When the largest fragment is the wrong one.**
+
+First, what "biggest" means. The obvious guess is heavy-atom count, and it is wrong:
+
+```python
+hard = {"metformin pamoate": "CN(C)C(=N)NC(N)=N."
+                             "OC(=O)c1cc2ccccc2c(Cc2c(O)c(C(=O)O)cc3ccccc23)c1O",
+        "choline salicylate": "C[N+](C)(C)CCO.[O-]C(=O)c1ccccc1O",
+        "diclofenac sodium": "[O-]C(=O)Cc1ccccc1Nc1c(Cl)cccc1Cl.[Na+]"}
+for label, smiles in hard.items():
+    mol = rdMolStandardize.Cleanup(Chem.MolFromSmiles(smiles))
+    for fragment in Chem.GetMolFrags(mol, asMols=True):
+        print(f"{label:<20} {Chem.MolToSmiles(fragment)[:34]:<36} "
+              f"heavy {fragment.GetNumHeavyAtoms():>2}  "
+              f"with H {Chem.AddHs(fragment).GetNumAtoms():>2}")
+    print(f"{'':<20} chosen -> {Chem.MolToSmiles(_chooser.choose(mol))[:40]}\n")
+```
+
+```
+metformin pamoate    CN(C)C(=N)NC(=N)N                    heavy  9  with H 20
+metformin pamoate    O=C(O)c1cc2ccccc2c(Cc2c(O)c(C(=O)O   heavy 29  with H 45
+                     chosen -> O=C(O)c1cc2ccccc2c(Cc2c(O)c(C(=O)O)cc3cc
+
+choline salicylate   C[N+](C)(C)CCO                       heavy  7  with H 21
+choline salicylate   O=C([O-])c1ccccc1O                   heavy 10  with H 15
+                     chosen -> C[N+](C)(C)CCO
+
+diclofenac sodium    O=C([O-])Cc1ccccc1Nc1c(Cl)cccc1Cl    heavy 19  with H 29
+diclofenac sodium    [Na+]                                heavy  1  with H  1
+                     chosen -> O=C([O-])Cc1ccccc1Nc1c(Cl)cccc1Cl
+```
+
+Choline salicylate settles it. Choline has **fewer** heavy atoms than salicylate (7 against 10) and is still chosen, because the default `LargestFragmentChooser` counts *all* atoms including implicit hydrogens — 21 against 15. That is worth knowing before you rely on it, and it is not what the chapter's exercise text assumed.
+
+It also means the chooser is right here for an accidental reason. On metformin pamoate it is simply wrong: metformin (20 atoms) loses to pamoic acid (45), and the pipeline would silently record the counter-ion's structure against the drug's activity.
+
+A better rule removes *known* counter-ions by identity before applying any size heuristic:
+
+```python
+SALTS = {"Cl", "Br", "I", "F", "[Na+]", "[K+]", "[Li+]", "[Ca+2]", "[Mg+2]", "[Zn+2]",
+         "[NH4+]", "O", "OS(=O)(=O)O", "O=C(O)O", "O=S(=O)(O)O",
+         "O=C(O)C(=O)O",                                     # oxalic
+         r"O=C(O)/C=C\C(=O)O", "O=C(O)CC(O)(CC(=O)O)C(=O)O",  # maleic, citric
+         "O=S(=O)(O)c1ccccc1", "Cc1ccc(S(=O)(=O)O)cc1",       # besylate, tosylate
+         "O=C(O)c1ccccc1O",                                   # salicylate
+         "O=C(O)c1cc2ccccc2c(Cc2c(O)c(C(=O)O)cc3ccccc23)c1O"} # pamoate
+
+def choose_parent(smiles):
+    """Drop recognised counter-ions first, then fall back to the largest fragment."""
+    mol = rdMolStandardize.Cleanup(Chem.MolFromSmiles(smiles))
+    fragments = Chem.GetMolFrags(mol, asMols=True)
+    canonical = [Chem.MolToSmiles(f) for f in fragments]
+    neutral = [Chem.MolToSmiles(_uncharger.uncharge(f)) for f in fragments]
+    survivors = [f for f, c, n in zip(fragments, canonical, neutral)
+                 if c not in SALTS and n not in SALTS]
+    if not survivors:                      # every fragment looked like a counter-ion
+        survivors = list(fragments)
+    if len(survivors) > 1:
+        survivors = [max(survivors, key=lambda f: f.GetNumHeavyAtoms())]
+    return Chem.MolToSmiles(_uncharger.uncharge(survivors[0]))
+
+for label, smiles in {**hard, "aspirin sodium": "CC(=O)Oc1ccccc1C(=O)[O-].[Na+]"}.items():
+    print(f"{label:<20} -> {choose_parent(smiles)[:46]}")
+```
+
+```
+metformin pamoate    -> CN(C)C(=N)NC(=N)N
+choline salicylate   -> C[N+](C)(C)CCO
+diclofenac sodium    -> O=C(O)Cc1ccccc1Nc1c(Cl)cccc1Cl
+aspirin sodium       -> CC(=O)Oc1ccccc1C(=O)O
+```
+
+All four are now right, including the two the size rule handles correctly anyway — which is the property to check. A better rule must not break the cases the simple rule got right, and here it does not, because the list only ever *removes* fragments and the size heuristic still decides anything left over.
+
+Two honest limitations. The list is finite, so an unusual counter-ion falls through to the size rule and may still be wrong; a production version uses RDKit's own `rdMolStandardize.FragmentRemover`, whose default catalogue holds some sixty entries, and extends it. And the rule fails completely on a genuine co-crystal or a legitimate two-component drug, where no fragment is a counter-ion and the question "which one is the drug?" has no structural answer. Those records need a human, and the right behaviour is to flag them rather than to guess: if more than one fragment survives the salt list and both have more than, say, eight heavy atoms, return the record for review.

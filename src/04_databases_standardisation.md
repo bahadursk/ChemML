@@ -284,7 +284,7 @@ Merging a salt with its free base assumes the counter-ion does not change the me
 
 **★★★ 5.** Build a synthetic dataset of 30 records containing deliberate duplicates with measurement disagreements of 0.1, 0.5 and 2.5 log units. Write a merge function that keeps the median, records the spread, and drops any compound whose spread exceeds a threshold you choose. Plot the number of compounds retained as the threshold varies, and justify where you would set it.
 
-**★★★ 6.** The `LargestFragmentChooser` keeps the biggest fragment by heavy-atom count. Construct a case where this is the wrong answer — a small active molecule with a large counter-ion — and write a chooser that selects by a rule you think is better. Explain what your rule would do to the cases where the simple one is right.
+**★★★ 6.** The `LargestFragmentChooser` keeps the biggest fragment. Find out what "biggest" actually means to it, then construct a case where its answer is wrong — a small active molecule with a large counter-ion — and write a chooser that selects by a rule you think is better. Explain what your rule would do to the cases where the simple one is right.
 
 Worked answers are in [Appendix A1](../appendices/A1_solutions.md).
 
