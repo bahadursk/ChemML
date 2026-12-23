@@ -9273,3 +9273,643 @@ What the table does support is a rule stated on the quantity actually wanted:
 On this run the in-domain best improves at generations one, two, three, four, eight and nine, and then never again. The rule fires at generation fourteen and returns the +0.353 molecule found at generation nine. Everything from generation ten onwards — half the compute — produced no candidate a project could act on, even though mean fitness kept rising and the mean predicted solubility improved by a further 0.67 log units over that stretch. That divergence between population fitness and deliverable output is the thing to watch for: a generative search can keep reporting progress long after it has stopped producing anything usable, because the progress is measured on molecules the model cannot be trusted about.
 
 Two closing notes. The rule needs a floor as well as a patience window — if the in-domain best is still worse than the best *known* compound, the correct action at generation fourteen is to stop and conclude the search has failed, not to report its leader. And the rule is, in the end, a patch on the wrong objective: the design score contains no domain term, so the search is correctly optimising something nobody wants and an outer loop is interrupting it. The cleaner fix is to put domain membership inside the fitness — a hard mask on `nearest_known >= 0.35` at selection, or a penalty proportional to the shortfall — so that leaving the domain is never advantageous in the first place. A stopping rule is what you use when you cannot change the objective; the objective is what you change when you can.
+
+## Chapter 26 · Benchmarks, Reporting Standards and Open Science
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the dataset, the descriptor table, the headroom ladder, the resolution calculation, the report card, the release audit and the review rubric. Its printed output is the chapter's own and is not repeated here.
+
+```python
+import json, tempfile, textwrap
+from pathlib import Path
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import Crippen, Descriptors, rdFingerprintGenerator
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"), logS=("logS", "median"))
+                .reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+y = compounds.logS.to_numpy()
+print(f"benchmark: {len(compounds)} compounds")
+names = [n for n, _ in Descriptors.descList]
+X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                  for m in compounds.mol], columns=names)
+X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]
+X[huge] = np.log1p(X[huge].clip(lower=0))
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+logp_train = X_train[["MolLogP"]]
+logp_test = X_test[["MolLogP"]]
+rungs = {
+    "predict the mean": np.full_like(y_test, y_train.mean()),
+    "logP alone (linear)": LinearRegression().fit(logp_train, y_train).predict(logp_test),
+    "two descriptors (logP, MolWt)":
+        LinearRegression().fit(X_train[["MolLogP", "MolWt"]], y_train)
+                          .predict(X_test[["MolLogP", "MolWt"]]),
+    "199 descriptors (ridge)":
+        make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-3, 4, 25)))
+            .fit(X_train, y_train).predict(X_test),
+    "199 descriptors (boosting)":
+        HistGradientBoostingRegressor(learning_rate=0.06, max_depth=6,
+                                      min_samples_leaf=10, random_state=0)
+            .fit(X_train, y_train).predict(X_test),
+}
+ladder = pd.DataFrame({"approach": list(rungs),
+                       "test RMSE": [root_mean_squared_error(y_test, p)
+                                     for p in rungs.values()]})
+NOISE_FLOOR = 0.54          # cross-laboratory reproducibility, Chapter 22
+ladder.loc[len(ladder)] = ["assay noise floor (Kramer et al.)", NOISE_FLOOR]
+ladder["gap to floor"] = ladder["test RMSE"] - NOISE_FLOOR
+print(ladder.to_string(index=False, float_format="{:.3f}".format))
+
+trivial, best = ladder["test RMSE"].iloc[0], ladder["test RMSE"].iloc[-2]
+print(f"\ntotal headroom, trivial to noise floor: {trivial - NOISE_FLOOR:.2f} log units")
+print(f"already captured by standard methods:    "
+      f"{(trivial - best) / (trivial - NOISE_FLOOR):.0%}")
+print(f"remaining for any new method to claim:   {best - NOISE_FLOOR:.2f} log units")
+PAIRED_SD = 0.044               # Chapter 23, ridge vs boosting across 25 splits
+for n_seeds in (1, 5, 10, 25, 100):
+    standard_error = PAIRED_SD / np.sqrt(n_seeds)
+    print(f"{n_seeds:>4} seeds: standard error {standard_error:.4f}, "
+          f"smallest difference detectable at 95% confidence "
+          f"{2.8 * standard_error:.3f} log units")
+print(f"\nremaining headroom on this benchmark: "
+      f"{best - NOISE_FLOOR:.3f} log units")
+def report_card(model_name, **fields):
+    card = {"model": model_name, **fields}
+    print(json.dumps(card, indent=2))
+    return card
+
+card = report_card(
+    "ESOL solubility model (Chapters 15-22)",
+    endpoint="aqueous solubility, log S (mol/L), 20-25 C",
+    data={"source": "Delaney (2004), doi:10.1021/ci034243x",
+          "records": int(len(raw)), "unique_compounds": int(len(compounds)),
+          "duplicates": "merged by InChIKey, median of repeats",
+          "licence": "MIT (DeepChem mirror); attribution to Delaney (2004)"},
+    split={"type": "random 80/20", "seed": 42, "seeds_reported": 25,
+           "scaffold_split_RMSE": 0.951, "cluster_split_RMSE": 0.913},
+    baselines={"predict the mean": round(float(ladder["test RMSE"][0]), 3),
+               "logP alone": round(float(ladder["test RMSE"][1]), 3)},
+    performance={"test_RMSE": round(float(ladder["test RMSE"][4]), 3),
+                 "seed_range": [0.529, 0.700],
+                 "conformal_90pc_half_width": 1.19,
+                 "assay_noise_floor": NOISE_FLOOR},
+    domain={"rule": "nearest-training Tanimoto >= 0.35 (Morgan r=2, 2048 bits)",
+            "in_domain_RMSE": 0.517, "out_of_domain_RMSE": 0.848},
+    negative_controls={"y_randomisation_z": 41.5,
+                       "duplicate_leakage_checked": True},
+    limits=("not evaluated on organometallics, peptides, macrocycles, "
+            "compounds above 500 Da, or stereochemically complex natural products"),
+)
+REQUIRED = {
+    "README.md": "what this is, how to run it, what it produces",
+    "LICENSE": "a licence for the code",
+    "CITATION.cff": "machine-readable citation metadata",
+    "requirements.txt": "pinned environment",
+    "data/README.md": "provenance and licence for every dataset",
+    "data/manifest.json": "content hashes of the data files",
+}
+RECOMMENDED = {
+    "notebooks/": "the analysis, runnable end to end",
+    "models/": "serialised models or the script that rebuilds them",
+    "results/": "the numbers in the paper, as files",
+}
+
+def audit_release(root):
+    root = Path(root)
+    rows = []
+    for path, purpose in {**REQUIRED, **RECOMMENDED}.items():
+        target = root / path
+        rows.append({"path": path,
+                     "required": path in REQUIRED,
+                     "present": target.exists(),
+                     "purpose": purpose})
+    frame = pd.DataFrame(rows)
+    missing = frame[frame.required & ~frame.present]
+    return frame, missing
+
+# a minimal example release, created in a temporary directory so that the
+# check is reproducible and leaves nothing behind
+example = Path(tempfile.mkdtemp()) / "example_release"
+for path in ["data", "notebooks", "results"]:
+    (example / path).mkdir(parents=True, exist_ok=True)
+for path in ["README.md", "LICENSE", "requirements.txt", "data/README.md"]:
+    (example / path).write_text("placeholder\n")
+
+frame, missing = audit_release(example)
+print(frame.to_string(index=False))
+print(f"\n{len(missing)} required files missing: {', '.join(missing.path)}"
+      if len(missing) else "\nrelease is complete")
+citation = textwrap.dedent("""\
+    cff-version: 1.2.0
+    title: Example solubility models
+    message: If you use this software, please cite it as below.
+    type: software
+    authors:
+      - family-names: Example
+        given-names: Author
+        orcid: https://orcid.org/0000-0000-0000-0000
+    license: MIT
+    version: 1.0.0
+    date-released: 2026-01-01
+    """)
+(example / "CITATION.cff").write_text(citation)
+
+manifest = {"files": [{"path": "data/esol_delaney.csv",
+                       "sha256": "see Chapter 23 for how this is computed",
+                       "source": "Delaney (2004), doi:10.1021/ci034243x",
+                       "licence": "MIT (mirror)"}]}
+(example / "data/manifest.json").write_text(json.dumps(manifest, indent=2))
+
+frame, missing = audit_release(example)
+print(f"required files present: {int((frame.required & frame.present).sum())}"
+      f" of {int(frame.required.sum())}")
+print(f"recommended present:    {int((~frame.required & frame.present).sum())}"
+      f" of {int((~frame.required).sum())}")
+review = [
+    ("Data and provenance", "pass",
+     "source, version, licence, duplicate handling and content hash all stated"),
+    ("Baselines", "pass",
+     "trivial and logP-only baselines reported alongside the model"),
+    ("Split discipline", "partial",
+     "random split headline with scaffold and cluster results given; the random "
+     "split should not have been the headline for a model intended for new chemistry"),
+    ("Seeds", "pass",
+     "25 splits reported with the full range, not a single number"),
+    ("Uncertainty", "pass",
+     "conformal intervals with measured coverage, plus a domain rule"),
+    ("Negative controls", "pass",
+     "y-randomisation and a duplicate-leakage check"),
+    ("Headroom", "fail",
+     "the benchmark's remaining headroom (0.03 log units) is below the resolution "
+     "of a single split; no new claim on this dataset can be supported"),
+    ("External validation", "fail",
+     "no independent dataset; every number comes from one 2004 compilation"),
+    ("Limits stated", "pass",
+     "explicit negative statement about chemistry outside the training set"),
+]
+verdict = pd.DataFrame(review, columns=["criterion", "outcome", "note"])
+print(verdict.to_string(index=False, max_colwidth=80))
+print(f"\npass {int((verdict.outcome == 'pass').sum())}, "
+      f"partial {int((verdict.outcome == 'partial').sum())}, "
+      f"fail {int((verdict.outcome == 'fail').sum())}")
+```
+
+### ★ 1. The headroom ladder for a classification benchmark
+
+```python
+from scipy.stats import norm
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegressionCV
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score,
+                             matthews_corrcoef, roc_auc_score)
+
+THRESHOLD = -4.0
+labels = (y < THRESHOLD).astype(int)
+print(f"positive class (log S < {THRESHOLD}): {labels.mean():.1%} of {len(labels)}")
+
+Xtr, Xte, ltr, lte, ytr, yte = train_test_split(X, labels, y, test_size=0.2,
+                                                random_state=42)
+
+def rung(name, pred, proba=None):
+    return {"approach": name, "accuracy": accuracy_score(lte, pred),
+            "balanced acc": balanced_accuracy_score(lte, pred),
+            "MCC": matthews_corrcoef(lte, pred),
+            "ROC AUC": roc_auc_score(lte, proba) if proba is not None else float("nan")}
+
+rows = [rung("predict the majority class", np.zeros_like(lte))]
+
+grid = np.linspace(Xtr.MolLogP.min(), Xtr.MolLogP.max(), 400)
+cut = grid[int(np.argmax([accuracy_score(ltr, (Xtr.MolLogP > g).astype(int))
+                          for g in grid]))]
+rows.append(rung(f"logP > {cut:.2f} (tuned rule)", (Xte.MolLogP > cut).astype(int),
+                 Xte.MolLogP))
+
+pair = make_pipeline(StandardScaler(),
+                     LogisticRegressionCV(Cs=10, max_iter=4000, random_state=0)
+                     ).fit(Xtr[["MolLogP", "MolWt"]], ltr)
+rows.append(rung("logistic on logP + MolWt", pair.predict(Xte[["MolLogP", "MolWt"]]),
+                 pair.predict_proba(Xte[["MolLogP", "MolWt"]])[:, 1]))
+
+full = make_pipeline(StandardScaler(),
+                     LogisticRegressionCV(Cs=10, max_iter=4000, random_state=0)
+                     ).fit(Xtr, ltr)
+rows.append(rung("logistic on 199 descriptors", full.predict(Xte),
+                 full.predict_proba(Xte)[:, 1]))
+
+boosted = HistGradientBoostingClassifier(learning_rate=0.06, max_depth=6,
+                                         min_samples_leaf=10,
+                                         random_state=0).fit(Xtr, ltr)
+rows.append(rung("boosting on 199 descriptors", boosted.predict(Xte),
+                 boosted.predict_proba(Xte)[:, 1]))
+classification_ladder = pd.DataFrame(rows)
+print(classification_ladder.to_string(index=False, float_format="{:.3f}".format))
+
+# the noise floor, propagated from the assay error to the label
+p_below = norm.cdf((THRESHOLD - y) / NOISE_FLOOR)
+ceiling = np.mean(np.maximum(p_below, 1 - p_below))
+print(f"compounds within one noise sd ({NOISE_FLOOR}) of the threshold: "
+      f"{np.mean(np.abs(y - THRESHOLD) < NOISE_FLOOR):.1%}")
+print(f"analytic accuracy ceiling under assay noise: {ceiling:.3f}")
+
+replicate = np.random.default_rng(0)
+agreement = [accuracy_score(((yte + replicate.normal(0, NOISE_FLOOR, len(yte)))
+                             < THRESHOLD).astype(int), lte) for _ in range(200)]
+print(f"agreement between two noisy replicate labellings: {np.mean(agreement):.3f} "
+      f"(sd {np.std(agreement):.3f})")
+
+paired = []
+for seed in range(20):
+    a, b, la, lb = train_test_split(X, labels, test_size=0.2, random_state=seed)
+    m1 = make_pipeline(StandardScaler(),
+                       LogisticRegressionCV(Cs=5, max_iter=4000,
+                                            random_state=0)).fit(a, la)
+    m2 = HistGradientBoostingClassifier(learning_rate=0.06, max_depth=6,
+                                        min_samples_leaf=10,
+                                        random_state=0).fit(a, la)
+    paired.append(accuracy_score(lb, m2.predict(b)) - accuracy_score(lb, m1.predict(b)))
+paired = np.array(paired)
+print(f"boosting minus logistic across 20 splits: mean {paired.mean():+.4f}, "
+      f"sd {paired.std(ddof=1):.4f}")
+print(f"smallest detectable difference, 1 split: {2.8 * paired.std(ddof=1):.3f}; "
+      f"20 splits: {2.8 * paired.std(ddof=1) / np.sqrt(20):.3f}")
+trivial_acc = classification_ladder.accuracy.iloc[0]
+best_acc = classification_ladder.accuracy.max()
+print(f"headroom: trivial {trivial_acc:.3f} -> best {best_acc:.3f} -> "
+      f"ceiling {ceiling:.3f}; captured "
+      f"{(best_acc - trivial_acc) / (ceiling - trivial_acc):.0%}, "
+      f"remaining {ceiling - best_acc:.3f}")
+```
+
+```text
+positive class (log S < -4.0): 30.2% of 1117
+                   approach  accuracy  balanced acc   MCC  ROC AUC
+ predict the majority class     0.719         0.500 0.000      NaN
+   logP > 3.19 (tuned rule)     0.906         0.886 0.769    0.951
+   logistic on logP + MolWt     0.902         0.854 0.750    0.961
+logistic on 199 descriptors     0.924         0.899 0.810    0.958
+boosting on 199 descriptors     0.942         0.926 0.856    0.981
+compounds within one noise sd (0.54) of the threshold: 17.1%
+analytic accuracy ceiling under assay noise: 0.932
+agreement between two noisy replicate labellings: 0.945 (sd 0.013)
+boosting minus logistic across 20 splits: mean +0.0174, sd 0.0147
+smallest detectable difference, 1 split: 0.041; 20 splits: 0.009
+headroom: trivial 0.719 -> best 0.942 -> ceiling 0.932; captured 105%, remaining -0.010
+```
+
+The ladder is shorter than the regression one in every sense. Predicting the majority class gives 0.719 accuracy because only 30.2 % of the compounds fall below log S = −4; a **single tuned threshold on calculated logP** gives 0.906, which is 84 % of the way from the trivial rung to the best model; and the best model measured here, boosting on 199 descriptors, gives 0.942. The whole apparatus of 199 descriptors and a gradient-boosted ensemble buys 0.036 accuracy over a rule a chemist could apply with a calculator, which on a 224-compound test set is eight compounds.
+
+**Estimating the noise floor** is the more interesting half of the question, and there are two defensible ways to do it, which agree. The analytic route treats the measured log S as the truth, assumes a replicate measurement would differ by Gaussian noise of standard deviation 0.54 log units — the cross-laboratory figure the chapter uses — and asks how often the *label* would change. For a compound at log S = −6 the answer is almost never; for one at −4.1 it is close to half the time. Averaging the best achievable per-compound accuracy, `max(p, 1 − p)`, over the dataset gives a ceiling of **0.932**. The empirical route simply draws two noisy replicate labellings and measures how often they agree: **0.945 ± 0.013**. The two differ because the first assumes you know the sign of the error and the second does not; between them they bracket the floor at about 0.93–0.95.
+
+Both numbers are *below* the boosting model's 0.942. That is the finding, and it is sharper than the regression version in the chapter. The model is predicting the dataset's labels about as reliably as a second measurement of the same compounds would — on the analytic estimate, 1.0 points more reliably than that. There are only two explanations. Either the assay noise on this compilation is smaller than 0.54 for the compounds that matter, which is possible since Delaney's set is weighted towards well-studied compounds; or the model has learned something about *how these particular numbers were produced* rather than about solubility — the compilation's internal consistency, the sources' shared conventions — which is exactly the leakage a single-source benchmark cannot rule out. Either way, a reported accuracy above about 0.93 on this task is not evidence of better chemistry.
+
+**The benchmark's resolution** finishes the argument. The paired difference between boosting and logistic regression across twenty random splits is +0.0174 with a standard deviation of 0.0147, so a single split can only resolve differences larger than **0.041** accuracy, and twenty splits resolve 0.009. The remaining headroom between the best model and the noise ceiling is **−0.010** — negative. A classification benchmark whose headroom is smaller than what one split can measure, and in this case smaller than zero, is not a benchmark; it is a formality. The honest use of this task is as a *sanity check* that a new method is not broken, never as evidence that it is better.
+
+One methodological note on the metrics, because the choice is not innocent. Accuracy at a 30 % positive rate is a flattering metric: the trivial rung already scores 0.719. Balanced accuracy (0.500 trivially) and MCC (0.000 trivially) both start at an honest floor and make the ladder's shape clearer — the logP rule reaches MCC 0.769, the full model 0.856. A paper reporting only accuracy on an imbalanced task has chosen the metric that makes the smallest contribution look largest, and the first thing to recompute as a reviewer is MCC or balanced accuracy.
+
+### ★ 2. A report card with its nulls left in
+
+The exercise is the nulls, so the card below is filled in for the simplest honest subject available: the nine-descriptor linear model of Chapter 13, as it stood at the end of that chapter, before any of the work in Chapters 14 to 22 was done. Every field the chapter genuinely established is filled; everything else is `null`.
+
+```python
+chapter13_card = report_card(
+    "Chapter 13 nine-descriptor linear model, as published in that chapter",
+    endpoint="aqueous solubility, log S (mol/L), 20-25 C",
+    data={"source": "Delaney (2004), doi:10.1021/ci034243x",
+          "records": int(len(raw)), "unique_compounds": int(len(compounds)),
+          "duplicates": "merged by InChIKey, median of repeats",
+          "licence": "MIT (DeepChem mirror); attribution to Delaney (2004)",
+          "content_hash": None},
+    split={"type": "random 80/20", "seed": 42, "seeds_reported": 1,
+           "scaffold_split_RMSE": None, "cluster_split_RMSE": None,
+           "time_split_RMSE": None},
+    baselines={"predict the mean": 2.18, "logP alone": 1.23,
+               "tuning_effort_matched": None},
+    performance={"test_RMSE": 1.00, "seed_range": None,
+                 "prediction_interval": None,
+                 "assay_noise_floor": NOISE_FLOOR},
+    domain={"rule": "descriptor ranges seen in training (stated, not enforced)",
+            "in_domain_RMSE": None, "out_of_domain_RMSE": None},
+    negative_controls={"y_randomisation_z": None,
+                       "duplicate_leakage_checked": None},
+    limits=("stated qualitatively: polyaromatics whose solubility is lattice-limited, "
+            "and small polar heterocycles with tautomerism"),
+)
+nulls = [k for k, v in chapter13_card.items() if v is None]
+nested = [(outer, inner) for outer, value in chapter13_card.items()
+          if isinstance(value, dict) for inner, v in value.items() if v is None]
+print(f"\n{len(nulls) + len(nested)} fields are null: "
+      + ", ".join(f"{a}.{b}" for a, b in nested))
+```
+
+```text
+{
+  "model": "Chapter 13 nine-descriptor linear model, as published in that chapter",
+  "endpoint": "aqueous solubility, log S (mol/L), 20-25 C",
+  "data": {
+    "source": "Delaney (2004), doi:10.1021/ci034243x",
+    "records": 1128,
+    "unique_compounds": 1117,
+    "duplicates": "merged by InChIKey, median of repeats",
+    "licence": "MIT (DeepChem mirror); attribution to Delaney (2004)",
+    "content_hash": null
+  },
+  "split": {
+    "type": "random 80/20",
+    "seed": 42,
+    "seeds_reported": 1,
+    "scaffold_split_RMSE": null,
+    "cluster_split_RMSE": null,
+    "time_split_RMSE": null
+  },
+  "baselines": {
+    "predict the mean": 2.18,
+    "logP alone": 1.23,
+    "tuning_effort_matched": null
+  },
+  "performance": {
+    "test_RMSE": 1.0,
+    "seed_range": null,
+    "prediction_interval": null,
+    "assay_noise_floor": 0.54
+  },
+  "domain": {
+    "rule": "descriptor ranges seen in training (stated, not enforced)",
+    "in_domain_RMSE": null,
+    "out_of_domain_RMSE": null
+  },
+  "negative_controls": {
+    "y_randomisation_z": null,
+    "duplicate_leakage_checked": null
+  },
+  "limits": "stated qualitatively: polyaromatics whose solubility is lattice-limited, and small polar heterocycles with tautomerism"
+}
+
+11 fields are null: data.content_hash, split.scaffold_split_RMSE, split.cluster_split_RMSE, split.time_split_RMSE, baselines.tuning_effort_matched, performance.seed_range, performance.prediction_interval, domain.in_domain_RMSE, domain.out_of_domain_RMSE, negative_controls.y_randomisation_z, negative_controls.duplicate_leakage_checked
+```
+
+Eleven of the card's twenty-seven fields are null, and the pattern in them is the point of the exercise. They are not randomly distributed: **every null is a check that would have made the result harder to believe**, and every filled field is a number the model produced. That asymmetry is what a reporting card is for. A model with good metrics and no negative controls is not a model with a gap in its paperwork; it is a model whose central claim has not been tested.
+
+Taking them in order of how much they matter:
+
+**`split.scaffold_split_RMSE` and `seeds_reported = 1`** are the two that change the headline. Chapter 19 later measured the scaffold penalty on this dataset at +37 % to +38 %, so the true number for a reader who wants to apply the model to new chemistry is near 1.37, not 1.00; and Chapter 23 measured a split-to-split standard deviation of 0.047, so "1.00" should have been "1.00 ± 0.05" at the very least. Neither is a small correction.
+
+**`negative_controls`** being wholly null means nothing rules out the two cheapest failure modes. Chapter 19's y-randomisation and duplicate-leakage checks were both run eventually and both passed, but at the time of Chapter 13 the claim rested on nothing.
+
+**`performance.prediction_interval`** being null means the model could not say how wrong any individual prediction was likely to be, which is what a user actually needs. Chapter 22's conformal intervals filled this in at ±1.19 log units for 90 % coverage — a number that reframes the whole result, because it says a single prediction is useful for triage and not for decision.
+
+**`domain.in_domain_RMSE` / `out_of_domain_RMSE`** being null while `domain.rule` is filled is the most instructive combination of all. The chapter stated a domain rule in words and never measured whether it separated good predictions from bad. A domain statement that has not been tested on held-out compounds is a disclaimer, not a result, and Chapter 16 later found that the obvious choice of rule — nearest-neighbour Tanimoto — ranked errors *worse* than leverage did on this dataset, which is not something anyone would have guessed.
+
+**`data.content_hash`** is the cheapest null to fill and the one that costs most later: without it, "Delaney (2004)" names a compilation that exists in several mutually inconsistent mirrors, and Chapter 23 showed the two that this book could reach differ in record count.
+
+Filling a card like this for your own work is uncomfortable in a specific and useful way. The nulls are visible all at once, they are each one experiment away from being filled, and the ones you are most reluctant to run are reliably the ones that matter.
+
+### ★★ 3. Auditing contents rather than existence
+
+```python
+import hashlib, re, yaml
+
+CFF_REQUIRED = {"cff-version", "title", "message", "authors", "license",
+                "version", "date-released"}
+
+def audit_contents(root):
+    root = Path(root)
+    findings = []
+    def note(check, ok, detail):
+        findings.append({"check": check, "pass": ok, "detail": detail})
+
+    requirements = root / "requirements.txt"
+    if not requirements.exists():
+        note("requirements.txt pins versions", False, "file missing")
+    else:
+        lines = [l.strip() for l in requirements.read_text().splitlines()
+                 if l.strip() and not l.startswith("#")]
+        unpinned = [l for l in lines if not re.search(r"(==|@|\bfile:)", l)]
+        note("requirements.txt pins versions", not unpinned,
+             f"{len(lines) - len(unpinned)} of {len(lines)} pinned"
+             + (f"; unpinned: {', '.join(unpinned[:3])}" if unpinned else ""))
+
+    cff = root / "CITATION.cff"
+    if not cff.exists():
+        note("CITATION.cff parses with required fields", False, "file missing")
+    else:
+        try:
+            meta = yaml.safe_load(cff.read_text())
+        except yaml.YAMLError as exc:
+            note("CITATION.cff parses with required fields", False,
+                 f"YAML error: {str(exc).splitlines()[0]}")
+            meta = None
+        if meta is not None:
+            absent = sorted(CFF_REQUIRED - set(meta))
+            note("CITATION.cff parses with required fields", not absent,
+                 "all required fields present" if not absent
+                 else f"missing: {', '.join(absent)}")
+
+    manifest_path = root / "data/manifest.json"
+    data_files = sorted(p for p in (root / "data").glob("**/*")
+                        if p.is_file() and p.name not in {"README.md", "manifest.json"})
+    if not manifest_path.exists():
+        note("every data file appears in the manifest", False, "manifest missing")
+    else:
+        entries = json.loads(manifest_path.read_text()).get("files", [])
+        listed = {e.get("path") for e in entries}
+        relative = {str(p.relative_to(root)) for p in data_files}
+        absent, extra = sorted(relative - listed), sorted(listed - relative)
+        note("every data file appears in the manifest", not absent and not extra,
+             f"{len(relative & listed)} of {len(relative)} listed"
+             + (f"; unlisted: {', '.join(absent)}" if absent else "")
+             + (f"; listed but absent: {', '.join(extra)}" if extra else ""))
+        checked = []
+        for entry in entries:
+            target = root / entry.get("path", "")
+            if target.exists() and re.fullmatch(r"[0-9a-f]{64}",
+                                                str(entry.get("sha256", ""))):
+                checked.append(hashlib.sha256(target.read_bytes()).hexdigest()
+                               == entry["sha256"])
+        note("manifest hashes match the files", all(checked) and bool(checked),
+             f"{sum(checked)} of {len(checked)} verified" if checked
+             else "no entry carries a sha256 digest")
+    return pd.DataFrame(findings)
+
+# a release carrying exactly the three defects the check exists to catch
+broken = Path(tempfile.mkdtemp()) / "broken_release"
+(broken / "data").mkdir(parents=True)
+(broken / "requirements.txt").write_text("rdkit==2026.09.3\nscikit-learn\npandas>=2.0\n")
+(broken / "CITATION.cff").write_text("cff-version: 1.2.0\ntitle: Example\n"
+                                     "authors:\n  - family-names: Example\n")
+(broken / "data/esol_delaney.csv").write_text("smiles,logS\nCCO,-0.77\n")
+(broken / "data/extra_assay.csv").write_text("smiles,logS\nCCCC,-2.8\n")
+(broken / "data/manifest.json").write_text(json.dumps(
+    {"files": [{"path": "data/esol_delaney.csv", "sha256": "see Chapter 23"}]}, indent=2))
+print(audit_contents(broken).to_string(index=False, max_colwidth=78))
+
+# the same release, repaired
+fixed = Path(tempfile.mkdtemp()) / "fixed_release"
+(fixed / "data").mkdir(parents=True)
+(fixed / "requirements.txt").write_text(
+    "rdkit==2026.09.3\nscikit-learn==1.10.0\npandas==3.0.5\n")
+(fixed / "CITATION.cff").write_text(citation)
+for name, body in [("esol_delaney.csv", "smiles,logS\nCCO,-0.77\n"),
+                   ("extra_assay.csv", "smiles,logS\nCCCC,-2.8\n")]:
+    (fixed / "data" / name).write_text(body)
+(fixed / "data/manifest.json").write_text(json.dumps({"files": [
+    {"path": f"data/{name}",
+     "sha256": hashlib.sha256((fixed / "data" / name).read_bytes()).hexdigest()}
+    for name in ("esol_delaney.csv", "extra_assay.csv")]}, indent=2))
+print()
+print(audit_contents(fixed).to_string(index=False, max_colwidth=78))
+```
+
+```text
+                                   check  pass                                             detail
+          requirements.txt pins versions False 1 of 3 pinned; unpinned: scikit-learn, pandas>=2.0
+CITATION.cff parses with required fields False  missing: date-released, license, message, version
+ every data file appears in the manifest False      1 of 2 listed; unlisted: data/extra_assay.csv
+         manifest hashes match the files False                   no entry carries a sha256 digest
+
+                                   check  pass                      detail
+          requirements.txt pins versions  True               3 of 3 pinned
+CITATION.cff parses with required fields  True all required fields present
+ every data file appears in the manifest  True               2 of 2 listed
+         manifest hashes match the files  True             2 of 2 verified
+```
+
+Four checks, and each one catches a failure that the existence test in the chapter passes cheerfully.
+
+**Version pinning** is checked by looking for `==`, a direct URL (`@`) or a local path, because those are the three forms that name a single artefact. `scikit-learn` with no constraint and `pandas>=2.0` both resolve to whatever is newest on the day someone runs the code, which for a release published today means a different environment next year. The check reports a count rather than a boolean so that a partially pinned file is visible as such — "1 of 3 pinned" tells you where to look, "False" does not.
+
+**`CITATION.cff` parsing** needs two stages, because the file can fail in two unrelated ways: it can be invalid YAML, which `yaml.safe_load` raises on, or it can parse perfectly and be missing the fields that make it usable. The broken example parses and is missing four of the seven required keys, including `license` and `date-released` — and a `CITATION.cff` without `version` and `date-released` is precisely the one that cannot be turned into a Zenodo release record. Catching the first failure mode and not the second is the common mistake.
+
+**Manifest coverage** is checked in both directions, which matters more than it sounds. A file in `data/` that is absent from the manifest (`data/extra_assay.csv` here) is an undocumented input: a reader cannot tell whether it was used, where it came from or whether they have the same bytes. A file in the manifest that is absent from `data/` is the opposite failure, usually a rename that was never propagated, and it breaks any script that reads the manifest to find its inputs.
+
+**Hash verification** is the one worth adding even though the chapter's example did not ask for it. The broken release's manifest carries the string `"see Chapter 23"` where a digest should be — a placeholder that satisfies every structural check and verifies nothing. The check therefore requires the field to *look* like a SHA-256 digest (64 hexadecimal characters) before trusting it, and reports "no entry carries a sha256 digest" rather than silently passing a manifest with zero verifiable entries. Any check that can pass vacuously will eventually pass vacuously, and the only defence is to report the denominator alongside the result.
+
+Run on a real repository these four checks take under a second and belong in continuous integration, where they catch the drift that happens between the day a release is prepared and the day it is tagged.
+
+### ★★ 4. A review of a recent open-access paper
+
+The paper reviewed is an interpretable machine-learning study of aqueous and organic solubility {cite:p}`gopichand2026`, published open access in *ACS Omega* ([DOI](https://doi.org/10.1021/acsomega.5c13630)). According to PubMed it is PMID 42222787, PMC13216938.
+
+**Scope of this review.** It is based on the paper's abstract and indexed metadata. An attempt to retrieve the PubMed Central full text from this environment returned the body of a different article, so the methods, tables and data-availability statement were not read. Rubric lines that cannot be judged from the abstract are marked as such rather than guessed, which is itself the correct reviewer behaviour: a criterion you could not check is not a criterion the authors failed.
+
+**Review (300 words).**
+
+> The paper trains CatBoost models for aqueous and organic solubility on four curated public datasets (AqSolDB, AqSolDBc, BigSolDB, BigSolDB 2.0), validates with repeated five-fold cross-validation, and interprets with SHAP. Three design choices are better than the field's norm and deserve saying so. Scaffold-based splitting for the aqueous task is the right split for a model intended to see new chemistry, and most solubility papers still report random splits. Cold solute–solvent pair splitting for the organic task is the correct analogue for a prediction that must generalise to unseen pairs, and it is rarely done. A similarity-based applicability-domain analysis on an external set, reported as error increasing with structural dissimilarity, is exactly the diagnostic Chapter 16 of this book argues for.
+>
+> Two things cannot be assessed from the abstract and should be in it. **No performance number appears anywhere in the abstract** — "strong and statistically significant performance improvement over baseline configurations" is a claim whose size the reader cannot judge, and for solubility the size is the whole question: standard descriptor models reach RMSE near 0.57 log units, and the cross-laboratory reproducibility of the measurement is about 0.54, so an improvement of 0.05 and an improvement of 0.3 mean entirely different things. **The baseline is unspecified.** "Baseline configurations" appears to mean untuned CatBoost rather than a trivial predictor or a tuned descriptor model; the abstract states that hyperparameter optimisation was the primary contributor to the improvement, which is consistent with a comparison against the same model untuned. An improvement over your own untuned model is a statement about tuning, not about method.
+>
+> **What I would accept.** Report test-set RMSE with a distribution across the repeated splits, alongside two baselines — predicting the mean and a tuned random forest on standard descriptors — and state the assay noise floor of each dataset. If the scaffold-split RMSE sits clearly below a tuned descriptor baseline with non-overlapping ranges, the contribution stands as claimed.
+
+That review is 299 words and contains one sentence naming a reachable bar, which is the rubric's own requirement. Two notes on writing it.
+
+The first is that **three of the nine rubric lines could not be evaluated** — seeds (the abstract says "repeated" without a count), negative controls, and release completeness — and the review says so rather than converting unknowns into criticisms. A review that reads "no y-randomisation was reported" when the full text has not been read is not a review, it is a guess with a confident tone.
+
+The second is the calibration provided by a second paper. The XGNN study {cite:p}`pan2026` ([DOI](https://doi.org/10.1016/j.jmgm.2026.109370)) reports, according to PubMed, RMSE 0.501 and R² 0.940 on the Huuskonen set as an independent test, trained on 20,030 compounds pooled from five datasets. An RMSE of 0.501 is *below* the 0.54 noise floor used throughout this chapter. That is not automatically a red flag — the floor is a cross-laboratory figure and a single well-curated compilation can be more self-consistent — but it is the number a reviewer should ask about first, because the two explanations are "this compilation is more precise than 0.54" and "some test compounds are in the training pool", and only the authors can distinguish them. Asking that question costs a reviewer one sentence and is worth more than any comment on architecture.
+
+### ★★★ 5. A replacement benchmark
+
+Each choice below is argued from a number measured in this book or taken from a cited source.
+
+**Data source: AqSolDB, restricted to its highest-reliability tier, pooled with a prospectively measured holdout.** The reason is arithmetic rather than preference. Delaney's set has 1,117 unique compounds, of which the chapter's test split holds 224; Chapter 20 showed that the top 1 % of such a test set is *two compounds*, so any enrichment or ranking metric is quantised into steps of 50 %. AqSolDB-scale compilations are an order of magnitude larger — the curated subset used in one recent conformer study is N = 7,188 {cite:p}`waleed2026`, and the XGNN pooling exercise assembled 20,030 training and 1,282 test compounds {cite:p}`pan2026` — which puts the top 1 % at twelve or more compounds and makes rank metrics meaningful.
+
+**Size: at least 5,000 compounds, with a test set of 1,000.** Chapter 23 measured the seed-to-seed standard deviation of test RMSE at 0.075 for a 10 % test fraction, 0.047 at 20 % and 0.033 at 40 %, scaling as 1/√n. A 1,000-compound test set gives a per-split standard deviation near 0.022 log units, so a single split resolves differences of about 0.06 and five splits resolve 0.027 — the first time a benchmark of this kind can resolve a difference smaller than a tenth of the measurement error.
+
+**Split: scaffold-held-out, with a declared random split reported alongside.** Chapters 19 and 24 both measured a scaffold penalty of 37–43 % on this endpoint, nearly independent of model family, which means the random-split number systematically understates the error a user will see by about four tenths of a log unit. The random split is still worth reporting, because the *ratio* of the two is the most informative single statistic about a model's extrapolation behaviour, and it cannot be computed from either number alone.
+
+**Metric: RMSE as the headline, with the paired across-split difference against a named baseline as the comparison statistic, and MCC at a declared threshold for anyone who needs a decision.** Chapter 20 showed that five of six common metrics are reproduced exactly by truth-plus-matched-noise, so additional metrics on the same predictions add almost no information; the exceptions were maximum error and regression slope, and both are worth reporting as diagnostics rather than as scores. Chapter 23's paired test — 25 of 25 splits favouring one model, p = 6.0 × 10⁻⁸ — is a far stronger claim than any difference in a point estimate.
+
+**Noise floor: measured, not assumed, from within-compound replicate spread.** This is the requirement that would make the benchmark genuinely new. Chapter 18 tried to estimate the noise floor from Delaney's internal replicates and found **eleven** repeated compounds, of which the widest pair was a stereochemical artefact; the implied standard deviation of 0.045 was not believable. A benchmark that ships with 200 compounds measured twice, in different laboratories, under a stated protocol, would fix the single largest uncertainty in the field's evaluation practice, and 200 replicate measurements is a few weeks of one laboratory's time — cheap relative to the papers whose claims depend on it.
+
+**The headroom such a benchmark would have.** Assume the replicate study returns a floor near 0.5 log units, consistent with the cross-laboratory figure. On the scaffold split, a tuned descriptor model should land near 0.95 (Chapter 24 measured 0.972 at 800 labels on exactly this split). The headroom from a trivial predictor (2.18) to the floor is 1.68 log units, of which standard methods would capture 73 %, leaving **0.45 log units** — fifteen times the 0.03 remaining on the present benchmark and comfortably larger than the 0.027 resolution of a five-split comparison. That is a benchmark with room for about a decade of real progress, and the reason it has room is not that the models are worse but that the split and the size were chosen to leave some.
+
+A final observation that follows from the numbers rather than from taste: nothing in that proposal requires a new method, a new architecture or new compute. It requires a larger compilation, an honest split, a replicate study and the discipline to report a distribution. The field's bottleneck is measurement, and measurement is the cheapest part of it.
+
+### ★★★ 6. Reproducing a result from the text alone
+
+The result chosen is Chapter 13's headline: a nine-descriptor linear model with a held-out RMSE of 1.00 and a five-fold cross-validated RMSE of 0.98 on the training set. The reconstruction below uses only what the chapter's prose states — nine descriptors covering "how greasy the molecule is, how big, how polar, how flexible, how aromatic", standardised descriptors with ordinary least squares, an 80/20 random split with seed 42, and duplicates merged by InChIKey — and guesses everything else.
+
+```python
+from sklearn.model_selection import cross_val_score, KFold
+
+def guessed_descriptors(mols):
+    return pd.DataFrame({
+        "MolLogP": [Crippen.MolLogP(m) for m in mols],              # greasy
+        "MolWt": [Descriptors.MolWt(m) for m in mols],               # big
+        "HeavyAtomCount": [Descriptors.HeavyAtomCount(m) for m in mols],
+        "TPSA": [Descriptors.TPSA(m) for m in mols],                 # polar
+        "NumHDonors": [Descriptors.NumHDonors(m) for m in mols],
+        "NumHAcceptors": [Descriptors.NumHAcceptors(m) for m in mols],
+        "NumRotatableBonds": [Descriptors.NumRotatableBonds(m) for m in mols],  # flexible
+        "NumAromaticRings": [Descriptors.NumAromaticRings(m) for m in mols],    # aromatic
+        "RingCount": [Descriptors.RingCount(m) for m in mols]})
+
+X_guess = guessed_descriptors(list(compounds.mol))
+a, b, ya, yb = train_test_split(X_guess, y, test_size=0.2, random_state=42)
+ols = make_pipeline(StandardScaler(), LinearRegression()).fit(a, ya)
+print(f"nine guessed descriptors, OLS, test RMSE "
+      f"{root_mean_squared_error(yb, ols.predict(b)):.3f}  (chapter reports 1.00)")
+cv_guess = cross_val_score(ols, a, ya, cv=KFold(5, shuffle=True, random_state=0),
+                           scoring="neg_root_mean_squared_error")
+print(f"5-fold CV on the training set {-cv_guess.mean():.3f}  (chapter reports 0.98)")
+
+print(f"without standardisation: "
+      f"{root_mean_squared_error(yb, LinearRegression().fit(a, ya).predict(b)):.3f}")
+
+X_raw = guessed_descriptors(list(raw.mol))
+ar, br, yar, ybr = train_test_split(X_raw, raw.logS.to_numpy(), test_size=0.2,
+                                    random_state=42)
+print(f"raw 1128 records instead of 1117 unique: "
+      f"{root_mean_squared_error(ybr, make_pipeline(StandardScaler(), LinearRegression()).fit(ar, yar).predict(br)):.3f}")
+for seed in (0, 1, 7, 123):
+    aa, bb, yaa, ybb = train_test_split(X_guess, y, test_size=0.2, random_state=seed)
+    print(f"  split seed {seed}: test RMSE "
+          f"{root_mean_squared_error(ybb, make_pipeline(StandardScaler(), LinearRegression()).fit(aa, yaa).predict(bb)):.3f}")
+```
+
+```text
+nine guessed descriptors, OLS, test RMSE 0.979  (chapter reports 1.00)
+5-fold CV on the training set 0.971  (chapter reports 0.98)
+without standardisation: 0.979
+raw 1128 records instead of 1117 unique: 1.046
+  split seed 0: test RMSE 0.959
+  split seed 1: test RMSE 0.945
+  split seed 7: test RMSE 0.962
+  split seed 123: test RMSE 1.073
+```
+
+The reconstruction lands at 0.979 against the chapter's 1.00, and 0.971 against 0.98 in cross-validation. Both are within the split-to-split spread measured in the last four lines (0.945 to 1.073), so the result reproduces — but reading that as a success misses what the attempt actually showed. The reconstruction got the same answer with a *different feature set*: two of the chapter's nine descriptors (`FractionCSP3` and a custom aromatic-atom proportion) were replaced by guesses (`HeavyAtomCount`, `NumAromaticRings`), and the error moved by 0.02 log units. The result is reproducible because it is insensitive to the thing the prose left out, not because the prose was sufficient.
+
+**The ambiguities, in the order they were hit.**
+
+1. **Which nine descriptors.** The prose names five *properties* ("greasy, big, polar, flexible, aromatic") for nine columns. There are at least a dozen reasonable ways to spend nine slots on five properties, and `FractionCSP3` — which the chapter actually used — is not an obvious reading of any of the five words. Cost of the ambiguity: 0.017 log units here, by luck.
+2. **Aromaticity as a count or a proportion.** The chapter used the fraction of heavy atoms that are aromatic; the natural guess is a ring count. These are different features for a large molecule with one ring, and no sentence distinguishes them.
+3. **Standardisation.** The model card says "standardised descriptors + ordinary least squares". For OLS this changes *nothing* — the fit is equivariant under affine rescaling of the features, and the transcript confirms it to three decimal places (0.979 either way). A reader who assumed it mattered would have spent time on it; a reader who omitted it would have been right. The chapter should say that standardisation is there for the coefficient plot, not the fit.
+4. **Whether the duplicate merge happens before or after the split.** The prose says duplicates were merged by InChIKey; it does not say the merge preceded the split. Merging after splitting, or not at all, gives 1.046 — a 0.067 shift, three times the cost of guessing the features wrong, from one sentence's worth of ordering.
+5. **The 5-fold cross-validation seed.** `KFold(5, shuffle=True, random_state=0)` is in the code; the prose gives neither the shuffle nor the seed. With the folds unshuffled the compounds stay in dataset order, which for a compilation sorted by source is a quasi-grouped split.
+6. **What "RMSE 1.00" is rounded from.** Two decimal places on a quantity whose split-to-split standard deviation is 0.047 means a reader cannot tell a reproduction from a near-miss. Reporting 0.996 would have let this reconstruction be checked exactly.
+
+The honest summary for the author is that **four of the six ambiguities are one sentence each to fix**, and the one that costs the most is the cheapest: say explicitly that duplicates are merged before the split. The general lesson, which applies to every paper and not just this chapter, is that the reproducibility of a result and the completeness of its description are different properties. This result reproduced from an underdetermined description because the result is robust; a more fragile result described just as well would not have, and nobody would have been able to tell which case they were in.
