@@ -399,3 +399,277 @@ Two more merged pairs: 4-hydroxypyrimidine with 4-pyrimidone, and the two tautom
 The rule is visible in the `/h` layer. Every merged pair has a **mobile-hydrogen group** written in parentheses — `(H,6,7)`, `(H,5,6,7)`, `(H,4,5)`, `(H2,3,4)` — which says "one (or two) hydrogens are shared among these heteroatoms, and InChI will not commit to which". Standard InChI builds such a group when a hydrogen can move between **nitrogen, oxygen or sulfur** across a conjugated path. The acetylacetone and phenol pairs have no parenthesised group, because the hydrogen that moves in a keto–enol shift starts on **carbon**, and carbon-bound hydrogens are not treated as mobile.
 
 The practical consequence, worth stating explicitly: InChI silently fixes your amide, pyridone, imidazole and amidine tautomer problems, and silently does nothing at all about your keto–enol ones. Those you handle yourself, with the standardiser of Chapter 4.
+
+## Chapter 3 · File Formats and Round Trips
+
+**Setup.**
+
+```python
+import tempfile
+from pathlib import Path
+from rdkit import Chem, RDLogger
+from rdkit.Chem import AllChem, Descriptors
+import gzip
+import numpy as np
+import pandas as pd
+
+RDLogger.DisableLog("rdApp.*")
+workdir = Path(tempfile.mkdtemp())
+```
+
+**★ 1. Parsing a molblock by hand.**
+
+```python
+caffeine = Chem.MolFromSmiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C")
+block = Chem.MolToMolBlock(caffeine)
+lines = block.split("\n")
+
+counts = lines[3]
+n_atoms, n_bonds = int(counts[0:3]), int(counts[3:6])
+print(f"counts line: {counts!r}")
+print(f"-> {n_atoms} atoms, {n_bonds} bonds; GetNumAtoms() = {caffeine.GetNumAtoms()}")
+
+atoms = pd.DataFrame(
+    [{"x": float(l[0:10]), "y": float(l[10:20]), "z": float(l[20:30]),
+      "symbol": l[31:34].strip()} for l in lines[4:4 + n_atoms]])
+bonds = pd.DataFrame(
+    [{"a1": int(l[0:3]), "a2": int(l[3:6]), "order": int(l[6:9])}
+     for l in lines[4 + n_atoms:4 + n_atoms + n_bonds]])
+print(atoms.symbol.value_counts().to_dict())
+print(bonds.order.value_counts().to_dict())
+print(f"with explicit hydrogens: {Chem.AddHs(caffeine).GetNumAtoms()} atoms")
+```
+
+```
+counts line: ' 14 15  0  0  0  0  0  0  0  0999 V2000'
+-> 14 atoms, 15 bonds; GetNumAtoms() = 14
+{'C': 8, 'N': 4, 'O': 2}
+{1: 11, 2: 4}
+with explicit hydrogens: 24 atoms
+```
+
+The counts line is fixed-width: three characters for atoms, three for bonds, and the rest reserved. Fourteen atoms and `GetNumAtoms()` of 14 agree, because RDKit's default molecule carries hydrogens implicitly — they are a property of each heavy atom, not entries in the table.
+
+Call `Chem.AddHs` first and the molecule has 24 atoms; write *that* to a molblock and the counts line says 24, with 25 bonds. Neither number is wrong. They answer different questions, and the asymmetry is the single most common source of confusion when comparing an atom count from a file against one from a toolkit. Note also that the bond block is Kekulé — eleven single bonds and four double, two of which are the exocyclic carbonyls — because V2000 has no way to say "aromatic" that every program agrees on.
+
+**★ 2. Coordinates survive MOL, not SMILES.**
+
+```python
+ibuprofen = Chem.AddHs(Chem.MolFromSmiles("CC(C)Cc1ccc(cc1)C(C)C(=O)O"))
+params = AllChem.ETKDGv3()
+params.randomSeed = 0xf00d
+AllChem.EmbedMolecule(ibuprofen, params)
+AllChem.MMFFOptimizeMolecule(ibuprofen)
+
+path = workdir / "ibuprofen.mol"
+Chem.MolToMolFile(ibuprofen, str(path))
+reloaded = Chem.MolFromMolFile(str(path), removeHs=False)
+
+before = ibuprofen.GetConformer().GetPositions()
+after = reloaded.GetConformer().GetPositions()
+print(f"largest coordinate difference after the MOL round trip: "
+      f"{np.abs(before - after).max():.2e} Angstrom")
+
+via_smiles = Chem.MolFromSmiles(Chem.MolToSmiles(ibuprofen))
+print(f"conformers after the SMILES round trip: {via_smiles.GetNumConformers()}")
+```
+
+```
+largest coordinate difference after the MOL round trip: 4.98e-05 Angstrom
+conformers after the SMILES round trip: 0
+```
+
+The MOL round trip loses five hundredths of a milliangstrom, which is the file format writing coordinates to four decimal places and nothing more. The SMILES round trip loses everything: the reloaded molecule has zero conformers, because SMILES is a connectivity language and has no slot for a coordinate.
+
+This is the whole argument for keeping an SDF rather than a SMILES column once 3D work has started. Regenerating the conformer is not a recovery — it produces *a* conformer, not the one you had, and if the first was docked, minimised or experimentally derived, that information is gone.
+
+**★★ 3. An SDF with typed properties.**
+
+```python
+library = {"aspirin": "CC(=O)Oc1ccccc1C(=O)O", "caffeine": "Cn1cnc2c1c(=O)n(C)c(=O)n2C",
+           "paracetamol": "CC(=O)Nc1ccc(O)cc1", "ibuprofen": "CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+           "nicotine": "CN1CCC[C@H]1c1cccnc1", "vanillin": "COc1cc(C=O)ccc1O",
+           "phenol": "Oc1ccccc1", "toluene": "Cc1ccccc1",
+           "benzoic acid": "OC(=O)c1ccccc1", "glycerol": "OCC(O)CO"}
+sdf_path = workdir / "library.sdf"
+writer = Chem.SDWriter(str(sdf_path))
+for name, smiles in library.items():
+    mol = Chem.MolFromSmiles(smiles)
+    mol.SetProp("_Name", name)
+    mol.SetProp("mol_weight", f"{Descriptors.MolWt(mol):.2f}")
+    mol.SetProp("source", "textbook example")
+    writer.write(mol)
+writer.close()
+
+# what the file actually holds: every SDF data field is text
+raw = [{"name": m.GetProp("_Name"),
+        **m.GetPropsAsDict(includePrivate=False, autoConvertStrings=False)}
+       for m in Chem.SDMolSupplier(str(sdf_path))]
+as_text = pd.DataFrame(raw)
+print("dtypes as stored:", as_text.dtypes.to_dict())
+print("sorted as text:   ", as_text.sort_values("mol_weight").name.tolist())
+
+as_text["mol_weight"] = pd.to_numeric(as_text["mol_weight"], errors="coerce")
+print("sorted as number: ", as_text.sort_values("mol_weight").name.tolist())
+
+# what RDKit gives you by default
+coerced = pd.DataFrame([{"name": m.GetProp("_Name"),
+                         **m.GetPropsAsDict(includePrivate=False)}
+                        for m in Chem.SDMolSupplier(str(sdf_path))])
+print("dtypes by default:", coerced.dtypes.to_dict())
+```
+
+```
+dtypes as stored: {'name': string, 'mol_weight': string, 'source': string}
+sorted as text:    ['benzoic acid', 'paracetamol', 'vanillin', 'nicotine', 'aspirin',
+                    'caffeine', 'ibuprofen', 'glycerol', 'toluene', 'phenol']
+sorted as number:  ['glycerol', 'toluene', 'phenol', 'benzoic acid', 'paracetamol',
+                    'vanillin', 'nicotine', 'aspirin', 'caffeine', 'ibuprofen']
+dtypes by default: {'name': string, 'mol_weight': float64, 'source': string}
+```
+
+An SDF data field is text, always — the format has no type system. Read it that way and sorting goes lexicographically: glycerol at 92.09 ends up near the *end* of the list and benzoic acid at 122.12 at the start, because `'1'` precedes `'9'`. The order is wrong and no error warns you.
+
+Modern RDKit protects you from this by default: `GetPropsAsDict` has `autoConvertStrings=True`, sees that every `mol_weight` value parses as a number, and hands back `float64`. That is a convenience, not a guarantee, and it is worth knowing precisely when it fails. A single censored value such as `">500"` or an empty field makes the conversion inconsistent across records, and the column silently becomes a mixture of floats and strings.
+
+The habit that survives both cases: convert every numeric column explicitly with `pd.to_numeric(..., errors="coerce")`, then count the NaNs it produced. If that count is not zero, the file is telling you something about its contents that the dtype hid.
+
+**★★ 4. A streaming loader for a gzipped SDF.**
+
+```python
+gz_path = workdir / "library.sdf.gz"
+with gzip.open(gz_path, "wt") as handle:
+    writer = Chem.SDWriter(handle)
+    for index, (name, smiles) in enumerate(library.items()):
+        mol = Chem.MolFromSmiles(smiles)
+        mol.SetProp("_Name", name)
+        mol.SetProp("mol_weight", f"{Descriptors.MolWt(mol):.2f}")
+        if index != 3:                       # one record deliberately missing a field
+            mol.SetProp("assay", "A" if index % 2 else "B")
+        writer.write(mol)
+    writer.close()
+
+def load_sdf_gz(path, numeric=()):
+    """Stream a gzipped SDF, keep records that parse, union all property names."""
+    rows, skipped = [], 0
+    with gzip.open(path, "rb") as handle:
+        for mol in Chem.ForwardSDMolSupplier(handle):
+            if mol is None:
+                skipped += 1
+                continue
+            rows.append({"name": mol.GetProp("_Name"),
+                         "smiles": Chem.MolToSmiles(mol),
+                         **mol.GetPropsAsDict(includePrivate=False)})
+    frame = pd.DataFrame(rows)                   # pandas unions the keys for us
+    for column in numeric:
+        if column in frame:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame.attrs["skipped"] = skipped
+    return frame
+
+loaded = load_sdf_gz(gz_path, numeric=["mol_weight"])
+print(f"{len(loaded)} records, {loaded.attrs['skipped']} unparseable")
+print(f"columns: {list(loaded.columns)}")
+print(loaded[["name", "mol_weight", "assay"]].to_string(index=False))
+print(f"missing assay values: {loaded.assay.isna().sum()}")
+```
+
+`ForwardSDMolSupplier` is the important choice: it takes a file handle and yields one record at a time, so the same function works on a four-gigabyte file as on this one. `SDMolSupplier` wants a path and builds an index of the whole file first.
+
+Building the DataFrame from a list of dictionaries gets the missing-value handling for free — pandas takes the union of all keys and fills the gaps with `NaN`. Doing it by hand, with a fixed column list taken from the first record, is how loaders silently drop properties that only appear later in a file.
+
+**★★★ 5. Wedges and kekulisation on the way out.**
+
+```python
+chiral = Chem.MolFromSmiles("C[C@H](N)c1ccccc1")        # 1-phenylethylamine
+normal = Chem.MolToMolBlock(chiral)
+unkekulised = Chem.MolToMolBlock(chiral, kekulize=False)
+
+def zero_the_wedges(block):
+    lines = block.split("\n")
+    n_atoms, n_bonds = int(lines[3][0:3]), int(lines[3][3:6])
+    for i in range(4 + n_atoms, 4 + n_atoms + n_bonds):
+        lines[i] = lines[i][:9] + "  0" + lines[i][12:]
+    return "\n".join(lines)
+
+for label, block in [("normal", normal), ("wedges zeroed", zero_the_wedges(normal)),
+                     ("kekulize=False", unkekulised)]:
+    back = Chem.MolFromMolBlock(block)
+    aromatic = any(a.GetIsAromatic() for a in back.GetAtoms())
+    print(f"{label:<16} {Chem.MolToSmiles(back):<28} aromatic ring perceived: {aromatic}")
+```
+
+```
+normal           C[C@H](N)c1ccccc1            aromatic ring perceived: True
+wedges zeroed    CC(N)c1ccccc1                aromatic ring perceived: True
+kekulize=False   C[C@H](N)c1ccccc1            aromatic ring perceived: True
+```
+
+Three results, three different reasons.
+
+The normal round trip preserves everything. Configuration survives because it is stored as a wedge/hash flag on a bond in the bond block, and aromaticity survives because RDKit re-perceives it from the Kekulé structure on reading.
+
+Zeroing the wedges destroys the stereocentre — the output is `CC(N)c1ccccc1`, a flat molecule — and this is the single most important fact about V2000 chirality. The configuration is not a property of an atom in the file; it is a drawing instruction on a bond. Any program that redraws, re-lays-out or cleans up a structure without preserving those flags silently racemises the compound, and nothing warns you.
+
+`kekulize=False` writes aromatic bond order 4 instead of alternating single and double. RDKit reads it back correctly, which is why both chirality and aromaticity survive here, but bond order 4 is outside the V2000 specification as most vendors implement it and many programs will reject or mis-read the file. Write Kekulé structures and let the reader perceive aromaticity.
+
+**★★★ 6. Comparing two SDF files.**
+
+```python
+def write_sdf(path, records):
+    writer = Chem.SDWriter(str(path))
+    for name, smiles, value in records:
+        mol = Chem.MolFromSmiles(smiles)
+        mol.SetProp("_Name", name)
+        mol.SetProp("logP", f"{value}")
+        writer.write(mol)
+    writer.close()
+
+left = [("aspirin", "CC(=O)Oc1ccccc1C(=O)O", 1.19),
+        ("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C", -0.07),
+        ("phenol", "Oc1ccccc1", 1.46),
+        ("toluene", "Cc1ccccc1", 2.73)]
+right = [("aspirin", "CC(=O)Oc1ccccc1C(=O)O", 1.19),
+         ("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C", -0.55),      # deliberate mismatch
+         ("phenol", "Oc1ccccc1", 1.46),
+         ("benzoic acid", "OC(=O)c1ccccc1", 1.87)]               # only in right
+write_sdf(workdir / "left.sdf", left)
+write_sdf(workdir / "right.sdf", right)
+
+def index_by_key(path):
+    out = {}
+    for mol in Chem.SDMolSupplier(str(path)):
+        if mol is None:
+            continue
+        out[Chem.MolToInchiKey(mol)] = {"name": mol.GetProp("_Name"),
+                                        **mol.GetPropsAsDict(includePrivate=False)}
+    return out
+
+def compare_sdf(path_a, path_b, prop, tolerance=0.0):
+    a, b = index_by_key(path_a), index_by_key(path_b)
+    both = sorted(set(a) & set(b))
+    report = {
+        "only in A": sorted(a[k]["name"] for k in set(a) - set(b)),
+        "only in B": sorted(b[k]["name"] for k in set(b) - set(a)),
+        "in both, agreeing": [], "in both, differing": []}
+    for key in both:
+        va, vb = float(a[key][prop]), float(b[key][prop])
+        bucket = "in both, agreeing" if abs(va - vb) <= tolerance else "in both, differing"
+        report[bucket].append((a[key]["name"], va, vb))
+    return report
+
+for heading, value in compare_sdf(workdir / "left.sdf", workdir / "right.sdf",
+                                  "logP", tolerance=0.01).items():
+    print(f"{heading}: {value}")
+```
+
+```
+only in A: ['toluene']
+only in B: ['benzoic acid']
+in both, agreeing: [('aspirin', 1.19, 1.19), ('phenol', 1.46, 1.46)]
+in both, differing: [('caffeine', -0.07, -0.55)]
+```
+
+Three kinds of difference, three different follow-up actions, which is why they must be reported separately. "Only in A" and "only in B" are coverage questions — did one file come from a newer release, or was something filtered? "In both but differing" is a data-quality question, and it is the one worth most attention: two sources that agree on a structure and disagree on its measurement tell you the real spread of the assay, exactly as Chapter 22 used repeated records to estimate the noise floor.
+
+Joining on InChIKey rather than on name is what makes the function trustworthy. Names are free text — `"caffeine"`, `"Caffeine"`, `"1,3,7-trimethylxanthine"` — and a comparison keyed on them reports differences that are purely clerical.
