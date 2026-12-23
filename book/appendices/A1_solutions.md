@@ -8568,3 +8568,708 @@ A pretext task that is perfectly solvable by a shortcut teaches the encoder exac
 That the masked representation is *better* on fraction sp3 (0.890 against 0.828) is consistent with this reading rather than a counterexample. Saturation is precisely a local property — whether a carbon's immediate environment is sp3 — so a representation built entirely from local consistency relations carries it well. Everything that requires counting or aggregating across the molecule (weight, logP, rotatable bonds, halogens, donors) is lost.
 
 The general lesson is the one the chemical pretraining literature learned expensively. A masked objective is only informative if the mask removes information that the remaining context does not contain, which in language is enforced by tokenisation and in chemistry is not. Masking a single atom's identifier, a single bond, or a single fragment from a molecular graph usually leaves the answer recoverable from its neighbours, which is why the objectives that work in practice mask contiguous subgraphs, whole functional groups, or entire molecular fragments, and why a researcher's first diagnostic should always be the accuracy on the pretext task itself. An accuracy of 1.000 is not a success; it is a warning that the task is not teaching anything, and it costs one line of code to check before a single downstream experiment is run.
+
+## Chapter 25 · Generative Design and Closed-Loop Discovery
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the n-gram generator, the BRICS library, the descriptor model used as an oracle, the design score, the retrospective active-learning campaign and the evaluation table. Its printed output is the chapter's own and is not repeated here.
+
+```python
+import itertools, random
+from collections import defaultdict
+from pathlib import Path
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import (AllChem, BRICS, Crippen, Descriptors, Draw, QED,
+                        rdFingerprintGenerator, rdMolDescriptors, RDConfig)
+from rdkit.Chem.Draw import IPythonConsole
+from rdkit.Chem.Scaffolds import MurckoScaffold
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import root_mean_squared_error
+from sklearn.model_selection import train_test_split
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import sys, os
+
+sys.path.append(os.path.join(RDConfig.RDContribDir, "SA_Score"))
+import sascorer                                    # Ertl & Schuffenhauer, see Chapter 21
+
+RDLogger.DisableLog("rdApp.*")
+IPythonConsole.ipython_useSVG = True
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+rng = np.random.default_rng(25)
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(f"data/{name} not found above {Path.cwd()}")
+
+raw = pd.read_csv(find_data("esol_delaney.csv")).rename(
+    columns={"measured log solubility in mols per litre": "logS", "Compound ID": "name"})
+raw["mol"] = [Chem.MolFromSmiles(s) for s in raw.smiles]
+raw["inchikey"] = [Chem.MolToInchiKey(m) for m in raw.mol]
+compounds = (raw.groupby("inchikey")
+                .agg(name=("name", "first"), smiles=("smiles", "first"), logS=("logS", "median"))
+                .reset_index())
+compounds["mol"] = [Chem.MolFromSmiles(s) for s in compounds.smiles]
+training_smiles = [Chem.MolToSmiles(m) for m in compounds.mol]
+print(f"{len(compounds)} known structures to learn from")
+ORDER = 6                                  # how many previous characters condition the next
+
+def fit_ngram(smiles_list, order=ORDER):
+    table = defaultdict(list)
+    for smiles in smiles_list:
+        padded = "^" * order + smiles + "$"
+        for i in range(order, len(padded)):
+            table[padded[i - order:i]].append(padded[i])
+    return table
+
+def sample_ngram(table, order=ORDER, max_length=120, generator=None):
+    generator = generator or random.Random(0)
+    context, out = "^" * order, []
+    while len(out) < max_length:
+        options = table.get(context)
+        if not options:
+            return None
+        character = generator.choice(options)
+        if character == "$":
+            return "".join(out)
+        out.append(character)
+        context = (context + character)[-order:]
+    return None
+
+table = fit_ngram(training_smiles)
+sampler = random.Random(25)
+samples = [sample_ngram(table, generator=sampler) for _ in range(4000)]
+parsed = [(s, Chem.MolFromSmiles(s)) for s in samples if s]
+valid = [(s, m) for s, m in parsed if m is not None]
+print(f"contexts learned: {len(table)}")
+print(f"sampled {len(samples)}, parsed as SMILES strings: {len(parsed)}")
+print(f"chemically valid: {len(valid)} ({len(valid) / len(samples):.1%})")
+canonical = {Chem.MolToSmiles(m) for _, m in valid}
+novel = canonical - set(training_smiles)
+print(f"unique valid structures: {len(canonical)}")
+print(f"novel (not in the training corpus): {len(novel)} "
+      f"({len(novel) / max(len(canonical), 1):.0%} of the unique ones)")
+fragments = set()
+for m in compounds.mol[:500]:
+    fragments |= BRICS.BRICSDecompose(m)
+# sorted(): set iteration order varies between Python processes, and BRICSBuild
+# consumes its input in order, so without this the library is not reproducible.
+fragment_mols = [f for f in (Chem.MolFromSmiles(s) for s in sorted(fragments))
+                 if f is not None]
+print(f"{len(fragment_mols)} distinct BRICS fragments from 500 molecules")
+
+random.seed(25)
+builder = BRICS.BRICSBuild(fragment_mols, scrambleReagents=True, maxDepth=3)
+built = []
+for candidate in itertools.islice(builder, 4000):
+    candidate.UpdatePropertyCache(strict=False)
+    try:
+        Chem.SanitizeMol(candidate)
+    except ValueError:
+        continue
+    built.append(Chem.MolToSmiles(candidate))
+
+built_unique = sorted(set(built))
+built_novel = [s for s in built_unique if s not in set(training_smiles)]
+print(f"built {len(built)}, valid {len(built)} (100% by construction)")
+print(f"unique {len(built_unique)}, novel {len(built_novel)} "
+      f"({len(built_novel) / len(built_unique):.0%})")
+library = pd.DataFrame({"smiles": built_novel})
+library["mol"] = [Chem.MolFromSmiles(s) for s in library.smiles]
+library["MolWt"] = [Descriptors.MolWt(m) for m in library.mol]
+library["MolLogP"] = [Crippen.MolLogP(m) for m in library.mol]
+library["QED"] = [QED.qed(m) for m in library.mol]
+library["SA"] = [sascorer.calculateScore(m) for m in library.mol]
+library["scaffold"] = [MurckoScaffold.MurckoScaffoldSmiles(mol=m) for m in library.mol]
+reference = pd.DataFrame({
+    "MolWt": [Descriptors.MolWt(m) for m in compounds.mol],
+    "MolLogP": [Crippen.MolLogP(m) for m in compounds.mol],
+    "QED": [QED.qed(m) for m in compounds.mol],
+    "SA": [sascorer.calculateScore(m) for m in compounds.mol]})
+comparison = pd.DataFrame({
+    "known (median)": reference.median(),
+    "generated (median)": library[["MolWt", "MolLogP", "QED", "SA"]].median(),
+    "known (mean)": reference.mean(),
+    "generated (mean)": library[["MolWt", "MolLogP", "QED", "SA"]].mean()})
+print(comparison.to_string(float_format="{:.2f}".format))
+print(f"\ndistinct Murcko scaffolds in the generated library: {library.scaffold.nunique()}")
+print(f"generated molecules above 500 Da: {(library.MolWt > 500).mean():.0%} "
+      f"(known: {(reference.MolWt > 500).mean():.0%})")
+names = [n for n, _ in Descriptors.descList]
+def featurise(mols):
+    frame = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
+                          for m in mols], columns=names)
+    return frame
+
+X_all = featurise(list(compounds.mol))
+keep = np.isfinite(X_all.to_numpy()).all(axis=0) & (X_all.std() > 0).to_numpy()
+columns = X_all.columns[keep]
+X_all = X_all[columns]
+huge = columns[X_all.abs().max() > 1e6]
+X_all[huge] = np.log1p(X_all[huge].clip(lower=0))
+y_all = compounds.logS.to_numpy()
+
+oracle_model = RandomForestRegressor(n_estimators=300, min_samples_leaf=2,
+                                     random_state=0, n_jobs=1).fit(X_all, y_all)
+
+X_lib = featurise(list(library.mol))[columns]
+X_lib[huge] = np.log1p(X_lib[huge].clip(lower=0))
+X_lib = X_lib.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+library["predicted_logS"] = oracle_model.predict(X_lib)
+
+gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+known_fps = [gen.GetFingerprint(m) for m in compounds.mol]
+library["nearest_known"] = [
+    max(DataStructs.BulkTanimotoSimilarity(gen.GetFingerprint(m), known_fps))
+    for m in library.mol]
+
+top = library.nlargest(8, "predicted_logS")
+print(top[["smiles", "predicted_logS", "MolWt", "QED", "SA", "nearest_known"]]
+      .to_string(index=False, float_format="{:.2f}".format,
+                 formatters={"smiles": lambda s: s[:34]}))
+print(f"\ndistinct scaffolds among the top 8:  {top.scaffold.nunique()}")
+print(f"distinct scaffolds among the top 50: "
+      f"{library.nlargest(50, 'predicted_logS').scaffold.nunique()}")
+print(f"correlation between predicted logS and similarity to known chemistry: "
+      f"{library.predicted_logS.corr(library.nearest_known, method='spearman'):+.2f}")
+floor = library.predicted_logS.min() + 0.3
+print(f"molecules pinned within 0.3 log units of the model's floor: "
+      f"{(library.predicted_logS <= floor).mean():.0%}")
+def design_score(frame, weights=(1.0, 1.0, 0.5)):
+    """Multi-objective design score: solubility, drug-likeness, synthesisability.
+    Each term is scaled to roughly 0-1 before weighting, and hard constraints
+    are applied as a mask rather than a penalty."""
+    solubility = (frame.predicted_logS - frame.predicted_logS.min()) / np.ptp(
+        frame.predicted_logS)
+    synthesis = (10 - frame.SA) / 9
+    w1, w2, w3 = weights
+    return (w1 * solubility + w2 * frame.QED + w3 * synthesis) / (w1 + w2 + w3)
+
+inside = library.nearest_known >= 0.35
+drug_like = (library.MolWt.between(150, 500) & library.MolLogP.between(-1, 5)
+             & (library.SA <= 4.5))
+eligible = library[inside & drug_like].copy()
+eligible["design_score"] = design_score(eligible)
+
+print(f"library {len(library)} -> inside domain {int(inside.sum())} "
+      f"-> also drug-like {len(eligible)}")
+best = eligible.nlargest(8, "design_score")
+print(best[["smiles", "design_score", "predicted_logS", "QED", "SA", "nearest_known"]]
+      .to_string(index=False, float_format="{:.2f}".format,
+                 formatters={"smiles": lambda s: s[:34]}))
+TOP_K = 50
+elite = set(np.argsort(y_all)[::-1][:TOP_K])          # the answer, hidden from the loop
+pool = np.arange(len(y_all))
+
+def run_campaign(strategy, seed, rounds=10, batch=20, start=25):
+    picker = np.random.default_rng(seed)
+    labelled = list(picker.choice(pool, size=start, replace=False))
+    found = [len(set(labelled) & elite)]
+    for _ in range(rounds):
+        remaining = np.setdiff1d(pool, labelled)
+        if strategy == "random":
+            chosen = picker.choice(remaining, size=batch, replace=False)
+        else:
+            forest = RandomForestRegressor(n_estimators=100, min_samples_leaf=2,
+                                           random_state=0, n_jobs=1)
+            forest.fit(X_all.iloc[labelled], y_all[labelled])
+            per_tree = np.stack([t.predict(np.asarray(X_all.iloc[remaining]))
+                                 for t in forest.estimators_])
+            mean, spread = per_tree.mean(axis=0), per_tree.std(axis=0)
+            utility = {"greedy": mean,
+                       "uncertainty": spread,
+                       "upper confidence": mean + 1.0 * spread}[strategy]
+            chosen = remaining[np.argsort(utility)[::-1][:batch]]
+        labelled.extend(chosen)
+        found.append(len(set(labelled) & elite))
+    return found
+
+strategies = ["random", "greedy", "uncertainty", "upper confidence"]
+campaigns = {s: np.array([run_campaign(s, seed) for seed in range(5)])
+             for s in strategies}
+budget = [25 + 20 * r for r in range(11)]
+print(pd.DataFrame({s: campaigns[s].mean(axis=0) for s in strategies},
+                   index=pd.Index(budget, name="measurements"))
+        .to_string(float_format="{:.1f}".format))
+def fixed_budget(strategy, seed, total=200, batch=20):
+    return run_campaign(strategy, seed, rounds=total // batch, batch=batch, start=25)[-1]
+
+rows = []
+for batch in (200, 100, 50, 25, 10):
+    scores = [fixed_budget("upper confidence", seed, total=200, batch=batch)
+              for seed in range(5)]
+    rows.append({"batch size": batch, "rounds": 200 // batch,
+                 f"top-{TOP_K} found": np.mean(scores), "spread": np.std(scores)})
+print(pd.DataFrame(rows).to_string(index=False, float_format="{:.1f}".format))
+def evaluate(generated_smiles, reference_mols, reference_smiles):
+    mols = [Chem.MolFromSmiles(s) for s in generated_smiles]
+    mols = [m for m in mols if m is not None]
+    canonical = [Chem.MolToSmiles(m) for m in mols]
+    ref_fps = [gen.GetFingerprint(m) for m in reference_mols]
+    fps = [gen.GetFingerprint(m) for m in mols]
+    sample = fps[:400]
+    pairwise = [DataStructs.BulkTanimotoSimilarity(sample[i], sample[i + 1:])
+                for i in range(len(sample) - 1)]
+    flat = np.concatenate([np.array(p) for p in pairwise if len(p)])
+    return {
+        "valid": len(mols) / len(generated_smiles),
+        "unique": len(set(canonical)) / max(len(canonical), 1),
+        "novel": len(set(canonical) - set(reference_smiles)) / max(len(set(canonical)), 1),
+        "internal diversity (1 - mean Tanimoto)": 1 - flat.mean(),
+        "nearest-reference Tanimoto (median)": float(np.median(
+            [max(DataStructs.BulkTanimotoSimilarity(f, ref_fps)) for f in fps[:400]])),
+        "scaffolds per 100 molecules": 100 * len({
+            MurckoScaffold.MurckoScaffoldSmiles(mol=m) for m in mols}) / len(mols),
+        "median SA score": float(np.median([sascorer.calculateScore(m) for m in mols])),
+    }
+
+report = pd.DataFrame({
+    "n-gram SMILES": evaluate([s for s in samples if s][:1500], list(compounds.mol),
+                              training_smiles),
+    "BRICS fragments": evaluate(built[:1500], list(compounds.mol), training_smiles),
+    "the training set itself": evaluate(training_smiles[:1500], list(compounds.mol),
+                                        training_smiles),
+})
+print(report.to_string(float_format="{:.3f}".format))
+```
+
+### ★ 1. Validity, uniqueness and novelty against n-gram order
+
+```python
+known = set(training_smiles)
+rows = []
+for order in range(3, 11):
+    table_n = fit_ngram(training_smiles, order=order)
+    sampler_n = random.Random(25)
+    samples_n = [sample_ngram(table_n, order=order, generator=sampler_n)
+                 for _ in range(4000)]
+    parsed_n = [(s, Chem.MolFromSmiles(s)) for s in samples_n if s]
+    valid_n = [m for _, m in parsed_n if m is not None]
+    canonical_n = {Chem.MolToSmiles(m) for m in valid_n}
+    novel_n = canonical_n - known
+    rows.append({"order": order, "contexts": len(table_n),
+                 "valid": len(valid_n) / 4000,
+                 "unique": len(canonical_n) / max(len(valid_n), 1),
+                 "novel": len(novel_n) / max(len(canonical_n), 1),
+                 "novel count": len(novel_n)})
+print(pd.DataFrame(rows).to_string(index=False, float_format="{:.3f}".format))
+```
+
+```text
+ order  contexts  valid  unique  novel  novel count
+     3       820  0.186   0.572  0.746          317
+     4      1932  0.225   0.549  0.727          359
+     5      3417  0.284   0.554  0.698          439
+     6      4942  0.372   0.540  0.655          527
+     7      6358  0.447   0.521  0.615          573
+     8      7701  0.528   0.511  0.557          602
+     9      8894  0.656   0.474  0.511          637
+    10      9893  0.748   0.425  0.445          565
+```
+
+The three curves move in opposite directions and the trade-off is monotone. **Validity rises** from 0.186 at order three to 0.748 at order ten, a fourfold improvement, because a longer context lets the model remember things that a SMILES string has to get right at a distance: that an opened ring label `C1` must be closed, that a bracket must be matched, that `[nH]` is a unit. At order three the model sees three characters and writes the fourth; it cannot possibly know that it opened a ring eleven characters ago. **Uniqueness falls** gently, from 0.572 to 0.425, and **novelty falls** sharply, from 0.746 to 0.445.
+
+The mechanism behind the fall is memorisation, and the context count makes it concrete. At order three the model has learned 820 distinct contexts from 1,117 molecules, so each context is a genuine statistical average over many molecules. At order ten it has 9,893 contexts — nine per molecule — and most of them occur in exactly one training molecule. A context seen once has exactly one continuation, so sampling from it reproduces that molecule's next character deterministically. Carried far enough, that is not generation at all; it is a lookup table with extra steps. The chapter's order-six model already copies half its valid output; order ten copies more than half of a smaller unique set.
+
+The product of the three rates — valid, unique *and* novel molecules per 4,000 samples — is the only quantity that matters for a screening pipeline, and it peaks in the middle: 527 at order six, 637 at order nine, then falls to 565 at order ten. The peak is broad and shallow, which is itself informative: any order from seven to ten yields 570–640 usable structures, and the choice between them is about what sort of output you want rather than how much.
+
+Which order to choose depends entirely on purpose. **For a screening library** where the compounds will be filtered and docked anyway, order nine is the best setting measured here — the most novel structures per sample, and the low uniqueness is harmless because duplicates are deduplicated downstream. **For a demonstration of the method's failure modes**, which is what the chapter wanted, order six is better, because 37 % validity makes the absence of any valency model visible in a way that 75 % does not. **For anything claiming to be a generative model of chemistry**, none of these orders is defensible: at every setting, between 44 % and 75 % of the unique output is copied from the training set, and no amount of tuning the order fixes that, because the root cause is a corpus of a thousand molecules. The honest conclusion from this sweep is not "use order nine" but "a character model needs a corpus two or three orders of magnitude larger before novelty means anything".
+
+### ★ 2. Tripling the synthesisability weight
+
+```python
+base_top = eligible.nlargest(8, "design_score")
+eligible["score_sa3"] = design_score(eligible, weights=(1.0, 1.0, 1.5))
+alt_top = eligible.nlargest(8, "score_sa3")
+
+for label, selection in [("weights (1, 1, 0.5)", base_top),
+                         ("weights (1, 1, 1.5)", alt_top)]:
+    print(f"{label}: median predicted logS {selection.predicted_logS.median():.2f}, "
+          f"median SA {selection.SA.median():.2f}, "
+          f"median QED {selection.QED.median():.2f}, "
+          f"scaffolds {selection.scaffold.nunique()}, "
+          f"best predicted logS {selection.predicted_logS.max():.2f}")
+print(f"overlap between the two top eights: "
+      f"{len(set(base_top.index) & set(alt_top.index))}")
+print(f"SA range in the eligible set: {eligible.SA.min():.2f} to "
+      f"{eligible.SA.max():.2f} (median {eligible.SA.median():.2f})")
+print(f"spread of the synthesis term: {((10 - eligible.SA) / 9).min():.3f} to "
+      f"{((10 - eligible.SA) / 9).max():.3f}")
+print(f"spread of the QED term: {eligible.QED.min():.3f} to {eligible.QED.max():.3f}; "
+      f"solubility term: 0.000 to 1.000 by construction")
+```
+
+```text
+weights (1, 1, 0.5): median predicted logS -1.30, median SA 2.64, median QED 0.69, scaffolds 2, best predicted logS -0.92
+weights (1, 1, 1.5): median predicted logS -1.34, median SA 2.64, median QED 0.67, scaffolds 2, best predicted logS -0.92
+overlap between the two top eights: 7
+SA range in the eligible set: 2.13 to 4.49 (median 2.70)
+spread of the synthesis term: 0.612 to 0.874
+spread of the QED term: 0.357 to 0.851; solubility term: 0.000 to 1.000 by construction
+```
+
+Tripling the weight changes **essentially nothing**: seven of the eight molecules are the same, the median SA score is identical to two decimal places (2.64 both times), and the price paid in predicted solubility is 0.04 log units — a hundredth of the model's own error. The exercise asks how much solubility the selection gives up and whether the SA score improves. The answers are "almost none" and "no", and the reason is worth more than either number.
+
+Look at the spread of the three terms across the eligible set. The solubility term is rescaled to span exactly 0 to 1 by construction. QED spans 0.357 to 0.851, a range of 0.49. The synthesis term spans 0.612 to 0.874, a range of **0.26** — and the median of 2.70 on a scale where the whole eligible set lies between 2.13 and 4.49 means almost every candidate is already easy to make. A weight multiplies a term's contribution to the ranking, but it cannot create variance where there is none. Tripling 0.5 to 1.5 on a term whose total dynamic range is a quarter of a point moves the composite score by at most 0.39/3.5 ≈ 0.11, while the solubility term alone can move it by 1/3.5 ≈ 0.29.
+
+The deeper cause is that the hard constraint already did the work the weight was meant to do. The `drug_like` mask requires `SA <= 4.5`, which removed every genuinely difficult molecule before the score was ever computed. What survives is a set of synthetically ordinary compounds, and asking the score to prefer the most ordinary among them is asking a question with no interesting answer.
+
+There is a general rule here for anyone tuning a multi-objective score: **before changing a weight, print the spread of the term it multiplies on the set you are actually ranking.** A term whose values are nearly constant over the candidate set contributes nothing at any weight, and time spent tuning it is time spent on an unresponsive control. If synthesisability genuinely needs to drive the selection, the fix is not a larger weight but a candidate set that contains hard-to-make molecules — which means relaxing the mask, not adjusting the sum. The two mechanisms, masking and weighting, are not interchangeable, and using both on the same property means the mask wins.
+
+### ★★ 3. Diversity-constrained batch selection
+
+```python
+pool_fps = [gen.GetFingerprint(m) for m in compounds.mol]
+
+def diverse_batch(order, remaining, batch, max_sim):
+    """Greedy by predicted value, skipping anything too close to an earlier pick."""
+    picked = []
+    for idx in order:
+        candidate = pool_fps[remaining[idx]]
+        if all(DataStructs.TanimotoSimilarity(candidate, pool_fps[p]) <= max_sim
+               for p in picked):
+            picked.append(remaining[idx])
+        if len(picked) == batch:
+            break
+    for idx in order:                      # top up if the constraint was too tight
+        if len(picked) == batch:
+            break
+        if remaining[idx] not in picked:
+            picked.append(remaining[idx])
+    return np.array(picked)
+
+def campaign(strategy, seed, rounds=10, batch=20, start=25, max_sim=0.4):
+    picker = np.random.default_rng(seed)
+    labelled = list(picker.choice(pool, size=start, replace=False))
+    found = [len(set(labelled) & elite)]
+    for _ in range(rounds):
+        remaining = np.setdiff1d(pool, labelled)
+        if strategy == "random":
+            chosen = picker.choice(remaining, size=batch, replace=False)
+        else:
+            forest = RandomForestRegressor(n_estimators=100, min_samples_leaf=2,
+                                           random_state=0, n_jobs=1)
+            forest.fit(X_all.iloc[labelled], y_all[labelled])
+            per_tree = np.stack([t.predict(np.asarray(X_all.iloc[remaining]))
+                                 for t in forest.estimators_])
+            mean, spread = per_tree.mean(axis=0), per_tree.std(axis=0)
+            if strategy == "diverse greedy":
+                chosen = diverse_batch(np.argsort(mean)[::-1], remaining, batch, max_sim)
+            else:
+                utility = {"greedy": mean, "uncertainty": spread,
+                           "upper confidence": mean + 1.0 * spread}[strategy]
+                chosen = remaining[np.argsort(utility)[::-1][:batch]]
+        labelled.extend(chosen)
+        found.append(len(set(labelled) & elite))
+    return found
+
+strats = ["random", "greedy", "upper confidence", "diverse greedy"]
+camps = {s: np.array([campaign(s, seed) for seed in range(5)]) for s in strats}
+budget = [25 + 20 * r for r in range(11)]
+print(pd.DataFrame({s: camps[s].mean(axis=0) for s in strats},
+                   index=pd.Index(budget, name="measurements"))
+        .to_string(float_format="{:.1f}".format))
+print("final spread (sd over 5 starts):",
+      {s: round(float(camps[s][:, -1].std()), 1) for s in strats})
+for max_sim in (0.3, 0.5, 0.6):
+    scores = [campaign("diverse greedy", seed, max_sim=max_sim)[-1]
+              for seed in range(5)]
+    print(f"max pairwise Tanimoto {max_sim}: {np.mean(scores):.1f} found "
+          f"(sd {np.std(scores):.1f})")
+```
+
+```text
+              random  greedy  upper confidence  diverse greedy
+measurements
+25               2.6     2.6               2.6             2.6
+45               3.4    12.0               7.4            12.0
+65               4.4    18.8              15.4            19.8
+85               5.0    26.4              24.2            26.8
+105              5.8    31.2              31.4            31.4
+125              6.4    34.4              36.8            33.8
+145              6.8    39.6              40.2            37.0
+165              7.6    40.4              41.6            37.8
+185              9.6    41.4              42.0            40.4
+205             10.8    42.4              42.8            42.6
+225             11.8    43.6              43.0            43.0
+final spread (sd over 5 starts): {'random': 2.7, 'greedy': 3.5, 'upper confidence': 4.2, 'diverse greedy': 5.1}
+max pairwise Tanimoto 0.3: 42.6 found (sd 4.2)
+max pairwise Tanimoto 0.5: 43.8 found (sd 3.2)
+max pairwise Tanimoto 0.6: 43.0 found (sd 4.5)
+```
+
+Enforced batch diversity does **not** beat upper-confidence selection, and the shape of its curve says why. It is the best strategy of the four at the earliest budgets — 12.0 at 45 measurements against upper confidence's 7.4, and 26.8 against 24.2 at 85 — and then falls behind from 125 measurements onward, finishing at 43.0 against 43.0, tied, having been as much as 3.8 compounds behind at 165. Over the four thresholds tried, the final count ranges from 42.6 at a 0.3 similarity cap to 43.8 at 0.5, with a standard deviation across starting sets of 3.2 to 5.1 — a spread wider than the differences between any of the strategies. On this problem, with this budget, the four informed strategies are statistically indistinguishable at the end and all of them are four times better than random.
+
+The early advantage is real and explicable. In the first two rounds the model is fitted on 25 to 45 compounds and its ranking is barely better than noise; what matters then is covering the space, and a diversity constraint does that for free while still following whatever weak signal the model has. By the middle rounds the model is good, the diversity constraint has become a tax: it forbids the second-best compound because it resembles the best, when in a solubility campaign the best compounds genuinely do resemble each other — the elite set is full of sugars and small polyols. Forbidding near-neighbours of a good hit forbids exactly the compounds most likely to also be good.
+
+That is the condition under which batch diversity helps and the condition under which it hurts, stated as a property of the problem rather than of the algorithm. Diversity constraints pay when the objective has **many separated optima** — several unrelated chemotypes that work — because then a greedy batch wastes twenty measurements confirming one chemotype. They cost when the objective is **smooth and single-peaked**, because then similarity to a hit is genuine evidence. Aqueous solubility, driven by polarity and size, is about as smooth and single-peaked as a molecular property gets. A potency campaign against a protein target, where three chemical series can bind the same pocket in different ways, is the opposite case, and that is the setting in which the published results favouring diverse batch selection were obtained.
+
+The practical reading is therefore to use the diversity constraint in the first two or three rounds and drop it once the model's ranking has stabilised — which is what the curve above recommends and what no single-strategy comparison would have revealed.
+
+### ★★ 4. The same four strategies, judged on model accuracy
+
+```python
+rng4 = np.random.default_rng(4)
+holdout = rng4.choice(len(y_all), size=220, replace=False)
+train_pool = np.setdiff1d(np.arange(len(y_all)), holdout)
+
+def campaign_rmse(strategy, seed, rounds=10, batch=20, start=25):
+    picker = np.random.default_rng(seed)
+    labelled = list(picker.choice(train_pool, size=start, replace=False))
+    def score(lab):
+        forest = RandomForestRegressor(n_estimators=100, min_samples_leaf=2,
+                                       random_state=0, n_jobs=1).fit(
+            X_all.iloc[lab], y_all[lab])
+        return root_mean_squared_error(y_all[holdout], forest.predict(X_all.iloc[holdout]))
+    curve = [score(labelled)]
+    for _ in range(rounds):
+        remaining = np.setdiff1d(train_pool, labelled)
+        if strategy == "random":
+            chosen = picker.choice(remaining, size=batch, replace=False)
+        else:
+            forest = RandomForestRegressor(n_estimators=100, min_samples_leaf=2,
+                                           random_state=0, n_jobs=1).fit(
+                X_all.iloc[labelled], y_all[labelled])
+            per_tree = np.stack([t.predict(np.asarray(X_all.iloc[remaining]))
+                                 for t in forest.estimators_])
+            mean, spread = per_tree.mean(axis=0), per_tree.std(axis=0)
+            utility = {"greedy": mean, "uncertainty": spread,
+                       "upper confidence": mean + 1.0 * spread}[strategy]
+            chosen = remaining[np.argsort(utility)[::-1][:batch]]
+        labelled.extend(chosen)
+        curve.append(score(labelled))
+    return curve
+
+camps_rmse = {s: np.array([campaign_rmse(s, seed) for seed in range(5)])
+              for s in ["random", "greedy", "uncertainty", "upper confidence"]}
+print(pd.DataFrame({s: camps_rmse[s].mean(axis=0) for s in camps_rmse},
+                   index=pd.Index(budget, name="measurements"))
+        .to_string(float_format="{:.3f}".format))
+```
+
+```text
+              random  greedy  uncertainty  upper confidence
+measurements
+25             1.284   1.284        1.284             1.284
+45             1.187   1.279        1.207             1.251
+65             1.153   1.242        1.117             1.241
+85             1.072   1.221        0.992             1.212
+105            1.008   1.225        0.963             1.213
+125            0.945   1.210        0.964             1.207
+145            0.925   1.204        0.934             1.167
+165            0.895   1.215        0.933             1.155
+185            0.873   1.205        0.935             1.148
+205            0.842   1.188        0.913             1.143
+225            0.839   1.174        0.890             1.143
+```
+
+The ranking reverses completely. On recall of the top fifty, the order was greedy (43.6) ≈ upper confidence (43.0) ≫ uncertainty (10.0) ≈ random (11.8). On held-out RMSE it is **random (0.839) ≈ uncertainty (0.890) ≫ upper confidence (1.143) > greedy (1.174)**. The strategy that found 43.6 of the fifty best compounds produces the *worst* model of the four, 0.335 log units behind the strategy that found the fewest. Nor is the greedy model merely slower to improve: it barely improves at all, from 1.284 at twenty-five labels to 1.174 at 225, while random selection improves from 1.284 to 0.839 on exactly the same number of measurements.
+
+**The paragraph for someone who has conflated the two objectives.** You have two different jobs and you have been treating them as one. If the job is *to find the best compounds*, every measurement should be spent where the model says the answer is, because a measurement spent elsewhere is a compound you already believed was bad and now know is bad — information you cannot act on. If the job is *to build a model that is accurate everywhere*, that same measurement is nearly worthless, because the region near the optimum is where the model is already best informed; what the model needs is data where it is ignorant. Greedy selection therefore produces, by construction, a training set that is a dense cluster around one part of chemical space, and a forest trained on that cluster cannot predict anything outside it — which is most of the holdout set. The two objectives do not merely differ in emphasis; they are close to **opposites**, because the value of a measurement for finding is highest exactly where its value for learning is lowest. Random selection wins the accuracy contest not because random is clever but because an unbiased sample is the correct training set for an unbiased error estimate, and uncertainty sampling — which lost the finding contest so badly that it did worse than random — comes second here, which is precisely what it was designed for.
+
+The practical consequence is that **a campaign must declare its objective before its first round**, because the selection rule, the metric and the stopping criterion all follow from it. A project that selects greedily and then reports held-out RMSE as evidence that the model is good has measured the wrong thing with the wrong data; a project that selects by uncertainty and then reports hit rate has done the mirror image. If both goals are genuinely wanted — a good model *and* good compounds — the honest approach is to split the budget explicitly, spending a declared fraction of each round on exploration, and to report the two metrics separately rather than hoping one strategy serves both.
+
+### ★★★ 5. Where the library's quality actually came from
+
+```python
+def build_from(source_mols, label, n=4000):
+    frags = set()
+    for mol in source_mols:
+        frags |= BRICS.BRICSDecompose(mol)
+    frag_mols = [f for f in (Chem.MolFromSmiles(s) for s in sorted(frags))
+                 if f is not None]
+    random.seed(25)
+    builder_s = BRICS.BRICSBuild(frag_mols, scrambleReagents=True, maxDepth=3)
+    out = []
+    for candidate in itertools.islice(builder_s, n):
+        candidate.UpdatePropertyCache(strict=False)
+        try:
+            Chem.SanitizeMol(candidate)
+        except ValueError:
+            continue
+        out.append(Chem.MolToSmiles(candidate))
+    unique = sorted(set(out) - set(training_smiles))
+    print(f"{label}: {len(frag_mols)} fragments -> {len(unique)} unique novel molecules")
+    return [Chem.MolFromSmiles(s) for s in unique]
+
+def profile(mols, label):
+    features = featurise(mols)[columns]
+    features[huge] = np.log1p(features[huge].clip(lower=0))
+    features = features.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    predicted = oracle_model.predict(features)
+    nearest = np.array([max(DataStructs.BulkTanimotoSimilarity(gen.GetFingerprint(m),
+                                                               known_fps))
+                        for m in mols])
+    sa = np.array([sascorer.calculateScore(m) for m in mols])
+    print(f"{label}: n={len(mols)}, median predicted logS {np.median(predicted):+.2f}, "
+          f"top-8 mean {np.sort(predicted)[::-1][:8].mean():+.2f}, "
+          f"median MW {np.median([Descriptors.MolWt(m) for m in mols]):.0f}, "
+          f"median QED {np.median([QED.qed(m) for m in mols]):.2f}, "
+          f"median SA {np.median(sa):.2f}, median nearest-known {np.median(nearest):.2f}")
+    return predicted, nearest, sa
+
+worst300 = compounds.nsmallest(300, "logS")
+best300 = compounds.nlargest(300, "logS")
+print(f"least soluble 300: logS {worst300.logS.min():.2f} to {worst300.logS.max():.2f} "
+      f"(median {worst300.logS.median():.2f}); "
+      f"most soluble 300 median {best300.logS.median():.2f}")
+
+insoluble_lib = build_from(list(worst300.mol), "insoluble-fragment library")
+soluble_lib = build_from(list(best300.mol), "soluble-fragment library")
+
+profiles = {"chapter library (first 500 compounds)": profile(list(library.mol),
+                                                            "chapter library"),
+            "insoluble": profile(insoluble_lib, "insoluble-fragment library"),
+            "soluble": profile(soluble_lib, "soluble-fragment library")}
+
+for mols, key in [(insoluble_lib, "insoluble"), (soluble_lib, "soluble")]:
+    predicted, nearest, sa = profiles[key]
+    mw = np.array([Descriptors.MolWt(m) for m in mols])
+    logp = np.array([Crippen.MolLogP(m) for m in mols])
+    mask = ((nearest >= 0.35) & (mw >= 150) & (mw <= 500)
+            & (logp >= -1) & (logp <= 5) & (sa <= 4.5))
+    print(f"{key}-fragment: {int(mask.sum())} of {len(mols)} pass the chapter's mask; "
+          f"best predicted logS among those {predicted[mask].max():+.2f}")
+```
+
+```text
+least soluble 300: logS -11.60 to -4.21 (median -5.27); most soluble 300 median -0.80
+insoluble-fragment library: 325 fragments -> 4000 unique novel molecules
+soluble-fragment library: 303 fragments -> 3999 unique novel molecules
+chapter library: n=3999, median predicted logS -6.81, top-8 mean -1.19, median MW 610, median QED 0.20, median SA 4.11, median nearest-known 0.27
+insoluble-fragment library: n=4000, median predicted logS -6.79, top-8 mean -3.06, median MW 671, median QED 0.07, median SA 4.64, median nearest-known 0.40
+soluble-fragment library: n=3999, median predicted logS -2.94, top-8 mean -1.19, median MW 509, median QED 0.23, median SA 4.79, median nearest-known 0.28
+insoluble-fragment: 24 of 4000 pass the chapter's mask; best predicted logS among those -2.75
+soluble-fragment: 69 of 3999 pass the chapter's mask; best predicted logS among those -0.85
+```
+
+The generator is byte-for-byte the same in all three runs. Only the fragment source changed, and it changed almost everything. The median predicted solubility of the library moves from −2.94 when the fragments come from the 300 most soluble compounds to −6.79 when they come from the 300 least soluble — **3.85 log units**, which is larger than the entire interquartile range of the measured dataset. After the chapter's eligibility mask, the best candidate the insoluble-fragment library can offer is −2.75, while the soluble-fragment library offers −0.85, and it offers nearly three times as many eligible candidates (69 against 24).
+
+So the answer to "how much of the apparent quality came from the fragments" is: **nearly all of it**. The BRICS procedure contributes recombination and a size bias; it contributes no knowledge of solubility whatsoever, and could not, since it never sees a label. Everything the library knows about being soluble it inherited from the molecules that were decomposed.
+
+Two details sharpen the point. First, the chapter's own library — built from the first 500 compounds of the dataset, which are in arbitrary order and therefore a fair mixture — has a median predicted logS of −6.81, as bad as the deliberately insoluble library. Its median is dominated by the size inflation (median MW 610), not by the fragments' chemistry. Second, and more interesting, its **top-8 mean of −1.19 is identical to the soluble-fragment library's −1.19**, far better than the insoluble library's −3.06. A mixed fragment vocabulary contains the soluble pieces too, and a model asked for the extremes of a four-thousand-molecule library will find whatever good chemistry is present however rare it is. The library's median tells you about the generator; the library's top tells you about the vocabulary. Reporting either alone misleads, in opposite directions.
+
+The methodological consequence is a control that generative papers should run and essentially never do. Before claiming that a generator produced promising molecules, rebuild the library from a **deliberately bad** starting set and report the same metrics. If the figure of merit tracks the starting set, the generator is a recombination engine and the credit belongs to whoever chose the input — which, in a paper that pretrained on ChEMBL and fine-tuned on actives, means the credit belongs to the fine-tuning set. That is not a small correction to the claim; it is a different claim.
+
+### ★★★ 6. A genetic algorithm, and when to stop it
+
+```python
+frag_list = [f for f in (Chem.MolFromSmiles(s) for s in sorted(fragments)) if f is not None]
+frag_smiles = [Chem.MolToSmiles(f) for f in frag_list]
+
+def score_frame(mols):
+    features = featurise(mols)[columns]
+    features[huge] = np.log1p(features[huge].clip(lower=0))
+    features = features.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    frame = pd.DataFrame({"predicted_logS": oracle_model.predict(features),
+                          "QED": [QED.qed(m) for m in mols],
+                          "SA": [sascorer.calculateScore(m) for m in mols]})
+    frame["nearest_known"] = [max(DataStructs.BulkTanimotoSimilarity(
+        gen.GetFingerprint(m), known_fps)) for m in mols]
+    frame["MolWt"] = [Descriptors.MolWt(m) for m in mols]
+    return frame
+
+def assemble(genome, _rnd):
+    mols = [Chem.MolFromSmiles(s) for s in genome]
+    if any(m is None for m in mols):
+        return None
+    try:
+        builder_g = BRICS.BRICSBuild(mols, scrambleReagents=False, maxDepth=2)
+        for candidate in itertools.islice(builder_g, 1):
+            candidate.UpdatePropertyCache(strict=False)
+            Chem.SanitizeMol(candidate)
+            return Chem.MolToSmiles(candidate)
+    except Exception:
+        return None
+    return None
+
+def mutate(genome, rnd_g):
+    child = list(genome)
+    child[rnd_g.randrange(len(child))] = rnd_g.choice(frag_smiles)
+    return child
+
+random.seed(25)        # BRICS assembly draws on the global RNG, so fix it here too
+rnd_g = random.Random(25)
+POP = 60
+population = []
+while len(population) < POP:
+    genome = [rnd_g.choice(frag_smiles) for _ in range(3)]
+    smiles_g = assemble(genome, rnd_g)
+    if smiles_g:
+        population.append((genome, smiles_g))
+
+history = []
+for generation in range(21):
+    frame = score_frame([Chem.MolFromSmiles(s) for _, s in population])
+    frame["design_score"] = design_score(frame)
+    history.append({"generation": generation,
+                    "mean design score": frame.design_score.mean(),
+                    "best design score": frame.design_score.max(),
+                    "mean predicted logS": frame.predicted_logS.mean(),
+                    "mean nearest-known": frame.nearest_known.mean(),
+                    "frac inside domain": (frame.nearest_known >= 0.35).mean(),
+                    "mean MolWt": frame.MolWt.mean(),
+                    "best in-domain logS": (
+                        frame.predicted_logS[frame.nearest_known >= 0.35].max()
+                        if (frame.nearest_known >= 0.35).any() else float("nan"))})
+    if generation == 20:
+        break
+    order = np.argsort(frame.design_score.to_numpy())[::-1]
+    parents = [population[i] for i in order[:POP // 3]]
+    nxt = list(parents)
+    while len(nxt) < POP:
+        genome, _ = parents[rnd_g.randrange(len(parents))]
+        child = mutate(genome, rnd_g)
+        smiles_g = assemble(child, rnd_g)
+        if smiles_g:
+            nxt.append((child, smiles_g))
+    population = nxt
+
+print(pd.DataFrame(history).to_string(index=False, float_format="{:.3f}".format))
+```
+
+```text
+ generation  mean design score  best design score  mean predicted logS  mean nearest-known  frac inside domain  mean MolWt  best in-domain logS
+          0              0.606              0.801               -4.337               0.549               0.800     264.802               -1.406
+          1              0.687              0.801               -2.869               0.459               0.583     200.761               -0.977
+          2              0.715              0.802               -2.689               0.492               0.667     212.237               -0.959
+          3              0.746              0.808               -1.989               0.449               0.517     201.257               -0.857
+          4              0.774              0.800               -1.269               0.352               0.133     167.731               -0.476
+          5              0.754              0.793               -1.129               0.362               0.233     169.033               -0.476
+          6              0.734              0.793               -1.090               0.377               0.233     177.250               -0.476
+          7              0.734              0.793               -1.160               0.410               0.333     171.840               -0.476
+          8              0.677              0.737               -1.164               0.410               0.483     165.302               -0.321
+          9              0.679              0.787               -1.141               0.466               0.733     157.751                0.353
+         10              0.705              0.788               -1.052               0.433               0.650     156.901                0.353
+         11              0.721              0.792               -1.098               0.405               0.600     155.111                0.353
+         12              0.714              0.792               -1.258               0.368               0.500     169.824                0.353
+         13              0.707              0.792               -0.883               0.382               0.600     154.251                0.353
+         14              0.745              0.792               -0.277               0.375               0.833     131.503                0.353
+         15              0.745              0.792               -0.326               0.378               0.700     133.089                0.353
+         16              0.721              0.792               -0.569               0.391               0.700     143.528                0.353
+         17              0.745              0.792               -0.267               0.379               0.800     131.645                0.353
+         18              0.707              0.792               -0.283               0.366               0.700     129.976                0.353
+         19              0.741              0.792               -0.274               0.378               0.800     129.879                0.353
+         20              0.733              0.792               -0.383               0.383               0.767     135.906                0.353
+```
+
+The optimisation works, and the quantity that reveals what it is doing is the last column rather than any of the others. Mean predicted solubility climbs from −4.34 to −0.38 over twenty generations, a gain of almost four log units, while mean molecular weight falls from 265 to 136 daltons — the population is being driven towards small fragments, the same extrapolation edge the chapter's single-shot optimisation found, reached here by a different route.
+
+**When the population leaves the domain.** At generation zero, 80 % of the population is inside the chapter's 0.35 similarity threshold. By generation four that has collapsed to 13 %, with mean nearest-known similarity at 0.352. What happens next is the interesting part and is *not* what the exercise's phrasing anticipates: the population comes back. From generation eight onwards domain membership recovers to between 48 % and 83 %, ending at 77 % — higher than it was at generation ten — while the predicted solubility gain is retained. The excursion out of the domain is a transient, not a one-way drift.
+
+The mechanism is mutation plus elitism in a finite fragment vocabulary. A single-fragment mutation from a small in-domain molecule usually produces another small molecule, and small molecules resemble the small compounds that dominate the measured set; the population converged onto a region that happens to be both high-scoring *and* well-covered. A larger genome, a crossover operator, or a vocabulary of exotic fragments would not be so lucky, and the generation-four dip shows how easily the search goes outside even here.
+
+**One honest caveat about the design-score columns.** The solubility term is rescaled to the range of the *current population* (`(x - x.min()) / np.ptp(x)`), so mean and best design scores are not comparable across generations — which is why the best score drifts between 0.737 and 0.808 despite elitism preserving the top twenty genomes unchanged. The columns that are comparable are the raw ones: predicted logS, nearest-known similarity, molecular weight and the in-domain best. A population-relative fitness function is a genuine defect in this design, because selection pressure then depends on the spread of the population and weakens as it converges; anyone building on this should rescale against fixed reference bounds instead.
+
+**The stopping rule.** The obvious candidate — stop when fewer than half the population is inside the domain — fires at generation four and is wrong, as the table now shows plainly. The best in-domain candidate at that point scores −0.476, and three generations later the search finds one at **+0.353**, which is 0.8 log units better and the best it will ever find. A rule that fires on domain membership alone throws away the answer. Adding patience does not save it either: two consecutive generations below the threshold fires at generation five, five consecutive at generation eight, all before the discovery at generation nine.
+
+What the table does support is a rule stated on the quantity actually wanted:
+
+> Track the best candidate that is inside the applicability domain. Stop when it has not improved for five consecutive generations, and return that candidate.
+
+On this run the in-domain best improves at generations one, two, three, four, eight and nine, and then never again. The rule fires at generation fourteen and returns the +0.353 molecule found at generation nine. Everything from generation ten onwards — half the compute — produced no candidate a project could act on, even though mean fitness kept rising and the mean predicted solubility improved by a further 0.67 log units over that stretch. That divergence between population fitness and deliverable output is the thing to watch for: a generative search can keep reporting progress long after it has stopped producing anything usable, because the progress is measured on molecules the model cannot be trusted about.
+
+Two closing notes. The rule needs a floor as well as a patience window — if the in-domain best is still worse than the best *known* compound, the correct action at generation fourteen is to stop and conclude the search has failed, not to report its leader. And the rule is, in the end, a patch on the wrong objective: the design score contains no domain term, so the search is correctly optimising something nobody wants and an outer loop is interrupting it. The cleaner fix is to put domain membership inside the fitness — a hard mask on `nearest_known >= 0.35` at selection, or a penalty proportional to the shortfall — so that leaving the domain is never advantageous in the first place. A stopping rule is what you use when you cannot change the objective; the objective is what you change when you can.
