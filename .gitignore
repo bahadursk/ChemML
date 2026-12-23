@@ -6,3 +6,4 @@ __pycache__/
 *.pdf
 kdp/
 .venv/
+book/m*/chem_files/
