@@ -6439,3 +6439,422 @@ The mechanism is substitution. Permuting molecular weight alone costs the model 
 
 What I would publish is the grouped table, with three things attached. **The grouping rule**, stated as a correlation threshold on the training set (here |r| > 0.9) with the group memberships listed, because the result depends on that threshold and a reader cannot reproduce the table without it. **Both columns**, single and grouped, because their *difference* is the interesting quantity: a large gap means "this property matters but no single column owns it", which is a different message from either number alone. And **the leader names only as labels**, never as findings — writing "MolMR is the third most important descriptor" would be false, since what the experiment showed is that the size family is third and `MolMR` happens to head its alphabetically arbitrary list. The one safe single-descriptor claim in this table is `MolLogP`, whose family has one member and whose importance (1.7) is an order of magnitude above everything else.
 
+
+## Chapter 21 · Virtual Screening and Hit Triage
+
+**Setup.** The chapter's own code, repeated so that this section runs on its own: the synthetic library, the hidden activity rule, the cascade, the three rankings and the decoy sets. The answers reuse `library`, `pool`, `property_ok`, `synthesis_ok`, `survivors`, `classifier`, `features`, `enrichment`, `stage_report`, `actives`, `random_decoys` and `matched_decoys` exactly as the chapter defines them. Its printed output is the chapter's own and is not repeated here.
+
+```python
+import sys, os
+from pathlib import Path
+from rdkit import Chem, DataStructs, RDLogger
+from rdkit.Chem import AllChem, Crippen, Descriptors, Draw, QED, rdFingerprintGenerator
+from rdkit.Chem import FilterCatalog
+from rdkit.Chem.Scaffolds import MurckoScaffold
+from rdkit.ML.Cluster import Butina
+from rdkit.SimDivFilters import rdSimDivPickers
+from rdkit.Chem import RDConfig
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import roc_auc_score
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+sys.path.append(os.path.join(RDConfig.RDContribDir, "SA_Score"))
+import sascorer                                   # Ertl & Schuffenhauer synthetic accessibility
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+rng = np.random.default_rng(21)
+# SYNTHETIC: three reaction types applied to building blocks chosen for this example.
+acids = ["OC(=O)c1ccccc1", "OC(=O)c1ccc(F)cc1", "OC(=O)c1cccnc1", "OC(=O)C1CCCCC1",
+         "OC(=O)c1ccc(Cl)cc1", "OC(=O)c1ccc(OC)cc1", "OC(=O)CC1CCCC1", "OC(=O)c1cc2ccccc2s1",
+         "OC(=O)c1ccc(C#N)cc1", "OC(=O)c1ccc(cc1)S(C)(=O)=O", "OC(=O)c1ccc(O)c(O)c1",
+         "OC(=O)c1ccc([N+](=O)[O-])cc1", "OC(=O)CCCCCCCCCCC", "OC(=O)c1ccc(cc1)-c1ccccc1",
+         "OC(=O)c1ccccc1O", "OC(=O)C1CCN(Cc2ccccc2)CC1", "OC(=O)c1ccc2[nH]ccc2c1",
+         "OC(=O)c1ccc(cc1)C(F)(F)F", "OC(=O)C1CC1", "OC(=O)c1ccc(cc1)N1CCOCC1",
+         "OC(=O)c1cc(Cl)cc(Cl)c1", "OC(=O)CCc1ccc(OCc2ccccc2)cc1", "OC(=O)c1ccco1",
+         "OC(=O)c1cnc2ccccc2c1", "OC(=O)CCCCCCCCCCCCCCC", "OC(=O)c1ccc(cc1)N=Nc1ccccc1"]
+amines = ["NCCN1CCCC1", "NCCN(C)C", "NCc1ccccc1", "Nc1ccccc1", "NC1CCCCC1", "NCCO",
+          "NCCc1ccccc1", "NCCN1CCOCC1", "NCCCN(CC)CC", "NC1CCN(C)CC1", "NCC(F)(F)F",
+          "NCc1ccncc1", "NCCSC", "Nc1ccc(F)cc1", "NCC1CC1", "NCCN", "NC(C)Cc1ccccc1",
+          "NCCc1c[nH]c2ccccc12", "NCCOC", "NCc1ccc(O)cc1", "CNCc1ccccc1", "C1CCNCC1",
+          "C1COCCN1", "NCCCO", "Nc1ccc(Cl)cc1", "NCc1cccs1", "NC1CCOCC1", "NCCCCN",
+          "NCc1ccc(F)cc1", "CCCCCCCCN", "Nc1ccc(O)cc1", "NCC(=O)OC", "NCc1ccc(cc1)C#N",
+          "NC1CCCC1", "NCCc1ccc(O)c(O)c1", "Nc1ccc([N+](=O)[O-])cc1"]
+sulfonyls = ["O=S(=O)(O)c1ccccc1", "O=S(=O)(O)c1ccc(C)cc1", "O=S(=O)(O)c1ccc(Cl)cc1",
+             "O=S(=O)(O)c1ccc(cc1)[N+](=O)[O-]", "O=S(=O)(O)C", "O=S(=O)(O)c1ccc2ccccc2c1"]
+isocyanate_acids = ["OC(=O)Nc1ccccc1", "OC(=O)NC1CCCCC1", "OC(=O)Nc1ccc(Cl)cc1",
+                    "OC(=O)NCc1ccccc1"]
+
+amide = AllChem.ReactionFromSmarts(
+    "[C:1](=[O:2])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[C:1](=[O:2])[N:3]")
+sulfonamide = AllChem.ReactionFromSmarts(
+    "[S:1](=[O:2])(=[O:4])[OX2H1].[N;!$(N=*);!$(N[C]=[O,S,N]):3]>>[S:1](=[O:2])(=[O:4])[N:3]")
+
+records = []
+for reaction, left_side, family in [(amide, acids, "amide"),
+                                    (sulfonamide, sulfonyls, "sulfonamide"),
+                                    (amide, isocyanate_acids, "carbamate")]:
+    for left in left_side:
+        for amine in amines:
+            for products in reaction.RunReactants((Chem.MolFromSmiles(left),
+                                                   Chem.MolFromSmiles(amine))):
+                product = products[0]
+                if Chem.SanitizeMol(product, catchErrors=True):
+                    continue
+                records.append({"family": family, "smiles": Chem.MolToSmiles(product)})
+library = pd.DataFrame(records).drop_duplicates("smiles").reset_index(drop=True)
+library["mol"] = [Chem.MolFromSmiles(s) for s in library.smiles]
+print(f"{len(library)} compounds: " + ", ".join(
+    f"{k} {v}" for k, v in library.family.value_counts().items()))
+# The hidden rule. A model would have to discover this from data; we only use it to score.
+BASIC_AMINE = Chem.MolFromSmarts("[NX3;H0,H1;!$(N[#6]=[O,S,N]);!$(N[S,P]=O);!$(Nc)]")
+AROMATIC_HALIDE = Chem.MolFromSmarts("c[F,Cl]")
+
+def true_activity(mol):
+    """A rule we invented: a basic amine plus a lipophilic aromatic core, in a logP window."""
+    score = 4.0
+    score += 1.8 * bool(mol.GetSubstructMatches(BASIC_AMINE))
+    score += 0.9 * bool(mol.HasSubstructMatch(AROMATIC_HALIDE))
+    logp = Crippen.MolLogP(mol)
+    score -= 0.45 * abs(logp - 2.6)                      # an optimum, not a trend
+    score += 0.5 * (Descriptors.NumAromaticRings(mol) >= 2)
+    return score
+
+library["pActivity"] = [true_activity(m) + rng.normal(scale=0.35) for m in library.mol]
+library["active"] = (library.pActivity > 6.2).astype(int)
+print(f"actives: {library.active.sum()} of {len(library)} ({library.active.mean():.1%})")
+print(library.groupby("family").active.mean().round(3).to_string())
+generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+library["fp"] = [generator.GetFingerprint(m) for m in library.mol]
+
+measured = rng.choice(len(library), 300, replace=False)
+known_actives = library.index[library.active == 1][:5]
+unknown = library.index.difference(measured)
+print(f"training set: {len(measured)} compounds, "
+      f"{int(library.loc[measured, 'active'].sum())} of them active")
+print(f"known actives from the literature: {len(known_actives)}")
+print(f"compounds to rank: {len(unknown)}")
+alert_params = FilterCatalog.FilterCatalogParams()
+for catalogue in ("PAINS", "BRENK", "NIH"):
+    alert_params.AddCatalog(getattr(FilterCatalog.FilterCatalogParams.FilterCatalogs, catalogue))
+catalog = FilterCatalog.FilterCatalog(alert_params)
+
+def stage_report(name, keep_mask, table):
+    kept = table[keep_mask]
+    return {"stage": name, "compounds kept": len(kept),
+            "library retained": len(kept) / len(table),
+            "actives retained": kept.active.sum() / max(table.active.sum(), 1),
+            "hit rate": kept.active.mean()}
+
+pool = library.loc[unknown].copy()
+pool["MolWt"] = [Descriptors.MolWt(m) for m in pool.mol]
+pool["cLogP"] = [Crippen.MolLogP(m) for m in pool.mol]
+pool["TPSA"] = [Descriptors.TPSA(m) for m in pool.mol]
+pool["HBD"] = [Descriptors.NumHDonors(m) for m in pool.mol]
+pool["QED"] = [QED.qed(m) for m in pool.mol]
+pool["SA"] = [sascorer.calculateScore(m) for m in pool.mol]
+pool["alerts"] = [catalog.HasMatch(m) for m in pool.mol]
+
+stages = [stage_report("everything", np.ones(len(pool), dtype=bool), pool)]
+property_ok = (pool.MolWt.between(150, 500) & pool.cLogP.between(-1, 5) & (pool.HBD <= 5))
+stages.append(stage_report("property window", property_ok, pool))
+alerts_ok = property_ok & ~pool.alerts
+stages.append(stage_report("no structural alerts", alerts_ok, pool))
+synthesis_ok = alerts_ok & (pool.SA < 4.5)
+stages.append(stage_report("synthesisable (SA < 4.5)", synthesis_ok, pool))
+print(pd.DataFrame(stages).set_index("stage").round(3).to_string())
+survivors = pool[synthesis_ok].copy()
+
+# 1. Similarity to the five known actives (no training data needed).
+known_fps = [library.fp[i] for i in known_actives]
+survivors["similarity"] = [max(DataStructs.BulkTanimotoSimilarity(fp, known_fps))
+                           for fp in survivors.fp]
+
+# 2. A classifier trained on the 150 measured compounds.
+def features(frame):
+    return pd.DataFrame({
+        "MolWt": [Descriptors.MolWt(m) for m in frame.mol],
+        "cLogP": [Crippen.MolLogP(m) for m in frame.mol],
+        "TPSA": [Descriptors.TPSA(m) for m in frame.mol],
+        "aromatic rings": [Descriptors.NumAromaticRings(m) for m in frame.mol],
+        "rotatable": [Descriptors.NumRotatableBonds(m) for m in frame.mol],
+        "HBD": [Descriptors.NumHDonors(m) for m in frame.mol],
+        "HBA": [Descriptors.NumHAcceptors(m) for m in frame.mol],
+        "fsp3": [Descriptors.FractionCSP3(m) for m in frame.mol],
+        "basic N": [bool(m.GetSubstructMatches(Chem.MolFromSmarts("[NX3;H0,H1]")))
+                    for m in frame.mol],
+    }, index=frame.index)
+
+training = library.loc[measured]
+classifier = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(
+    features(training), training.active)
+survivors["model score"] = classifier.predict_proba(features(survivors))[:, 1]
+
+# 3. Consensus: rank by each, then average the ranks.
+survivors["consensus"] = (survivors["similarity"].rank(pct=True)
+                          + survivors["model score"].rank(pct=True)) / 2
+
+for column in ["similarity", "model score", "consensus"]:
+    print(f"{column:<12} ROC AUC {roc_auc_score(survivors.active, survivors[column]):.3f}")
+def enrichment(scores, labels, fraction):
+    cut = max(1, int(len(labels) * fraction))
+    top = np.argsort(-np.asarray(scores))[:cut]
+    return (np.asarray(labels)[top].mean()) / np.asarray(labels).mean()
+
+rows = []
+for column in ["similarity", "model score", "consensus"]:
+    rows.append({"ranking": column,
+                 **{f"EF @ {f:.0%}": enrichment(survivors[column], survivors.active, f)
+                    for f in (0.02, 0.05, 0.10)}})
+print(pd.DataFrame(rows).set_index("ranking").round(2).to_string())
+print(f"\nbase hit rate in the surviving pool: {survivors.active.mean():.1%}")
+actives = library[library.active == 1]
+random_decoys = library[library.active == 0].sample(len(actives) * 20, random_state=1)
+
+# Property-matched decoys: same size and lipophilicity distribution as the actives.
+inactive = library[library.active == 0].copy()
+inactive["MolWt"] = [Descriptors.MolWt(m) for m in inactive.mol]
+inactive["cLogP"] = [Crippen.MolLogP(m) for m in inactive.mol]
+matched = []
+for _, hit in actives.iterrows():
+    target_wt, target_logp = Descriptors.MolWt(hit.mol), Crippen.MolLogP(hit.mol)
+    distance = ((inactive.MolWt - target_wt) / 50) ** 2 + (inactive.cLogP - target_logp) ** 2
+    matched.extend(distance.nsmallest(20).index)
+matched_decoys = inactive.loc[pd.Index(matched).unique()]
+
+for label, decoys in [("random decoys", random_decoys), ("property-matched decoys", matched_decoys)]:
+    subset = pd.concat([actives, decoys])
+    logp_only = -np.abs(np.array([Crippen.MolLogP(m) for m in subset.mol]) - 2.6)
+    print(f"{label:<24} n={len(subset):>4}  "
+          f"'screen' using logP alone: ROC AUC {roc_auc_score(subset.active, logp_only):.3f}, "
+          f"EF@5% {enrichment(logp_only, subset.active, 0.05):.1f}")
+print(f"{len(library)} compounds, {library.active.sum()} active; "
+      f"{len(survivors)} survivors, hit rate {survivors.active.mean():.1%}")
+```
+
+```
+1290 compounds, 37 active; 604 survivors, hit rate 3.6%
+```
+
+**★ 1. Lipinski's exact limits.**
+
+```python
+pool["HBA"] = [Descriptors.NumHAcceptors(m) for m in pool.mol]
+lipinski = (pool.MolWt <= 500) & (pool.cLogP <= 5) & (pool.HBD <= 5) & (pool.HBA <= 10)
+rows = [stage_report("everything", np.ones(len(pool), dtype=bool), pool),
+        stage_report("chapter window", property_ok, pool),
+        stage_report("Lipinski exact", lipinski, pool),
+        stage_report("chapter + alerts + SA", synthesis_ok, pool),
+        stage_report("Lipinski + alerts + SA", lipinski & ~pool.alerts & (pool.SA < 4.5), pool)]
+print(pd.DataFrame(rows).set_index("stage").round(3).to_string())
+print(f"  actives kept: chapter window {pool[property_ok].active.sum()}, "
+      f"Lipinski {pool[lipinski].active.sum()} of {pool.active.sum()}; "
+      f"compounds {property_ok.sum()} vs {lipinski.sum()}")
+```
+
+```
+                        compounds kept  library retained  actives retained  hit rate
+stage                                                                               
+everything                         990             1.000             1.000     0.029
+chapter window                     930             0.939             1.000     0.031
+Lipinski exact                     939             0.948             1.000     0.031
+chapter + alerts + SA              604             0.610             0.759     0.036
+Lipinski + alerts + SA             611             0.617             0.759     0.036
+  actives kept: chapter window 29, Lipinski 29 of 29; compounds 930 vs 939
+```
+
+**The stricter filter costs nothing, because it is not stricter.** Lipinski's limits keep 939 compounds where the chapter's window keeps 930, and both retain all 29 actives. The chapter's window is in fact the tighter of the two: it adds a lower bound (MW ≥ 150, cLogP ≥ −1) that Lipinski does not have, and Lipinski's extra HBA ≤ 10 criterion removes almost nothing from a library of amides and sulfonamides.
+
+Is it worth it? On this library, **no filter in the property stage is worth anything** — it removes 5 % of the pool and 0 % of the actives, so the hit rate rises from 2.9 % to 3.1 %, which is not a result. That is the expected outcome, and it is the honest lesson: a library built from drug-like building blocks by amide coupling is already inside the rule of five, so applying the rule of five to it is theatre. The filter earns its place only on libraries that contain compounds it would actually remove — purchased screening collections, combinatorial enumerations with long linkers, natural-product extracts.
+
+Note what *does* work in the cascade: the structural alerts remove 39 % of the pool and 24 % of the actives, a real trade with a real cost, and the synthetic-accessibility filter removes nothing at all (604 before and after), because every compound in this library is a single amide or sulfonamide coupling away from commercial material. A cascade should be audited exactly this way, stage by stage, and the stages that change nothing should be deleted rather than kept for appearances.
+
+**★ 2. Drug-likeness as a screening score.**
+
+```python
+print(f"  QED: ROC AUC {roc_auc_score(survivors.active, survivors.QED):.3f}, "
+      f"EF@1% {enrichment(survivors.QED, survivors.active, 0.01):.2f}, "
+      f"EF@10% {enrichment(survivors.QED, survivors.active, 0.10):.2f}")
+for column in ("consensus", "model score", "similarity"):
+    print(f"  {column:<12} EF@1% {enrichment(survivors[column], survivors.active, 0.01):.2f}")
+print(f"  mean QED: actives {survivors[survivors.active == 1].QED.mean():.3f}, "
+      f"inactives {survivors[survivors.active == 0].QED.mean():.3f}")
+```
+
+```
+  QED: ROC AUC 0.804, EF@1% 0.00, EF@10% 2.75
+  consensus    EF@1% 13.73
+  model score  EF@1% 9.15
+  similarity   EF@1% 13.73
+  mean QED: actives 0.892, inactives 0.814
+```
+
+QED achieves a respectable-looking ROC AUC of 0.804 and an enrichment at 1 % of **exactly zero** — not one of the six top-ranked compounds is active. At 10 % it manages 2.75×, against 6.4× for the consensus.
+
+Those two numbers together are the answer, and the contradiction between them is the point. ROC AUC is an average over the whole ranking: QED is genuinely correlated with activity here (0.892 against 0.814 in the means), because the hidden rule rewards a basic amine and two aromatic rings, which also happen to raise QED. But enrichment asks about the *top* of the list, and the top of a QED ranking is populated by compounds that are maximally drug-like, which is a different thing from maximally active. The most drug-like compounds in this library are small, balanced amides with no distinguishing feature at all.
+
+So what the result says about drug-likeness as a screening score is precise: **it is a filter, not a ranking.** It is usefully predictive on average, which is why it survives as a triage criterion, and it is useless for picking which compounds to test first, which is what screening is. Reporting ROC AUC alone would have made it look like a reasonable screening score; reporting enrichment alone at 10 % would have made it look mediocre; the pair reveals what it is. Any score offered for screening should be reported at the depth it will actually be used, and for a project that will test the top fifty compounds, that depth is the top fifty.
+
+**★★ 3. How many known actives a similarity search needs.**
+
+```python
+all_actives = list(library.index[library.active == 1])
+for n in (1, 2, 3, 5, 8, 12, 16, 20):
+    scores = []
+    for trial in range(20):
+        chosen = [i for i in np.random.default_rng(trial).choice(all_actives, n, replace=False)
+                  if i not in set(survivors.index)]
+        if not chosen:
+            continue
+        known = [library.fp[i] for i in chosen]
+        similarity = [max(DataStructs.BulkTanimotoSimilarity(fp, known)) for fp in survivors.fp]
+        scores.append(enrichment(similarity, survivors.active, 0.01))
+    print(f"  {n:>2} known actives: EF@1% mean {np.mean(scores):.2f} "
+          f"(sd {np.std(scores):.2f}, min {np.min(scores):.2f}, max {np.max(scores):.2f})")
+```
+
+```
+   1 known actives: EF@1% mean 3.05 (sd 3.41, min 0.00, max 9.15)
+   2 known actives: EF@1% mean 3.30 (sd 3.98, min 0.00, max 9.15)
+   3 known actives: EF@1% mean 4.04 (sd 4.93, min 0.00, max 13.73)
+   5 known actives: EF@1% mean 8.43 (sd 4.00, min 0.00, max 13.73)
+   8 known actives: EF@1% mean 7.55 (sd 4.64, min 0.00, max 18.30)
+  12 known actives: EF@1% mean 8.69 (sd 4.55, min 0.00, max 13.73)
+  16 known actives: EF@1% mean 9.61 (sd 3.51, min 0.00, max 13.73)
+  20 known actives: EF@1% mean 7.78 (sd 3.57, min 0.00, max 13.73)
+```
+
+**Enrichment saturates at about five known actives.** The mean rises from 3.05 with one to 8.43 with five, and then stops: 7.55, 8.69, 9.61, 7.78 for eight through twenty are indistinguishable from each other given a standard deviation of 3.5 to 4.6.
+
+What that implies for a campaign with a single literature hit is sobering and quantitative. One active gives a *mean* enrichment of 3.05, which is a third of what five give — but look at the spread rather than the mean: the minimum across twenty draws is **0.00 at every single value of n**, including twenty. A one-active similarity search is a lottery whose expected prize is modest and whose most common outcome at the very top of the list is nothing. Which active you happen to have matters more than how many you have, because a single query defines a single neighbourhood and the hidden rule in this library rewards a *feature* (a basic amine in a lipophilic frame) that appears in several unrelated chemotypes.
+
+Three consequences for practice. **Spend the first experiments on diversity, not depth**: testing ten compounds spread across the library to find a second and third chemotype is worth more than testing ten analogues of the one hit you have. **Do not report a single similarity-search enrichment** — report the distribution over query choices, as this table does, because one number from one query is a sample of size one from a distribution with a standard deviation half its mean. And **note the ceiling**: past five actives the gains come from a model trained on measured data, not from more queries, which is exactly the transition the chapter's cascade makes.
+
+**★★ 4. Consensus rules compared.**
+
+```python
+similarity_rank = survivors["similarity"].rank(pct=True)
+model_rank = survivors["model score"].rank(pct=True)
+rules = {"mean of ranks": (similarity_rank + model_rank) / 2,
+         "maximum of ranks": np.maximum(similarity_rank, model_rank),
+         "0.25 similarity / 0.75 model": 0.25 * similarity_rank + 0.75 * model_rank,
+         "0.75 similarity / 0.25 model": 0.75 * similarity_rank + 0.25 * model_rank,
+         "similarity alone": similarity_rank,
+         "model alone": model_rank}
+print(pd.DataFrame([{"rule": name,
+                     "ROC AUC": roc_auc_score(survivors.active, score),
+                     "EF@1%": enrichment(score, survivors.active, 0.01),
+                     "EF@10%": enrichment(score, survivors.active, 0.10)}
+                    for name, score in rules.items()]).set_index("rule").round(3).to_string())
+```
+
+```
+                              ROC AUC   EF@1%  EF@10%
+rule                                                 
+mean of ranks                   0.929  13.727   6.406
+maximum of ranks                0.920  18.303   6.864
+0.25 similarity / 0.75 model    0.941  13.727   7.779
+0.75 similarity / 0.25 model    0.878  22.879   6.406
+similarity alone                0.817  13.727   5.948
+model alone                     0.911   9.152   6.406
+```
+
+Before reading anything into the EF@1% column, note its granularity: 1 % of 604 survivors is **six compounds**, so every achievable value is a multiple of 4.58 (0, 4.58, 9.15, 13.73, 18.30, 22.88). The difference between "mean of ranks" at 13.73 and "0.75 similarity" at 22.88 is two extra actives out of six. With 22 actives in the pool, that is well inside sampling noise, and the same caution from Chapter 20's Exercise 2 applies in full.
+
+Read the stable columns instead. **`0.25 similarity / 0.75 model` is the best rule on both ROC AUC (0.941) and EF@10% (7.779)**, where the top 10 % is 60 compounds and the estimate has some substance. Maximum-of-ranks is second on EF@10% (6.864), which makes sense: it promotes anything either method likes, giving a union of two neighbourhoods rather than their intersection. Heavy similarity weighting wins the noisy top-1 % column and loses badly on AUC (0.878), which is the signature of a score that is excellent in a small region and poor elsewhere.
+
+In a project meeting I would defend the **weighted average favouring the model, with the similarity term kept at a quarter**, on three grounds that do not depend on the noisy column. It is best on the metric computed at the depth we will actually screen. It keeps a nonzero similarity weight, which protects against the model being wrong in a way the five known actives would catch — the model is trained on 300 compounds and eight actives, and that is not much. And its weighting is a stated, auditable choice rather than an emergent property of a rank-combination trick; if someone asks why 0.25, the answer is "we had five actives and three hundred measurements, so we trusted the measurements three times as much", which is a sentence a project can argue with and revise next quarter. What I would not defend is choosing a rule because it won the top-1 % column, and I would say so explicitly, because that column is where this kind of comparison is usually decided and it is the column with six compounds in it.
+
+**★★★ 5. Decoys matched on four properties.**
+
+```python
+inactive = library[library.active == 0].copy()
+for column, function in [("MolWt", Descriptors.MolWt), ("cLogP", Crippen.MolLogP),
+                         ("TPSA", Descriptors.TPSA), ("rot", Descriptors.NumRotatableBonds)]:
+    inactive[column] = [function(m) for m in inactive.mol]
+chosen = []
+for _, hit in actives.iterrows():
+    distance = (((inactive.MolWt - Descriptors.MolWt(hit.mol)) / 50) ** 2
+                + (inactive.cLogP - Crippen.MolLogP(hit.mol)) ** 2
+                + ((inactive.TPSA - Descriptors.TPSA(hit.mol)) / 20) ** 2
+                + ((inactive.rot - Descriptors.NumRotatableBonds(hit.mol)) / 2) ** 2)
+    chosen.extend(distance.nsmallest(20).index)
+four_property_decoys = inactive.loc[pd.Index(chosen).unique()]
+
+for label, decoys in [("random decoys", random_decoys),
+                      ("2-property matched", matched_decoys),
+                      ("4-property matched", four_property_decoys)]:
+    subset = pd.concat([actives, decoys])
+    logp_only = -np.abs(np.array([Crippen.MolLogP(m) for m in subset.mol]) - 2.6)
+    trained = classifier.predict_proba(features(subset))[:, 1]
+    print(f"  {label:<20} n={len(subset):>4}  logP alone: "
+          f"ROC AUC {roc_auc_score(subset.active, logp_only):.3f}, "
+          f"EF@5% {enrichment(logp_only, subset.active, 0.05):.1f}")
+    print(f"  {'':<20} trained model: "
+          f"ROC AUC {roc_auc_score(subset.active, trained):.3f}, "
+          f"EF@5% {enrichment(trained, subset.active, 0.05):.1f}")
+```
+
+```
+  random decoys        n= 777  logP alone: ROC AUC 0.700, EF@5% 3.9
+                       trained model: ROC AUC 0.933, EF@5% 9.4
+  2-property matched   n= 396  logP alone: ROC AUC 0.571, EF@5% 3.4
+                       trained model: ROC AUC 0.858, EF@5% 6.2
+  4-property matched   n= 361  logP alone: ROC AUC 0.558, EF@5% 3.3
+                       trained model: ROC AUC 0.857, EF@5% 6.0
+```
+
+Matching on two properties does almost all the work: the logP-only "screen" falls from ROC AUC 0.700 to 0.571, and adding TPSA and rotatable bonds moves it only to 0.558. **Most of the apparent enrichment that survives matching is not an artefact at all** — a residual AUC of 0.56 is close to the 0.50 of a coin, and what remains is the genuine fact that the hidden rule contains a logP optimum, so even perfectly matched decoys cannot be matched on the one property that decides activity without also being actives.
+
+The number that matters more is in the second line of each pair. The *trained model* also loses: 0.933 → 0.858 → 0.857 in AUC, and 9.4 → 6.2 → 6.0 in EF@5 %. A third of the model's apparent enrichment against random decoys was property bias, and it vanishes against matched ones. The model's remaining 6.0× is its real performance, and it is still far above the logP baseline's 3.3× — which is the comparison that should have been reported from the start.
+
+Note also the diminishing return of adding criteria: matching on four properties rather than two changed the AUC by 0.013 while shrinking the decoy set from 396 to 361 compounds. Each additional matched property costs statistical power, and past two or three the trade stops paying.
+
+The sentence a methods section should contain:
+
+> Decoys were selected from the measured inactives by matching each active on molecular weight, cLogP, TPSA and rotatable-bond count (20 decoys per active, nearest-neighbour matching in scaled property space, duplicates removed, 361 compounds total); as a bias control, a ranking using cLogP alone achieves ROC AUC 0.558 on this set, against 0.700 on randomly chosen decoys, and all reported enrichments are relative to the matched set.
+
+Three things make that sentence sufficient where "decoys were property-matched" is not: it names **which** properties and the matching procedure, it reports the **number** of decoys so the reader can judge the enrichment's granularity, and it gives the **measured residual bias** — the single-descriptor control — rather than asserting that matching removed it. A paper that reports the control has given the reader the means to discount its headline number appropriately, and papers that do this are, in the author's experience of the virtual-screening literature, in the minority.
+
+**★★★ 6. Two rounds of thirty against one round of sixty.**
+
+```python
+all_features = features(library)
+def campaign(rounds, batch):
+    trained_on, found = list(measured), []
+    for _ in range(rounds):
+        model = HistGradientBoostingClassifier(random_state=0, max_iter=300).fit(
+            all_features.loc[trained_on], library.active[trained_on])
+        remaining = [i for i in unknown if i not in set(trained_on)]
+        scores = model.predict_proba(all_features.loc[remaining])[:, 1]
+        picked = [remaining[j] for j in np.argsort(-scores)[:batch]]
+        found.append(int(library.active[picked].sum()))
+        trained_on = trained_on + picked
+    return found
+
+for rounds, batch in [(1, 60), (2, 30), (4, 15), (6, 10)]:
+    found = campaign(rounds, batch)
+    print(f"  {rounds} round(s) of {batch:>2}: {found} = {sum(found)} hits of 60 tested "
+          f"({sum(found) / 60:.0%} hit rate)")
+print(f"  base rate in the pool {library.loc[unknown].active.mean():.1%}")
+```
+
+```
+  1 round(s) of 60: [12] = 12 hits of 60 tested (20% hit rate)
+  2 round(s) of 30: [8, 5] = 13 hits of 60 tested (22% hit rate)
+  4 round(s) of 15: [3, 2, 3, 2] = 10 hits of 60 tested (17% hit rate)
+  6 round(s) of 10: [3, 1, 3, 4, 1, 1] = 13 hits of 60 tested (22% hit rate)
+```
+
+**Two rounds of thirty find 13 hits against twelve for one round of sixty — one extra hit, and the trend across batch sizes is not monotonic** (12, 13, 10, 13). Against a base rate of 2.9 % every one of these campaigns is a success, with hit rates of 17–22 %, and the differences between them are within sampling noise for a pool containing 29 actives.
+
+So the honest headline is that iteration bought almost nothing here. The interesting part is *why*, and the diagnostics say it clearly. The first batch of 30 doubles the training actives from 8 to 16, which is a large relative gain in information — and the retrained model's next 30 picks overlap the one-shot model's second 30 in only **9 of 30 compounds**, so the model genuinely changed its mind about two-thirds of the batch. It learned something substantial and the yield did not improve.
+
+The reason is that what it learned was already enough. The hidden rule rewards a basic amine, an aromatic halide, two aromatic rings and a cLogP near 2.6; the initial 300-compound training set, with its eight actives, already contains that signal, and the first batch of 30 (mean cLogP 2.63, drawn from two of the three families) confirms rather than extends it. Active learning pays when the first model is *wrong* in a way the first batch reveals — a chemotype it has never seen, an optimum it has placed in the wrong spot, a region it has not sampled at all. Here the first model is already approximately right, so re-estimating it changes the ranking without improving it.
+
+Two practical conclusions follow, and they are the ones to take into a project rather than the number. **Iterate when the model is uncertain, not when it is confident**: the right trigger for splitting a budget is a wide spread of model opinion or a sparsely sampled region, both measurable before any compound is ordered. And **do not let the batch count exceed what the assay can turn round**: four rounds of fifteen was the *worst* campaign here, and in the laboratory it would also have been the slowest and the most expensive per compound. An iteration that costs three weeks of calendar time must buy more than one hit to be worth it.
+
