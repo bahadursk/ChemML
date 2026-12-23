@@ -63,6 +63,8 @@ names = [n for n, _ in Descriptors.descList]
 X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
                   for m in merged.mol], columns=names)
 X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]          # Chapter 14's tame() step: Ipc and its relatives
+X[huge] = np.log1p(X[huge].clip(lower=0))
 y = merged.logS.to_numpy()
 X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 folds = KFold(5, shuffle=True, random_state=0)
@@ -175,7 +177,7 @@ for label, colour in [("Ridge (Chapter 14)", OCEAN), ("Random forest", CORAL),
                     -validation_scores.mean(axis=1) + validation_scores.std(axis=1),
                     color=colour, alpha=0.15)
 ax.set(xlabel="training compounds", ylabel="cross-validated RMSE (log units)",
-       yscale="log", title="Learning curves on the solubility data")
+       title="Learning curves on the solubility data")
 ax.legend(frameon=False)
 for s in ("top", "right"):
     ax.spines[s].set_visible(False)
@@ -188,11 +190,14 @@ table.index.name = "training compounds"
 print(table.round(3).to_string())
 ```
 
-Two different lessons are in that picture, which is why the vertical axis is logarithmic.
+Read the curves from left to right. At 107 compounds the *least* flexible model wins — ridge at 0.855 against 0.896 for the forest and 0.937 for boosting — because there is not yet enough data to support the ensembles' capacity. The lines cross between 300 and 400 compounds, and from there the ensembles pull ahead and stay ahead. That crossing point is a property of this dataset and these features, and Chapter 18 measures it deliberately.
 
-The first is the ridge curve's left-hand end. With a hundred compounds and 199 descriptors there are more columns than rows, the cross-validated penalty is chosen on almost no data, and the model's error is in the hundreds of log units — not a bad model, an unusable one. It improves to around 3 to 5 log units by 300 to 500 compounds — still useless — and only settles onto its plateau of 0.71 once it has about 600. Any linear model fitted to fewer compounds than it has descriptors needs a penalty chosen deliberately, not by cross-validation on a handful of folds, and the ensembles' indifference to the same situation (0.9 log units at 107 compounds) is one of their quiet practical advantages.
+Then read the right-hand end, which is what the curve is usually drawn for. A curve still falling steeply says more compounds would help, and the cheapest improvement is measurement. A curve that has flattened says the features, not the data, are the limit — go back to Module 2 and compute something the model cannot currently see. Here all three are still drifting down over the last two hundred compounds, the ensembles from about 0.70 to 0.65, so more data would help a little; the flattening slope suggests better features would help more.
 
-The second is the right-hand end, which is what the curve is usually drawn for. A curve still falling steeply says more compounds would help, and the cheapest improvement is measurement. A curve that has flattened says the features, not the data, are now the limit — go back to Module 2 and compute something the model cannot currently see. Here all three curves are still drifting down slowly over the last two hundred compounds, the ensembles from about 0.70 to 0.65: more data would help a little, and better features would probably help more.
+```{admonition} ⚠️ One descriptor can ruin this plot
+:class: warning
+Before Chapter 14's `tame` step was applied, the ridge curve on this data read 357, 348, 3.7, 3.0, 4.7, 0.72, 0.71 — the small-sample points were wrong by three orders of magnitude, entirely because of the untransformed `Ipc` column. If a learning curve looks absurd at its left-hand end, suspect your feature matrix before your model.
+```
 
 ## Comparing models with error bars
 
@@ -214,7 +219,7 @@ print(f"\nper-fold advantage of boosting over ridge: mean {difference.mean():.3f
 
 Compare the two models *within* each fold rather than comparing their averages. Paired differences remove the part of the variation that comes from the fold being easy or hard, which is usually larger than the difference between the models — look at the spread of the fold scores, 0.55 to 0.92 for ridge, against the 0.04 that separates the two models' means.
 
-And then read the result honestly. Untuned boosting beats ridge by 0.037 log units on average, with a per-fold standard deviation of 0.073, and it wins in seven folds out of ten. That is a hint, not a finding. The sentence to write is "gradient boosting was slightly better on average, but the difference was within fold-to-fold variation", and then, if the difference matters to you, to tune both models properly and look again — which the next cell does for boosting alone and finds a clearer gap on the test set.
+And then read the result honestly. Untuned boosting beats ridge by 0.038 log units on average, with a per-fold standard deviation of 0.074, and it wins in seven folds out of ten. That is a hint, not a finding. The sentence to write is "gradient boosting was slightly better on average, but the difference was within fold-to-fold variation", and then, if the difference matters to you, to tune both models properly and look again — which the next cell does for boosting alone and finds a clearer gap on the test set.
 
 ```{code-cell} ipython3
 fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))

@@ -67,7 +67,30 @@ constant = all_desc.columns[all_desc.std() == 0]
 all_desc = all_desc.drop(columns=constant)
 print(f"{len(names)} descriptors computed; dropped {len(problem)} with "
       f"non-finite values and {len(constant)} constant; {all_desc.shape[1]} remain")
+print("\nthe five largest descriptor values in the set:")
+print(all_desc.abs().max().sort_values(ascending=False).head(5).to_string())
+```
 
+One of those numbers is not like the others. `Ipc` is an information-content index whose value grows exponentially with molecular size, and in this set it reaches 1.5 x 10^12 — nine orders of magnitude above every other descriptor. Standardise a column like that and one compound gets a z-score near 20 while everything else sits close to zero, and any linear model will spend its capacity on that single molecule. RDKit's own documentation warns about it, and it is the most common unnoticed landmine in a "just compute all the descriptors" pipeline.
+
+The fix is not to delete the column — the quantity is meaningful — but to put it on a scale where it behaves, and to state the rule rather than special-casing one name.
+
+```{code-cell} ipython3
+def tame(frame, limit=1e6):
+    """Log-transform descriptors whose magnitudes are astronomically large."""
+    frame = frame.copy()
+    huge = frame.columns[frame.abs().max() > limit]
+    frame[huge] = np.log1p(frame[huge].clip(lower=0))
+    return frame, list(huge)
+
+all_desc, transformed = tame(all_desc)
+print(f"log-transformed: {transformed}")
+print(f"largest descriptor value now: {all_desc.abs().max().max():.1f}")
+```
+
+Every later chapter that computes the full descriptor set repeats this step. It matters more than it looks: without it, a ridge regression fitted to a couple of hundred of these compounds produces errors in the *hundreds* of log units, and with it the same model behaves — a difference caused entirely by one column.
+
+```{code-cell} ipython3
 y = merged.logS.to_numpy()
 X_train, X_test, y_train, y_test = train_test_split(all_desc, y, test_size=0.2, random_state=42)
 folds = KFold(5, shuffle=True, random_state=0)
@@ -206,7 +229,7 @@ for k in sizes:
 print(pd.DataFrame(filter_scores).set_index("descriptors kept").round(3).to_string())
 ```
 
-The curve has a minimum, and it is not at the right-hand end: 80 descriptors score 0.746 while all 199 score 0.824, and the standard deviation across folds nearly triples when every column is used. The last columns add variance faster than signal. Where the minimum falls depends on the dataset — here it is 80, elsewhere it may be 8 — so plot this curve for your own data instead of adopting someone else's number. Note also that ridge on all 199 descriptors reached 0.707, better than any of these subsets: shrinking coefficients and discarding columns are alternative ways of spending the same statistical budget.
+The curve has a minimum, and it is not at the right-hand end: 80 descriptors score 0.751 while all 199 score 0.844, and the standard deviation across folds nearly triples when every column is used. The last columns add variance faster than signal. Where the minimum falls depends on the dataset — here it is 80, elsewhere it may be 8 — so plot this curve for your own data instead of adopting someone else's number. Note also that ridge on all 199 descriptors reached 0.707, better than any of these subsets: shrinking coefficients and discarding columns are alternative ways of spending the same statistical budget.
 
 ## Selection inside the cross-validation loop
 
@@ -234,7 +257,7 @@ print(f"honest test-set RMSE       : "
       f"{root_mean_squared_error(y_test, honest_pipeline.predict(X_test)):.3f}")
 ```
 
-With 199 descriptors, 893 compounds and a strong signal, the leak here is invisible: 0.898 against 0.899. Do not take that as permission. The size of the leak grows with the number of candidate descriptors, shrinks with the number of compounds, and explodes when the signal is weak — which is exactly the regime where people reach for feature selection in the first place. The next cell puts those conditions together: a hundred compounds, five hundred descriptors, and no signal at all.
+With 199 descriptors, 893 compounds and a strong signal, the leak here is invisible: both procedures give 0.895. Do not take that as permission. The size of the leak grows with the number of candidate descriptors, shrinks with the number of compounds, and explodes when the signal is weak — which is exactly the regime where people reach for feature selection in the first place. The next cell puts those conditions together: a hundred compounds, five hundred descriptors, and no signal at all.
 
 ```{code-cell} ipython3
 small = 100                            # a realistically small QSAR set

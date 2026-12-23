@@ -60,6 +60,8 @@ names = [n for n, _ in Descriptors.descList]
 X = pd.DataFrame([dict(zip(names, Descriptors.CalcMolDescriptors(m).values()))
                   for m in compounds.mol], columns=names)
 X = X.loc[:, np.isfinite(X.to_numpy()).all(axis=0) & (X.std() > 0).to_numpy()]
+huge = X.columns[X.abs().max() > 1e6]          # Chapter 14's tame() step
+X[huge] = np.log1p(X[huge].clip(lower=0))
 y = compounds.logS.to_numpy()
 X_train, X_test, y_train, y_test, train_rows, test_rows = train_test_split(
     X, y, compounds.index, test_size=0.2, random_state=42)
