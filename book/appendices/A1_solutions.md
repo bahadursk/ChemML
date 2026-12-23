@@ -3629,3 +3629,330 @@ The "2D PCA variance" column rises with *n* — 0.278, 0.409, 0.492 — which lo
 
 **What this implies for maps of million-compound collections** is blunt. At *n* = 10⁶ the constraint-to-freedom ratio is 250,000 times worse than at *n* = 50, and the fidelity numbers above are already down to 0.58 by *n* = 1000. A t-SNE or UMAP of a million compounds is not a faithful map of anything; it is a picture whose local neighbourhoods may be meaningful — the methods do still optimise those — and whose global arrangement, gaps, arms and islands are the plane's way of coping, not features of the chemistry. Treat such a plot as a browsing interface, never as a measurement. If the question is "how far apart are these two series" or "does this compound sit outside the collection", answer it in the original space, with distances, where the question has an answer.
 
+
+## Chapter 13 · A First QSAR Model End to End
+
+**Setup.** The chapter's dataset, descriptors and split. Chapters 13 to 22 all start from this block.
+
+```python
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from rdkit import Chem, RDLogger
+from rdkit.Chem import Descriptors
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import KFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+RDLogger.DisableLog("rdApp.*")
+OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
+
+def find_data(name):
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        candidate = base / "data" / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(name)
+
+raw = pd.read_csv(find_data("esol_delaney.csv"))
+data = raw.rename(columns={"measured log solubility in mols per litre": "logS",
+                           "ESOL predicted log solubility in mols per litre": "esol_published",
+                           "Compound ID": "name"})[["name", "smiles", "logS", "esol_published"]]
+data["mol"] = [Chem.MolFromSmiles(s) for s in data.smiles]
+data["inchikey"] = [Chem.MolToInchiKey(m) for m in data.mol]
+merged = (data.groupby("inchikey")
+              .agg(name=("name", "first"), smiles=("smiles", "first"),
+                   logS=("logS", "median"), esol_published=("esol_published", "median"),
+                   n_measurements=("logS", "size"))
+              .reset_index())
+merged["mol"] = [Chem.MolFromSmiles(s) for s in merged.smiles]
+
+DESCRIPTORS = {
+    "MolLogP": Descriptors.MolLogP, "MolWt": Descriptors.MolWt, "TPSA": Descriptors.TPSA,
+    "NumRotatableBonds": Descriptors.NumRotatableBonds,
+    "NumHDonors": Descriptors.NumHDonors, "NumHAcceptors": Descriptors.NumHAcceptors,
+    "RingCount": Descriptors.RingCount, "FractionCSP3": Descriptors.FractionCSP3,
+    "AromaticProportion": lambda m: (sum(a.GetIsAromatic() for a in m.GetAtoms())
+                                     / max(m.GetNumHeavyAtoms(), 1)),
+}
+X = pd.DataFrame([{k: f(m) for k, f in DESCRIPTORS.items()} for m in merged.mol])
+y = merged.logS.to_numpy()
+X_train, X_test, y_train, y_test, idx_train, idx_test = train_test_split(
+    X, y, merged.index, test_size=0.2, random_state=42)
+
+def fit_linear(columns, Xtr=X_train, Xte=X_test, ytr=y_train, yte=y_test):
+    """Fit, predict and return RMSE, R2 and the standardised coefficients."""
+    pipeline = Pipeline([("scale", StandardScaler()),
+                         ("model", LinearRegression())]).fit(Xtr[columns], ytr)
+    predicted = pipeline.predict(Xte[columns])
+    coefficients = pd.Series(pipeline.named_steps["model"].coef_,
+                             index=columns).sort_values(key=abs, ascending=False)
+    return (root_mean_squared_error(yte, predicted), r2_score(yte, predicted),
+            coefficients, predicted)
+
+print(f"{len(merged)} unique compounds, train {len(X_train)}, test {len(X_test)}")
+```
+
+**★ 1. Dropping cLogP.**
+
+```python
+rmse_full, r2_full, coef_full, predicted_full = fit_linear(list(X.columns))
+print(f"all nine:  RMSE {rmse_full:.3f}, R2 {r2_full:.3f}")
+print(coef_full.round(3).to_string())
+
+without = [c for c in X.columns if c != "MolLogP"]
+rmse_cut, r2_cut, coef_cut, _ = fit_linear(without)
+print(f"\nwithout MolLogP: RMSE {rmse_cut:.3f} ({rmse_cut - rmse_full:+.3f}), R2 {r2_cut:.3f}")
+print(coef_cut.round(3).to_string())
+```
+
+```
+all nine:  RMSE 0.996, R2 0.791
+MolLogP              -1.586
+TPSA                 -0.355
+NumHAcceptors         0.327
+RingCount            -0.285
+MolWt                -0.282
+NumHDonors           -0.150
+NumRotatableBonds    -0.135
+AromaticProportion   -0.046
+FractionCSP3          0.012
+
+without MolLogP: RMSE 1.074 (+0.078), R2 0.757
+MolWt                -1.433
+NumHAcceptors         0.883
+NumRotatableBonds    -0.602
+RingCount            -0.536
+TPSA                  0.397
+NumHDonors            0.173
+FractionCSP3          0.153
+AromaticProportion   -0.105
+```
+
+Removing the single most important descriptor costs **0.078 log units** of RMSE, from 0.996 to 1.074 — an 8 % degradation, and R² falls from 0.791 to 0.757. That is much less than most people predict for deleting a feature whose standardised coefficient (−1.59) is four and a half times the next largest.
+
+**MolWt takes over**, with its coefficient growing from −0.282 to −1.433, a factor of five. `NumHAcceptors` nearly triples, from 0.327 to 0.883, and `NumRotatableBonds` and `RingCount` roughly quadruple.
+
+What this shows is redundancy doing its job. cLogP is itself computed from an atom-typing table — it is a weighted count of carbons against heteroatoms — so the remaining descriptors can reconstruct most of it: molecular weight and ring count stand in for the carbon skeleton, and the acceptor count and TPSA for the heteroatoms. The model does not lose the *information*; it loses the convenient packaging of it, and has to rebuild an approximation from four descriptors instead of reading one.
+
+Two cautions follow, both about interpretation rather than accuracy. First, the coefficient of a descriptor in a correlated set is not its importance: TPSA's coefficient actually **changes sign** between the two fits, from −0.355 to +0.397, which is a red flag for anyone reading coefficients as physical effects. Second, "this feature is essential" and "deleting this feature hurts a lot" are different claims, and only the second is testable this way. Chapter 20 returns to this with permutation importance, which has the same problem for the same reason.
+
+**★ 2. Five seeds.**
+
+```python
+seeds, scores = (0, 1, 7, 42, 2024), []
+for seed in seeds:
+    a, b, c, d, _, _ = train_test_split(X, y, merged.index, test_size=0.2,
+                                        random_state=seed)
+    rmse, _, _, _ = fit_linear(list(X.columns), a, b, c, d)
+    scores.append(rmse)
+    print(f"  seed {seed:>5}: test RMSE {rmse:.3f}")
+print(f"  spread {min(scores):.3f}-{max(scores):.3f} = {max(scores) - min(scores):.3f}; "
+      f"mean {np.mean(scores):.3f}, sd {np.std(scores, ddof=1):.3f}")
+```
+
+```
+  seed     0: test RMSE 0.984
+  seed     1: test RMSE 0.955
+  seed     7: test RMSE 0.962
+  seed    42: test RMSE 0.996
+  seed  2024: test RMSE 0.963
+  spread 0.955-0.996 = 0.041; mean 0.972, sd 0.017
+```
+
+Five numbers between 0.955 and 0.996, a spread of **0.041** log units with a standard deviation of 0.017. The seed we happen to use throughout the book, 42, gives the worst of the five.
+
+The implication for single-number comparisons is direct and uncomfortable. **Any reported difference smaller than about 0.04 log units on this dataset is indistinguishable from a different choice of split.** A paper claiming that model A at 0.95 beats model B at 0.98 has, on this evidence, claimed nothing — the same model gives both numbers depending on the seed. And because 1,117 compounds is a *large* dataset by QSAR standards, the effect is worse elsewhere: on a 200-compound set, Chapter 19 shows the spread widening considerably.
+
+Two things to do about it. Report the mean and standard deviation over several splits rather than one number, as Chapter 23 does with 25 splits. And when comparing two models, compare them *on the same splits* and look at the paired difference, which cancels most of the split-to-split variation and has far more power than comparing two independent averages.
+
+(Note also that 0.041 is wider than the entire benefit of adding a descriptor in Exercise 4 and comparable to the cost of deleting cLogP in Exercise 1. The noise floor of the evaluation is the scale against which every modelling decision in this chapter has to be read.)
+
+**★★ 3. Against the published ESOL model.**
+
+```python
+published = merged.esol_published.to_numpy()[idx_test]
+print(f"  ours  RMSE {root_mean_squared_error(y_test, predicted_full):.3f}  "
+      f"R2 {r2_score(y_test, predicted_full):.3f}")
+print(f"  ESOL  RMSE {root_mean_squared_error(y_test, published):.3f}  "
+      f"R2 {r2_score(y_test, published):.3f}")
+
+error_ours = np.abs(predicted_full - y_test)
+error_esol = np.abs(published - y_test)
+print(f"  correlation between the two error vectors: "
+      f"{np.corrcoef(error_ours, error_esol)[0, 1]:.3f}")
+worst_ours = set(np.argsort(error_ours)[-10:])
+worst_esol = set(np.argsort(error_esol)[-10:])
+print(f"  worst-ten overlap: {len(worst_ours & worst_esol)} of 10")
+names = merged.name.to_numpy()[idx_test]
+for i in sorted(worst_ours & worst_esol, key=lambda i: -error_ours[i]):
+    print(f"    {names[i][:30]:<30} measured {y_test[i]:6.2f}  "
+          f"ours {predicted_full[i]:6.2f}  ESOL {published[i]:6.2f}")
+
+fig, ax = plt.subplots(figsize=(5.8, 5.6))
+limits = (-12, 3)
+ax.plot(limits, limits, color="0.7", lw=1)
+ax.scatter(y_test, predicted_full, s=26, alpha=0.7, color=OCEAN, label="ours (9 descriptors)")
+ax.scatter(y_test, published, s=26, alpha=0.7, color=CORAL, label="published ESOL")
+ax.set(xlabel="measured log S", ylabel="predicted log S", xlim=limits, ylim=limits)
+ax.legend(frameon=False)
+plt.tight_layout()
+```
+
+```
+  ours  RMSE 0.996  R2 0.791
+  ESOL  RMSE 0.962  R2 0.805
+  correlation between the two error vectors: 0.757
+  worst-ten overlap: 6 of 10
+    alloxantin                     measured  -1.99  ours   1.59  ESOL   0.92
+    Napthacene                     measured  -8.60  ours  -5.87  ESOL  -5.57
+    2,6-Dimethylpyridine           measured   0.45  ours  -1.85  ESOL  -2.10
+    4-hydroxypyridine              measured   1.02  ours  -1.25  ESOL  -1.66
+    2-Hydroxypyridine              measured   1.02  ours  -1.25  ESOL  -1.66
+    2,3-Dimethylpyridine           measured   0.38  ours  -1.85  ESOL  -2.07
+```
+
+The published model is slightly better — 0.962 against 0.996 — and the gap, 0.034, is **smaller than the seed-to-seed spread of Exercise 2**. On this test set the two models are indistinguishable. (Delaney's model also had the advantage of being fitted on these very compounds, so this is not a held-out comparison for it at all.)
+
+The more interesting result is that **the two models fail on the same molecules**: their absolute-error vectors correlate at 0.757, and six of their worst ten are shared. Four categories appear in that shared list.
+
+*Polyhydroxylated heterocycles.* Alloxantin is predicted 3.6 log units too soluble by our model and 2.9 by ESOL. Both models see many hydrogen-bond donors and acceptors and a low cLogP and conclude "very soluble"; the compound is in fact a hydrogen-bonded solid whose crystal lattice costs more energy to break than solvation returns. No descriptor in either model measures lattice energy, which is the single largest systematic gap in descriptor-based solubility prediction.
+
+*Large fused aromatics.* Naphthacene is predicted 2.7 log units too soluble. Same mechanism, opposite chemistry: flat, rigid, highly crystalline.
+
+*Small aromatic bases.* The dimethylpyridines and hydroxypyridines are predicted 2.2 to 2.3 log units too *insoluble*. These compounds are partly protonated or strongly hydrogen-bonding in water, and a neutral-form cLogP does not know that.
+
+Note the last pair carefully: **2-hydroxypyridine and 4-hydroxypyridine receive identical predictions from our model** (−1.25 each), because they have identical values for all nine descriptors. They are constitutional isomers that differ only in substitution position, which no bulk property distinguishes. They also have identical measured values here, so the model is not penalised — but the lesson stands for the general case, and it is the lesson of Chapter 11's homologues in a different costume.
+
+The overlap is the point. Two independently constructed descriptor-based models, built decades apart, fail on the same compounds for the same reason: both are missing the solid state. Ensembling them would not help. This is the kind of error that an **applicability domain** (Chapter 16) must flag and that no amount of model tuning will remove.
+
+**★★ 4. Adding a descriptor, honestly.**
+
+```python
+candidates = {
+    "NumAromaticRings": Descriptors.NumAromaticRings,
+    "halogens": lambda m: sum(a.GetSymbol() in ("F", "Cl", "Br", "I")
+                              for a in m.GetAtoms()),
+    "BertzCT": Descriptors.BertzCT,
+    "NumSaturatedRings": Descriptors.NumSaturatedRings,
+    "HeavyAtomCount": Descriptors.HeavyAtomCount,
+}
+extended = pd.concat(
+    [X, pd.DataFrame([{k: f(m) for k, f in candidates.items()} for m in merged.mol])],
+    axis=1)
+folds = KFold(5, shuffle=True, random_state=0)
+
+def cv_rmse(columns, frame):
+    scores = cross_val_score(
+        Pipeline([("scale", StandardScaler()), ("model", LinearRegression())]),
+        frame.loc[idx_train, columns], y_train, cv=folds,
+        scoring="neg_root_mean_squared_error")
+    return -scores.mean(), scores.std()
+
+baseline, baseline_sd = cv_rmse(list(X.columns), X)
+print(f"  baseline nine descriptors: CV RMSE {baseline:.3f} (sd {baseline_sd:.3f})")
+for name in candidates:
+    mean, sd = cv_rmse(list(X.columns) + [name], extended)
+    print(f"  + {name:<18} CV RMSE {mean:.3f} (sd {sd:.3f})  change {mean - baseline:+.3f}")
+
+rmse_extra, r2_extra, coef_extra, _ = fit_linear(
+    list(X.columns) + ["NumAromaticRings"],
+    extended.loc[idx_train], extended.loc[idx_test])
+print(f"\n  confirmed once on the test set: RMSE {rmse_extra:.3f} "
+      f"(was {rmse_full:.3f}), R2 {r2_extra:.3f}")
+```
+
+```
+  baseline nine descriptors: CV RMSE 0.977 (sd 0.068)
+  + NumAromaticRings   CV RMSE 0.969 (sd 0.060)  change -0.008
+  + halogens           CV RMSE 0.979 (sd 0.070)  change +0.002
+  + BertzCT            CV RMSE 0.978 (sd 0.068)  change +0.001
+  + NumSaturatedRings  CV RMSE 0.970 (sd 0.064)  change -0.008
+  + HeavyAtomCount     CV RMSE 0.978 (sd 0.071)  change +0.001
+
+  confirmed once on the test set: RMSE 0.972 (was 0.996), R2 0.801
+```
+
+**No descriptor helps.** The best two, `NumAromaticRings` and `NumSaturatedRings`, improve cross-validated RMSE by 0.008 log units. The fold-to-fold standard deviation is 0.068. The "improvement" is an eighth of the noise in the measurement of the improvement, which is to say it is not an improvement.
+
+The test-set confirmation illustrates exactly the trap the exercise is designed to set. On the held-out set, adding `NumAromaticRings` improves RMSE from 0.996 to **0.972** — a gain of 0.024, three times what cross-validation predicted, and an R² that rises from 0.791 to 0.801. It is extremely tempting to report that number. It would be wrong to: Exercise 2 showed that the seed-to-seed spread of this very model is 0.041, so a 0.024 difference on one test set is well inside the range you would get from reshuffling. The cross-validated estimate, which averages five folds, is the more reliable of the two, and it said the descriptor does nothing.
+
+The general rule the chapter is arguing for, stated as a procedure: **select on cross-validation, confirm once on the test set, and if the two disagree, believe the cross-validation.** The test set has one draw and no error bar; the cross-validation has five and reports its own spread. A single held-out number is for detecting disasters, not for ranking near-equivalent options.
+
+Why does nothing help? Because all nine original descriptors already measure size, polarity and aromaticity, and the candidates are nearly linear combinations of them — `HeavyAtomCount` correlates with `MolWt` at 0.99, `NumAromaticRings` with `AromaticProportion` and `RingCount`. What the model is missing is not another count of the same things. It is the solid state, which Exercise 3 identified and which no 2D descriptor supplies.
+
+**★★★ 5. A narrower range.**
+
+```python
+soluble = (merged.logS > -4).to_numpy()
+print(f"  {soluble.sum()} of {len(merged)} compounds have logS > -4")
+print(f"  spread of the label: {y[soluble].std():.3f} against {y.std():.3f} for the whole set")
+
+Xn, yn = X[soluble], y[soluble]
+a, b, c, d = train_test_split(Xn, yn, test_size=0.2, random_state=42)
+rmse_narrow, r2_narrow, _, _ = fit_linear(list(X.columns), a, b, c, d)
+print(f"\n  narrow model: RMSE {rmse_narrow:.3f}, R2 {r2_narrow:.3f}  "
+      f"(mean-prediction baseline {d.std():.3f})")
+print(f"  full model:   RMSE {rmse_full:.3f}, R2 {r2_full:.3f}  "
+      f"(mean-prediction baseline {y_test.std():.3f})")
+print(f"  skill over that baseline: narrow {1 - rmse_narrow / d.std():.1%}, "
+      f"full {1 - rmse_full / y_test.std():.1%}")
+inside = y_test > -4
+print(f"\n  the FULL model, scored only on its own {inside.sum()} test compounds "
+      f"with logS > -4: RMSE {root_mean_squared_error(y_test[inside], predicted_full[inside]):.3f}")
+```
+
+```
+  776 of 1117 compounds have logS > -4
+  spread of the label: 1.268 against 2.095 for the whole set
+
+  narrow model: RMSE 0.751, R2 0.622  (mean-prediction baseline 1.222)
+  full model:   RMSE 0.996, R2 0.791  (mean-prediction baseline 2.176)
+  skill over that baseline: narrow 38.5%, full 54.3%
+
+  the FULL model, scored only on its own 160 test compounds with logS > -4: RMSE 0.960
+```
+
+The narrow model's RMSE is **0.751** against the full model's 0.996 — a 25 % improvement, and the kind of number that gets reported as progress.
+
+It is an artefact, and the baseline proves it. Restricting to logS > −4 cuts the label's standard deviation from 2.095 to 1.268, so predicting the mean for every compound — a model with no features at all — already achieves an RMSE of 1.222 on the narrow test set, against 2.176 on the full one. Measured as skill over that baseline, the narrow model captures **38.5 %** of the available variation and the full model **54.3 %**. The narrow model is substantially *worse*, and its R² says so too: 0.622 against 0.791.
+
+The last line is the check that makes this concrete. Take the full model, untouched, and score it only on the 160 test compounds that fall in the narrow range: **0.960**. The narrow model reaches 0.751 on its own test set, so on the face of it the specialist still wins by 0.21. But the two test sets are not the same set of molecules, and the narrow model's baseline is much easier — which is why the skill comparison, 38.5 % against 54.3 %, is the one to trust. What the restriction actually buys is a smaller number for the same quality of fit, at the cost of being unable to say anything at all about the other 341 compounds.
+
+The general lesson, and the reason this is a three-star exercise: **RMSE is not comparable across datasets with different label spreads.** Any time a model's score improves after a subset is removed, check the spread of the label and the mean-prediction baseline before concluding anything. "We restricted the dataset to the relevant range and accuracy improved" is one of the most common ways a QSAR paper misleads without stating a single falsehood.
+
+There is a legitimate version of this move. If the decision you are supporting genuinely only concerns compounds above −4 — say a formulation screen where anything below that is discarded anyway — then a narrow model is the right tool, and the right way to report it is as skill over the narrow-range baseline, never as an RMSE compared with a full-range model.
+
+**★★★ 6. A model card, and what the literature leaves out.**
+
+**Model card — nine-descriptor linear solubility model (this chapter)**
+
+| | |
+|---|---|
+| **Purpose** | Estimate aqueous solubility (log S, mol/L) for small organic molecules, to triage compounds before measurement. Teaching model; not for decisions. |
+| **Training data** | Delaney (2004) ESOL set via the DeepChem mirror, 1,128 records merged by InChIKey to 1,117 compounds; 893 in training, 224 held out (`random_state=42`). |
+| **Inputs** | Nine RDKit 2D descriptors from the neutral, largest-fragment, canonical structure: cLogP, MolWt, TPSA, rotatable bonds, HBD, HBA, ring count, fraction sp³, aromatic proportion. |
+| **Model** | Standardise, then ordinary least squares. No hyperparameters. |
+| **Performance** | Held-out RMSE 0.996, MAE 0.80, R² 0.791. Mean-prediction baseline 2.18; cLogP alone 1.23. Seed-to-seed spread of the RMSE, over five splits: 0.041. |
+| **Known failures** | Highly crystalline solids (fused aromatics, polyhydroxylated heterocycles) are predicted too soluble by 2–4 log units; small aromatic bases too insoluble by ~2. Constitutional isomers with identical descriptors get identical predictions. |
+| **Applicability** | Compounds resembling the training set: median MolWt 182, 0.8 % above 500 Da, 9 elements, no macrocycles, two peptide-like compounds. Salts, mixtures, polymers and inorganics are out of scope. |
+| **Uncertainty** | None reported by the model itself. Use the conformal intervals of Chapter 22 if an interval is needed. |
+| **Label provenance** | Literature values compiled from several sources; within this set, 11 compounds measured twice, agreeing to a median of 0.13 log units, worst case 1.03. Cross-laboratory disagreement for such data is typically ~0.5 log units. |
+
+**What a published QSAR paper typically does not tell you**, and what I would have to ask before using one. Reading the ESOL paper itself as the example, and generalising from the literature:
+
+- **The exact dataset, as a file.** A compound count and a citation are not a dataset. Without SMILES and values I cannot check overlap with my own test set, which is the single most common cause of an inflated published score.
+- **The standardisation recipe.** Were salts stripped, charges neutralised, tautomers canonicalised? Chapter 9's exercise 5 measured a 4.2 log unit swing in cLogP between the forms of one compound, so this is not a detail.
+- **The split.** Random, scaffold, time, or chosen by hand? A random split on a dataset containing homologous series is close to no split at all (Chapter 19).
+- **Whether the quoted score is from the split used for selection.** If descriptors or hyperparameters were chosen using the test set, the number is a training score wearing a test score's clothes.
+- **The spread.** One RMSE from one split, as Exercise 2 showed, carries ±0.04 of pure split noise on 1,100 compounds and more on smaller sets. Almost no paper reports it.
+- **The baseline.** What does predicting the mean achieve? What does cLogP alone achieve? Without these, "R² = 0.85" is uninterpretable.
+- **The applicability domain, stated numerically.** Not "drug-like compounds" but the property ranges, elements and scaffold classes represented.
+- **What the model gets wrong, by name.** The worst-predicted compounds are the most informative part of any QSAR paper and the part most often omitted.
+
+The questions I would put to the authors, in order: can you send the training and test sets as a file with SMILES and values; was any part of the reported test set used in feature or hyperparameter selection; and what is the standard deviation of your reported metric across resplits. If the answers to the first two are "no" and "yes", there is nothing to discuss. If the third is unknown, I would treat any difference under 0.1 log units between their model and mine as no difference at all.
+
