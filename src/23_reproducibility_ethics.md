@@ -16,7 +16,41 @@ The obligations that come with a model someone else will act on: making it repro
 
 A model that works is not yet a model anyone should use. Between a good cross-validation score and a decision that affects a patient, a worker or an ecosystem lie four questions that no metric answers. Can someone else obtain your numbers? Can a regulator follow your reasoning? Whose chemistry did your training data leave out? And should this particular model exist in public at all?
 
-None of these are soft questions, and none of them are optional. Reproducibility is measurable, regulatory expectations are written down, dataset bias is quantifiable from the dataset itself, and the dual-use question has an answer in the literature that should make anyone building generative models uncomfortable. This chapter treats all four as technical work, because that is what they are.
+None of these are soft questions, and none of them are optional. Reproducibility is measurable. Regulatory expectations are written down. Dataset bias is quantifiable from the dataset itself. And the dual-use question has an answer in the literature that should make anyone building generative models uncomfortable.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Four obligations that come with a usable model')
+cs.box(ax, 50, 80, "the model works. Four questions remain.", w=66, h=11, colour=cs.PLUM, wrap=56, fontsize=10.5, bold=True)
+for x, name, body, colour, ic in [(16, "can anyone repeat it?", "data hash, library versions, seeds", cs.OCEAN, "lock"),
+                                  (38, "can a regulator follow it?", "the five OECD principles, assembled", cs.SAGE, "document"),
+                                  (62, "whose chemistry is missing?", "measurable from the training set itself", cs.CORAL, "magnifier"),
+                                  (86, "should it be public?", "every scoring model inverts into a generator", cs.PLUM, "warning")]:
+    cs.box(ax, x, 62, name, w=21, h=15, colour=colour, wrap=20, fontsize=9.5, bold=True)
+    cs.icon(ax, x, 44, ic, size=7, colour=colour)
+    cs.detail(ax, x, 30, body, colour=colour, wrap=24, fontsize=8.5)
+cs.tip(ax, 50, 12, "All four are technical work, and all four are cheap while the work is fresh.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 23.1  The obligations that begin where the cross-validation ends.')
+```
+
+This chapter treats all four as technical work, because that is what they are.
 
 ```{code-cell} ipython3
 import hashlib, platform, sys
@@ -62,11 +96,25 @@ print(f"{len(compounds)} compounds loaded from {data_path.name}")
 
 "Reproducible" has a precise meaning: another person, given your inputs, obtains your outputs. Three things stand between a notebook and that property, and all three are cheap to fix once you know to look.
 
-The first is **the data snapshot**. "We used ChEMBL" is not a snapshot; ChEMBL changes with every release, compounds are deprecated, activities are corrected. The fix is a content hash of the exact file you used, recorded next to the results.
+The first is **the data snapshot**. "We used ChEMBL" is not a snapshot: ChEMBL changes with every release, compounds are deprecated, activities are corrected. The fix is a content hash of the exact file you used, recorded beside the results.
 
-The second is **the environment**. RDKit's descriptor list has grown across versions, scikit-learn has changed default parameters more than once, and NumPy 2 removed methods that NumPy 1 had. Code that ran last year may run today and give different numbers, which is worse than not running at all.
+The second is **the environment**. RDKit's descriptor list has grown across versions, scikit-learn has changed defaults more than once, and NumPy 2 removed methods NumPy 1 had. Code that ran last year may run today and give different numbers, which is worse than not running at all.
 
-The third is **every source of randomness**: the split, the model's initialisation, the bootstrap, the shuffle inside the cross-validator. Each needs an explicit seed, and the seeds need recording with everything else.
+The third is **every source of randomness**: the split, the model's initialisation, the bootstrap, the shuffle inside the cross-validator. Each needs an explicit seed, recorded with the rest.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The three things between a notebook and a reproduction')
+for x, name, body, colour, ic in [(20, "the data snapshot", "a content hash of the exact file", cs.OCEAN, "database"),
+                                  (50, "the environment", "every library version, pinned", cs.SAGE, "gear"),
+                                  (80, "every seed", "split, model, bootstrap, shuffle", cs.CORAL, "tick")]:
+    cs.box(ax, x, 80, name, w=27, h=12, colour=colour, wrap=25, fontsize=10, bold=True)
+    cs.icon(ax, x, 62, ic, size=8, colour=colour)
+    cs.detail(ax, x, 46, body, colour=colour, wrap=28, fontsize=9)
+cs.tip(ax, 50, 22, "Seven lines of JSON, written while the work is fresh, replace a week of archaeology later.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 23.2  Reproducibility is three artefacts, not a virtue.')
+```
+
 
 ```{code-cell} ipython3
 def file_digest(path, algorithm="sha256"):
@@ -147,7 +195,30 @@ print(f"worst single split for boosting: seed {int(results.loc[results.boosting.
       f"({results.boosting.max():.3f})")
 ```
 
-Read those numbers twice. The same model, the same data and the same hyperparameters produce test RMSEs spanning 0.529 to 0.700 depending only on which twenty per cent of the compounds happens to land in the test set — a range of 0.17 log units, wider than most of the improvements reported between competing methods in the literature. A paper quoting 0.53 and a paper quoting 0.70 can be describing identical work, and an author who runs five splits and reports the best has manufactured an improvement out of nothing.
+Read those numbers twice.
+
+The same model, the same data and the same hyperparameters produce test RMSEs spanning **0.529 to 0.700**, depending only on which twenty per cent of the compounds lands in the test set. That is a range of 0.17 log units — wider than most of the improvements reported between competing methods in the literature.
+
+A paper quoting 0.53 and a paper quoting 0.70 can be describing identical work. An author who runs five splits and reports the best has manufactured an improvement out of nothing.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'The seed lottery')
+import numpy as np
+rs = np.random.default_rng(0)
+xs = np.linspace(16, 84, 25)
+ys = 56 + 18 * np.array([0.0, 0.5, 0.9, 0.2, 0.7, 1.0, 0.3, 0.6, 0.15, 0.45, 0.85, 0.35, 0.65, 0.05, 0.75, 0.25, 0.55, 0.95, 0.4, 0.1, 0.8, 0.6, 0.3, 0.5, 0.7])
+ax.scatter(xs, ys, s=60, color=cs.OCEAN, edgecolors="white", lw=1, zorder=4)
+ax.plot([12, 88], [56, 56], color=cs.SAGE, lw=1.6, ls="--")
+ax.plot([12, 88], [74, 74], color=cs.CORAL, lw=1.6, ls="--")
+ax.text(90, 56, "0.529", va="center", fontsize=9.5, color=cs.SAGE, fontweight="bold")
+ax.text(90, 74, "0.700", va="center", fontsize=9.5, color=cs.CORAL, fontweight="bold")
+ax.text(50, 44, "one model, one dataset, 25 random splits", ha="center", fontsize=9.5, color="#7b8a94")
+cs.tip(ax, 50, 26, "Report the distribution over seeds, or a paired comparison with its spread. Never the best split.", w=92, wrap=86)
+cs._used(ax, 26, 78)
+cs.finish(fig, ax, 'Figure 23.3  Which compounds land in the test set moves the score more than most methods do.')
+```
+
 
 The comparison between the two models largely survives this, which is what makes it worth reporting: boosting beats ridge on 23 of the 25 splits, a sign test gives p = 1.9 × 10⁻⁵, and the mean advantage is 0.057 log units. But look at the standard deviation of that difference — 0.044, almost as large as the advantage itself — and at the two splits where ridge wins by up to 0.046. Even a paired comparison on this dataset cannot resolve a difference much below 0.05 log units. Any paper claiming a 0.02 improvement from a single split is reporting the seed, not the method.
 
@@ -242,7 +313,26 @@ print(f"\n{(compounds.alerts.str.len() > 0).sum()} of {len(compounds)} compounds
 print(f"{(compounds.alerts.str.len() > 1).sum()} carry more than one")
 ```
 
-Twenty-two per cent of this dataset trips at least one alert, and the ranking is informative. Alkyl halides lead with 90 compounds and aromatic nitro groups come third with 51 — both signatures of a solubility compilation heavy with pesticides and industrial intermediates, which is exactly the chemistry these alerts were written to catch. Only nine compounds trip more than one, and the N-nitroso pattern matches nothing at all, which is a reminder that a zero count means "absent from this set", not "the SMARTS is broken". Verify every alert against a molecule you build to match it before you trust a zero.
+Twenty-two per cent of this dataset trips at least one alert, and the ranking is informative.
+
+Alkyl halides lead with 90 compounds, Michael acceptors follow with 58 and aromatic nitro groups come third with 51 — all signatures of a solubility compilation heavy with pesticides and industrial intermediates, which is exactly the chemistry these alerts were written to catch.
+
+Only nine compounds trip more than one. And the N-nitroso pattern matches nothing at all, which is a useful reminder: a zero count means "absent from this set", not "the SMARTS is correct and found nothing". Verify every alert against a molecule you build to match it before you trust a zero.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two methodologies, one decision')
+cs.box(ax, 27, 80, "expert rules", w=42, h=11, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 80, "a statistical model", w=42, h=11, colour=cs.SAGE, wrap=38, fontsize=10.5, bold=True)
+cs.molecule(ax, 27, 60, "O=[N+]([O-])c1ccccc1", w=26, h=22, label="an aromatic nitro group: a known alert")
+cs.detail(ax, 75, 60, "a trained classifier, with its own stated domain", colour=cs.SAGE, wrap=40, fontsize=9.5)
+cs.arrow(ax, (33, 44), (45, 36), colour="#9aa7ad")
+cs.arrow(ax, (69, 44), (57, 36), colour="#9aa7ad")
+cs.box(ax, 51, 28, "both negative, both in domain \u2192 non-mutagenic. Anything else \u2192 a human writes down why.", w=76, h=14, colour=cs.CORAL, wrap=68, fontsize=10, bold=True)
+cs.tip(ax, 50, 10, "A conflict is never resolved by averaging. ICH M7 escalates it to expert review.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 23.4  Why ICH M7 asks for two methods that fail in different ways.')
+```
+
 
 ```{code-cell} ipython3
 flagged = compounds[compounds.alerts.str.len() > 0].head(8)
@@ -333,7 +423,27 @@ Each histogram says something different. Molecular weight falls away sharply pas
 
 Now the part that matters. A solubility model trained here will be asked about compounds from modern discovery programmes, which are heavier, more three-dimensional and more stereochemically complex than almost anything in this distribution — and Chapter 22 measured exactly what happens then, with coverage falling from 90 % to 44 % under a shift in molecular weight alone. The model will not refuse. It will produce confident, systematically optimistic numbers for the chemistry it knows least.
 
-The harm is not evenly distributed, and that is the uncomfortable part. Public solubility, toxicity and activity data are dominated by compounds that Western pharmaceutical and agrochemical industries found worth measuring in the twentieth century. Natural products, traditional medicines, the metabolites of crops grown outside Europe and North America, industrial chemicals used mainly in developing economies: all are thin in the public record, so models built on it are least reliable exactly where independent toxicological capacity is scarcest. A model is not neutral because its code is open. Its coverage is a political fact about whose chemistry was funded.
+The harm is not evenly distributed, and that is the uncomfortable part.
+
+Public solubility, toxicity and activity data are dominated by compounds that Western pharmaceutical and agrochemical industries found worth measuring in the twentieth century. Natural products, traditional medicines, the metabolites of crops grown outside Europe and North America, industrial chemicals used mainly in developing economies: all are thin in the public record.
+
+So models built on that record are least reliable exactly where independent toxicological capacity is scarcest.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What this training set does not contain')
+cs.box(ax, 50, 80, "1,117 compounds, 9 elements, a median weight of 182 daltons", w=82, h=11, colour=cs.PLUM, wrap=68, fontsize=10, bold=True)
+cs.molecule(ax, 18, 62, "CC(=O)Oc1ccccc1C(=O)O", w=26, h=22, label="well covered: small, flat, no stereocentre")
+cs.icon(ax, 44, 62, "cross", size=7, colour=cs.CORAL, label="no peptides")
+cs.icon(ax, 60, 62, "cross", size=7, colour=cs.CORAL, label="no macrocycles")
+cs.icon(ax, 76, 62, "cross", size=7, colour=cs.CORAL, label="no metals, B, Si, Se")
+cs.icon(ax, 92, 62, "cross", size=7, colour=cs.CORAL, label="almost nothing over 500 Da")
+cs.box(ax, 50, 32, "81 % have no stereocentre; the sp3 fraction piles up at 0 and 1, and the three-dimensional middle is thin", w=84, h=15, colour=cs.CORAL, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 10, "That thin middle is where most modern medicinal chemistry lives.", w=90, wrap=80)
+cs.finish(fig, ax, 'Figure 23.5  Coverage is a fact about whose chemistry was funded, not about the code.')
+```
+
+A model is not neutral because its code is open.
 
 ```{admonition} Write the negative statement
 :class: warning
@@ -388,7 +498,7 @@ None of this is a reason not to build models. It is a reason to notice that chem
 ```{admonition} Summary
 :class: tip
 - Reproducibility is three artefacts: a content hash of the data, the library versions, and every seed. Record them together, automatically, next to the results.
-- Measure the seed lottery once. Here the same model spans 0.569–0.736 RMSE across 25 splits — wider than most published improvements. Report distributions or paired differences, never the best split.
+- Measure the seed lottery once. Here the same model spans 0.529–0.700 RMSE across 25 splits — wider than most published improvements. Report distributions or paired differences, never the best split.
 - The OECD principles ask for a defined endpoint, an unambiguous algorithm, a stated domain, fit/robustness/predictivity, and a mechanistic reading. All five can be assembled from work you have already done.
 - ICH M7 makes (Q)SAR admissible for mutagenic impurities on conditions: two complementary methodologies, agreement for a negative call, stated domains, and documented expert review of conflicts.
 - Characterise your training set and state in writing what it does not cover. Public chemical data is historically biased, and models built on it fail hardest where independent testing capacity is weakest.
