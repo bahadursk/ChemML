@@ -16,7 +16,39 @@ How to attach an honest error bar to a single prediction, and what to do when th
 
 Every chapter so far has reported one number for a whole test set. A project does not consume numbers that way. A chemist asks about *this* compound, on a Tuesday, with a synthesis slot to fill, and an RMSE of 0.55 log units does not answer the question, because the error on any individual prediction may be 0.05 or 2.5 and the summary cannot tell you which. ADMET work — absorption, distribution, metabolism, excretion and toxicity — is where that gap hurts most, because the predictions feed decisions that cost real money and sometimes real safety margin.
 
-This chapter is about reliability per compound. It builds a prediction interval that is calibrated by construction, shows the exact circumstances under which that guarantee evaporates, detects those circumstances without needing new measurements, and finishes with the plain-language report a decision maker should actually receive. The solubility data from Chapter 13 stands in for an ADMET endpoint throughout: it is measured, openly licensed, and behaves in every relevant way like a real absorption-related property.
+This chapter is about reliability per compound. It builds a prediction interval that is calibrated by construction, shows the exact circumstances under which that guarantee evaporates, detects those circumstances without needing new measurements, and ends with the plain-language report a decision maker should actually receive.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What a chemist asks, and what a test-set RMSE answers')
+cs.box(ax, 27, 80, "what the model reports", w=44, h=11, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 80, "what the chemist needs", w=44, h=11, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.detail(ax, 27, 66, "RMSE 0.55 log units across 224 test compounds", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 66, "how wrong might THIS compound be, today?", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.molecule(ax, 75, 46, "CC1(C)SC2C(NC(=O)Cc3ccccc3)C(=O)N2C1C(=O)O", w=34, h=22, label="a \u03b2-lactam the model has never seen")
+cs.box(ax, 27, 46, "the error on one prediction may be 0.05 or 2.5, and the average cannot say which", w=42, h=16, colour=cs.PLUM, wrap=38, fontsize=9.5, bold=True)
+cs.tip(ax, 50, 16, "An average is a property of the test set. A decision is about one compound.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 22.1  Reliability has to be reported per compound, not per test set.')
+```
+
+The solubility data from Chapter 13 stands in for an ADMET endpoint throughout: it is measured, openly licensed, and behaves in every relevant way like a real absorption-related property.
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -56,7 +88,24 @@ print(f"{len(raw)} records, {len(compounds)} unique compounds")
 
 ## What an ADMET endpoint really measures
 
-Before asking how well a model predicts an endpoint, ask how well the endpoint predicts itself. Aqueous solubility, metabolic stability, permeability and plasma protein binding are all measured by assays with their own spread; two laboratories measuring the same compound do not return the same value, and a model that reproduces one laboratory's number to within less than that spread has learned that laboratory's noise rather than the chemistry.
+Before asking how well a model predicts an endpoint, ask how well the endpoint predicts itself.
+
+Aqueous solubility, metabolic stability, permeability and plasma protein binding are all measured by assays with their own spread. Two laboratories measuring the same compound do not return the same value.
+
+A model that reproduces one laboratory's number to within less than that spread has not learned chemistry. It has learned that laboratory's noise.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The floor nobody can go below')
+cs.box(ax, 50, 80, "the same compound, measured twice", w=62, h=11, colour=cs.PLUM, wrap=56, fontsize=10.5, bold=True)
+cs.molecule(ax, 24, 62, "CC(=O)Oc1ccccc1C(=O)O", w=26, h=22, label="laboratory A")
+cs.molecule(ax, 60, 62, "CC(=O)Oc1ccccc1C(=O)O", w=26, h=22, label="laboratory B")
+cs.chip(ax, 88, 62, "typically 0.5 apart", colour=cs.CORAL)
+cs.box(ax, 50, 34, "a model reporting RMSE below that spread is reporting an artefact", w=78, h=13, colour=cs.CORAL, wrap=70, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "Write the assay's reproducibility in the model card, next to the RMSE.", w=90, wrap=82)
+cs.finish(fig, ax, 'Figure 22.2  Measure the endpoint against itself before measuring the model.')
+```
+
 
 The size of the effect is not small. A careful audit of independent $K_i$ measurements in ChEMBL — after removing the 90 % of apparent duplicate pairs that turn out to be the same measurement cited twice — put the mean absolute difference between independent determinations at 0.44 log units, with a standard deviation of 0.54, and concluded that the highest $R^2$ achievable on a large, heterogeneous activity set is about 0.81 {cite:p}`kramer2012`. Any model reporting more than that on such data is reporting an artefact.
 
@@ -91,7 +140,29 @@ For every endpoint you model, find or estimate the assay's reproducibility and w
 
 The ordinary way to attach an error bar is to quote the test RMSE and multiply by two. That is a statement about the average compound, not about yours, and it is right on average only if the errors happen to be normally distributed with constant variance, which chemical data never are.
 
-Split conformal prediction does something narrower and far more dependable. Hold out a *calibration* set that the model never sees. Record the absolute error on every calibration compound. To make a 90 % interval for a new compound, take the 90th percentile of those calibration errors and add and subtract it from the prediction. Under one assumption — that the new compound is exchangeable with the calibration compounds, meaning it is drawn from the same pool — the interval contains the true value at least 90 % of the time. No distributional assumption, no asymptotics, and it works around any model you like {cite:p}`cortesciriano2019`.
+Split conformal prediction does something narrower and far more dependable.
+
+1. Hold out a **calibration** set that the model never sees during fitting.
+2. Record the absolute error the model makes on every calibration compound.
+3. For a new compound, take the 90th percentile of those errors and add and subtract it from the prediction.
+
+Under one assumption — that the new compound is **exchangeable** with the calibration compounds, meaning drawn from the same pool — the interval contains the true value at least 90 % of the time. No distributional assumption, no asymptotics, and it wraps around any model you like {cite:p}`cortesciriano2019`.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Split conformal prediction in three steps')
+for x, step, body, colour in [(18, "1. fit", "the model learns from one slice", cs.OCEAN),
+                              (50, "2. calibrate", "record the errors on a slice it never saw", cs.SAGE),
+                              (82, "3. predict", "add the 90th percentile error as the interval", cs.CORAL)]:
+    cs.box(ax, x, 80, step, w=26, h=11, colour=colour, fontsize=10.5, bold=True)
+    cs.detail(ax, x, 62, body, colour=colour, wrap=28, fontsize=9.5)
+cs.arrow(ax, (33, 80), (37, 80), colour="#9aa7ad")
+cs.arrow(ax, (65, 80), (69, 80), colour="#9aa7ad")
+cs.box(ax, 50, 40, "the coverage is guaranteed by construction, even if the model is poor \u2014 the interval just gets wider", w=84, h=14, colour=cs.PLUM, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "On this model a 90 % interval costs \u00b11.19 log units: the honest price of the accuracy we have.", w=92, wrap=86)
+cs.finish(fig, ax, 'Figure 22.3  Three steps, one assumption, and a guarantee that does not depend on the model.')
+```
+
 
 ```{code-cell} ipython3
 names = [n for n, _ in Descriptors.descList]
@@ -217,7 +288,24 @@ The left panel's band is a constant ribbon; the right panel's pinches and flares
 
 ## When the guarantee stops holding
 
-Exchangeability is one assumption, but it is a strong one, and in drug discovery it is routinely false. A project moves into a new series; a vendor library arrives with a different size distribution; a medicinal chemistry campaign grows molecular weight by fifty daltons a month. The conformal guarantee says nothing at all about compounds drawn from a different pool, and it is worth seeing the failure rather than taking it on trust.
+Exchangeability is one assumption, but it is a strong one, and in drug discovery it is routinely false.
+
+A project moves into a new series. A vendor library arrives with a different size distribution. A medicinal chemistry campaign grows molecular weight by fifty daltons a month.
+
+The conformal guarantee says nothing at all about compounds drawn from a different pool, and it is worth watching the failure rather than taking it on trust.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What a size shift does to a guaranteed interval')
+cs.box(ax, 27, 80, "the pool it was calibrated on", w=44, h=11, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 80, "the compounds that actually arrived", w=44, h=11, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.molecule(ax, 27, 60, "CCCc1ccccc1O", w=26, h=22, label="light: RMSE 0.46, coverage 95 %")
+cs.molecule(ax, 75, 60, "CC(C)CCCCCCOC(=O)c1ccc(cc1)-c1ccc(Cl)cc1", w=38, h=22, label="heavy: RMSE 1.69, coverage 44 %")
+cs.box(ax, 50, 32, "and the misses are almost all in one direction: 1.17 log units too optimistic", w=84, h=13, colour=cs.PLUM, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 12, "An interval advertised as missing one in ten missed more than half. Nothing errored.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 22.4  Conformal intervals are calibrated for one pool and silently wrong for another.')
+```
+
 
 The experiment is a deliberate covariate shift: train and calibrate on the lighter half of the dataset, then test on compounds the model was never meant to see.
 
@@ -409,7 +497,26 @@ Four compounds, four different answers. Salicylic acid sits at the edge of the d
 
 Notice what the analogue list does that no statistic can. For celecoxib it exposes a specific contradiction — the prediction disagrees with every compound the model could have learned from — and a chemist reading that list will reject the number for the right reason, in seconds, without knowing anything about conformal prediction.
 
-Three rules make reports like this useful rather than decorative. State the interval before the point estimate when the interval is wide. Give the analogues, because a chemist can evaluate "this resembles ibuprofen and ibuprofen measures −3.9" in a way they cannot evaluate a model's internals. And say what the number is fit for: ranking a hundred compounds is a different job from choosing a dose, and the same model is often adequate for the first and useless for the second.
+Three rules make reports like this useful rather than decorative.
+
+1. **State the interval before the point estimate** when the interval is wide. The width is the finding.
+2. **Give the analogues.** A chemist can evaluate "this resembles ibuprofen, and ibuprofen measures −3.9" in a way they can never evaluate a model's internals.
+3. **Say what the number is fit for.** Ranking a hundred compounds is a different job from choosing a dose, and the same model is often adequate for the first and useless for the second.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What to hand over for one compound')
+cs.box(ax, 50, 80, "predicted log S \u22124.73", w=54, h=11, colour=cs.PLUM, fontsize=10.5, bold=True)
+for x, name, body, colour, ic in [(18, "the interval", "90 %: \u22125.9 to \u22123.6", cs.OCEAN, "chart"),
+                                  (50, "the domain verdict", "nearest training Tanimoto 0.26: outside", cs.CORAL, "warning"),
+                                  (82, "the analogues", "three measured compounds and their values", cs.SAGE, "database")]:
+    cs.box(ax, x, 64, name, w=28, h=12, colour=colour, wrap=26, fontsize=10, bold=True)
+    cs.icon(ax, x, 48, ic, size=7, colour=colour)
+    cs.detail(ax, x, 34, body, colour=colour, wrap=30, fontsize=9)
+cs.tip(ax, 50, 12, "A bare number invites a decision the model cannot support.", w=90, wrap=80)
+cs.finish(fig, ax, 'Figure 22.5  The four things that travel together, or the number should not travel at all.')
+```
+
 
 ```{admonition} Summary
 :class: tip
