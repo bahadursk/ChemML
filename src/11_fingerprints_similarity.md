@@ -362,7 +362,7 @@ fig, ax = cs.scheme(9.6, 4.0, 'An activity cliff')
 cs.molecule(ax, 20, 64, "O=C(NCc1ccccc1)c1ccccc1", w=26, h=26, label="potent")
 cs.molecule(ax, 60, 64, "O=C(NCc1ccccc1)c1ccc(F)cc1", w=26, h=26, highlight="[F]", label="ten times weaker")
 ax.text(40, 64, "≈", ha="center", va="center", fontsize=20, color=cs.INK)
-cs.detail(ax, 40, 48, "Tanimoto 0.74", colour=cs.INK, wrap=20, fontsize=10)
+cs.detail(ax, 40, 48, "Tanimoto 0.76", colour=cs.INK, wrap=20, fontsize=10)
 cs.icon(ax, 88, 64, "warning", size=7, colour=cs.CORAL, label="the model will get this pair wrong")
 cs.finish(fig, ax, 'Figure 11.6  One atom apart by fingerprint, far apart in the assay.')
 ```
