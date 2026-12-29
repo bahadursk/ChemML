@@ -14,7 +14,42 @@ kernelspec:
 A chapter of measurements and published evidence rather than architectures. The question is not what deep models can do; it is when they are the right thing to reach for.
 ```
 
-Reading the literature, it is easy to conclude that molecular property prediction was solved by graph neural networks some time around 2019. Reading carefully — the datasets, the splits, the baselines — gives a more useful picture. Flexible models win when there is enough data to feed them and enough signal to extract. On a few hundred noisy measurements, which is what most projects have, a gradient-boosted model on descriptors is frequently as good, trains in seconds and can be explained to a chemist.
+Reading the literature quickly, it is easy to conclude that molecular property prediction was solved by graph neural networks some time around 2019. Reading it carefully — the datasets, the splits, the baselines — gives a more useful picture.
+
+Flexible models win when there is enough data to feed them and enough signal to extract. On a few hundred noisy measurements, which is what most projects have, a gradient-boosted model on descriptors is frequently as good, trains in seconds, and can be explained to a chemist.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What actually decides the choice')
+cs.box(ax, 50, 80, "how much labelled data, and how noisy?", w=72, h=11, colour=cs.PLUM, wrap=60, fontsize=10.5, bold=True)
+cs.arrow(ax, (34, 74), (24, 70), colour=cs.OCEAN)
+cs.arrow(ax, (66, 74), (76, 70), colour=cs.CORAL)
+cs.box(ax, 22, 62, "a few hundred noisy measurements", w=38, h=13, colour=cs.OCEAN, wrap=34, fontsize=10, bold=True)
+cs.box(ax, 78, 62, "tens of thousands of clean ones", w=38, h=13, colour=cs.CORAL, wrap=34, fontsize=10, bold=True)
+cs.icon(ax, 12, 42, "chart", size=9, colour=cs.OCEAN, label="boosting on descriptors")
+cs.icon(ax, 34, 42, "clock", size=9, colour=cs.OCEAN, label="seconds to fit")
+cs.icon(ax, 68, 42, "network", size=9, colour=cs.CORAL, label="graph or pretrained model")
+cs.icon(ax, 90, 42, "laptop", size=9, colour=cs.CORAL, label="a GPU and a framework")
+cs.tip(ax, 50, 16, "Capacity is not free. It is paid for in data, and the price is set by the noise.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 18.1  The decision is about your data, not about the architecture.')
+```
 
 This chapter measures the trade-off directly: how performance depends on dataset size, what label noise does to the comparison, how fingerprints and descriptors fare against each other, and what the published benchmarks actually report. It ends with a checklist that turns all of this into a decision.
 
@@ -72,7 +107,31 @@ print(f"{len(compounds)} compounds, {descriptors.shape[1]} descriptors, "
 
 ## Dataset size and the crossover point
 
-A flexible model has more parameters to determine, so it needs more examples before it earns its flexibility. Below the crossover, a constrained model wins; above it, the flexible one does. The crossover is a property of your dataset, and it can be measured in a minute.
+A flexible model has more parameters to determine, so it needs more examples before it earns its flexibility.
+
+Below a crossover point, the constrained model wins. Above it, the flexible one does. That crossover is a property of *your* dataset, not a general fact, and it can be measured in a minute: fit both models on increasing subsets and see where the lines swap.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Where the crossover sits, and who is on each side')
+import numpy as np
+xs = np.linspace(14, 86, 60)
+rigid = 74 - 16 * (xs - 14) / 72
+flexible = 90 - 48 * (1 - np.exp(-(xs - 14) / 34))
+ax.plot(xs, rigid, color=cs.OCEAN, lw=2.5)
+ax.plot(xs, flexible, color=cs.CORAL, lw=2.5)
+ax.text(88, rigid[-1], "constrained", va="center", fontsize=9.5, color=cs.OCEAN, fontweight="bold")
+ax.text(88, flexible[-1], "flexible", va="center", fontsize=9.5, color=cs.CORAL, fontweight="bold")
+cross = int(np.argmin(np.abs(rigid - flexible)))
+ax.scatter([xs[cross]], [rigid[cross]], s=120, color=cs.PLUM, zorder=5, edgecolors="white")
+ax.annotate("", xy=(xs[cross], rigid[cross] - 2), xytext=(xs[cross], 40),
+            arrowprops=dict(arrowstyle="-", color=cs.PLUM, lw=1.2, ls="--"))
+cs.detail(ax, xs[cross], 36, "the crossover: measure it, do not guess it", colour=cs.PLUM, wrap=60, fontsize=9.5)
+ax.text(50, 24, "compounds available  \u2192", ha="center", fontsize=9, color="#7b8a94")
+cs._used(ax, 24, 90)
+cs.finish(fig, ax, 'Figure 18.2  Capacity is a liability on the left of this point and an asset on the right.')
+```
+
 
 ```{code-cell} ipython3
 def capacity_curve(X, y, sizes, repeats=4):
@@ -112,13 +171,19 @@ plt.tight_layout()
 plt.show()
 ```
 
-Read where the lines cross. Ridge is the better choice on the smallest sets; boosting overtakes it once there are a few hundred compounds and keeps pulling away. Nearest neighbours, the most flexible model of all in the sense that it fits the data exactly, is the worst at every size here — flexibility without any structure is not an advantage.
+Read where the lines cross.
+
+At 60 compounds, ridge wins clearly: 0.943 against 1.166 for boosting. At 250 they are close, 0.776 against 0.804. By 500 boosting has taken the lead, 0.704 against 0.736, and it keeps pulling away.
+
+Nearest neighbours is worst at every size, even though it is in one sense the most flexible model here: it fits the training data exactly. Flexibility without any structure is not an advantage.
 
 Graph networks sit even further along the capacity axis than boosting: more parameters, no built-in chemical features, more to learn from the data. Everything the crossover says about boosting versus ridge applies to graph networks versus boosting, shifted to the right. That is the single most useful thing to know when deciding whether to reach for one.
 
 ## What label noise does to the comparison
 
 Dataset size is only half of it. A flexible model can only exploit structure that is really there, and measurement noise is structure that is not.
+
+The experiment below adds known amounts of noise to the labels and refits both models, so the effect can be read directly instead of argued about.
 
 ```{code-cell} ipython3
 noise_rows = []
@@ -136,7 +201,25 @@ noise_table["boosting advantage"] = noise_table["ridge"] - noise_table["boosting
 print(noise_table.round(3).to_string())
 ```
 
-The advantage shrinks as the labels get noisier, and past half a log unit of noise it reverses: at a noise level of 1.5 the constrained model is 0.21 log units *better*. The flexible model has less real structure left to find and more noise available to fit. Solubility measurements collected across decades and laboratories carry something like half a log unit of disagreement, and biological assay data is usually worse. Before investing in model capacity, estimate the noise in your labels; it sets the ceiling that all this machinery is competing for.
+The advantage shrinks as the labels get noisier, and then it reverses.
+
+At no added noise, boosting leads by 0.050 log units. At 0.25, by 0.040. At 0.50 they are level. At 1.5 the constrained model is 0.21 log units *better*.
+
+The reason is simple: the flexible model has less real structure left to find and more noise available to fit.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'Noise eats the advantage of a flexible model')
+for x, level, body, colour in [(20, "clean labels", "real structure to find; capacity pays", cs.SAGE),
+                               (50, "half a log unit", "the two models are level", cs.OCEAN),
+                               (80, "a log unit or more", "the flexible model fits the noise and loses", cs.CORAL)]:
+    cs.box(ax, x, 80, level, w=26, h=12, colour=colour, wrap=24, fontsize=10, bold=True)
+    cs.detail(ax, x, 62, body, colour=colour, wrap=28, fontsize=9.5)
+cs.tip(ax, 50, 32, "Solubility data gathered across decades carries about half a log unit of disagreement. Assay data is usually worse.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 18.3  Estimate your label noise before paying for model capacity.')
+```
+
+Before investing in capacity, estimate the noise in your own labels from repeated measurements. It sets the ceiling that all this machinery is competing for.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -162,7 +245,25 @@ for label, matrix in representations.items():
 print(pd.DataFrame(rows).set_index("representation").round(3).to_string())
 ```
 
-Descriptors beat fingerprints for this property, and combining them adds little over descriptors alone while costing ten times the computation. That ordering is chemistry, not statistics: solubility depends on bulk physical properties, and descriptors measure those directly, while a fingerprint has to reconstruct them from substructure counts. For a property driven by a specific binding interaction, the ordering often reverses. Try both; it takes two minutes.
+Descriptors win here, and not narrowly: 0.640 against 1.129 for Morgan bits. Combining the two gives 0.630, a gain of 0.010 for seven times the computing time.
+
+That ordering is chemistry, not statistics. Solubility depends on bulk physical properties — size, polarity, hydrogen bonding — and descriptors measure those directly, while a fingerprint has to reconstruct them from substructure counts.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Match the representation to the property')
+cs.box(ax, 27, 86, "bulk physical property", w=44, h=11, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 86, "specific binding interaction", w=44, h=11, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.detail(ax, 27, 72, "solubility, melting point, logP", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 72, "affinity for one protein pocket", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.molecule(ax, 27, 48, "CC(C)Cc1ccc(cc1)C(C)C(=O)O", w=34, h=22)
+cs.molecule(ax, 75, 48, "Cc1ccc(cc1)S(=O)(=O)N", w=30, h=22)
+cs.box(ax, 27, 26, "descriptors measure it directly", w=40, h=11, colour=cs.OCEAN, wrap=36, fontsize=9.5)
+cs.box(ax, 75, 26, "substructure bits often win", w=40, h=11, colour=cs.CORAL, wrap=36, fontsize=9.5)
+cs.finish(fig, ax, 'Figure 18.4  Which representation wins is a chemical question, settled by a two-minute test.')
+```
+
+For a property driven by one binding interaction, the ordering often reverses. Try both; it takes two minutes.
 
 ## What the published comparisons actually measured
 
@@ -203,7 +304,25 @@ print("\nA graph network on this dataset would typically need minutes on a CPU f
 print("plus a deep-learning framework, a pinned CUDA version and a model file to archive.")
 ```
 
-The numbers above are small because the models are small. The costs that actually decide projects are not in that table: the time to install and pin a deep-learning stack, the fact that a trained network is a binary blob whose behaviour depends on library versions, and the awkward conversation in two years when somebody asks why the model predicts what it predicts. A model that a colleague can refit from a CSV file and twenty lines of code has a maintenance advantage that compounds quietly.
+The numbers above are small because the models are small: ridge fits in 0.06 seconds, boosting in 1.9.
+
+The costs that actually decide projects are not in that table.
+
+- The day spent installing and pinning a deep-learning stack.
+- A trained network that is a binary blob whose behaviour depends on library versions.
+- The awkward conversation in two years, when somebody asks why the model predicts what it predicts and nobody who built it still works there.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The costs that are not in the timing table')
+cs.box(ax, 50, 86, "accuracy is one column of the comparison", w=66, h=11, colour=cs.PLUM, wrap=60, fontsize=10.5, bold=True)
+for x, name, colour in [(16, "install and pin the stack", cs.OCEAN), (38, "archive a binary model", cs.SAGE),
+                        (62, "explain a prediction", cs.CORAL), (86, "refit it in two years", cs.PLUM)]:
+    cs.icon(ax, x, 62, ["gear", "lock", "person", "clock"][[16, 38, 62, 86].index(x)], size=9, colour=colour, label=name)
+cs.tip(ax, 50, 30, "A model a colleague can refit from a CSV and twenty lines of code has an advantage that compounds quietly.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 18.5  Count the dependencies, not only the seconds per fit.')
+```
+
 
 ```{code-cell} ipython3
 def recommend(n_compounds, label_noise_sd, needs_interpretation, has_gpu,
