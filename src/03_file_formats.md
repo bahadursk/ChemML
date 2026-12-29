@@ -14,9 +14,50 @@ kernelspec:
 Uses Chapters 1 and 2. Some of the file handling will be familiar from any Python course.
 ```
 
-A SMILES string is a sentence; a MOL file is a table. The two carry different things, and the difference decides which one you should be storing. SMILES records what is bonded to what and, if you are careful, the stereochemistry; it says nothing about where the atoms are. A **connection table** — the format at the heart of MOL and SDF files, designed at Molecular Design Limited in the 1980s and still the lingua franca of chemical data exchange — lists every atom with its coordinates and every bond with its order, which means it can carry a drawing, a 3D conformation, wedge bonds, explicit hydrogens and atom-by-atom annotations that a line notation cannot.
+A SMILES string is a sentence; a MOL file is a table. The two carry different things, and the difference decides which one you should be storing.
 
-That is why almost every real dataset you download arrives as an **SDF**: a connection table per compound, each followed by an arbitrary list of named properties — measured activities, identifiers, assay conditions, whatever the depositor attached. Learning to read and write this format properly is what lets you take data in and give results back without quietly dropping half of what was there. This chapter opens a molblock line by line, writes and reads an SDF with properties, streams a file too large to hold in memory, and then looks hard at what is lost in each conversion between formats.
+SMILES records what is bonded to what and, if you are careful, the stereochemistry. It says nothing about *where the atoms are*. Two people can draw the same molecule in completely different poses and the SMILES will be identical.
+
+A **connection table** does record where the atoms are. It lists every atom with its x, y and z coordinates, and every bond with its order. That means it can carry things a line of text cannot: a drawing, a 3D shape, wedge bonds, explicit hydrogens, and notes attached to single atoms. This format sits at the heart of MOL and SDF files. It was designed at Molecular Design Limited, decades ago, and it is still the common language of chemical data exchange.
+
+That is why so many real datasets arrive as an **SDF**. Think of an SDF as a stack of index cards. Each card holds one compound: its connection table at the top, and below it any facts the depositor wanted to attach, such as a measured activity, an identifier or an assay condition.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.4, 'One molecule, two ways of writing it down')
+cs.molecule(ax, 50, 76, "CC(O)CC", w=22, h=26, label="butan-2-ol")
+cs.arrow(ax, (38, 74), (24, 64), curve=0.12, colour=cs.OCEAN)
+cs.arrow(ax, (62, 74), (76, 64), curve=-0.12, colour=cs.PLUM)
+cs.box(ax, 20, 53, "SMILES: a sentence\nCCC(C)O", w=32, h=17, colour=cs.OCEAN, bold=True, wrap=30)
+cs.box(ax, 80, 53, "connection table: a table\nx, y, z, element … atom, atom, order", w=36, h=17, colour=cs.PLUM, bold=True, wrap=38)
+for k, (left, right) in enumerate([("bonds and stereo", "bonds and stereo"), ("no coordinates", "a drawing or a 3D shape"),
+                                   ("nothing attached", "named properties (in an SDF)")]):
+    y = 36 - 9 * k
+    cs.icon(ax, 7, y, "tick" if k == 0 else "cross", size=2.8, colour=cs.SAGE if k == 0 else cs.CORAL)
+    ax.text(10, y, left, va="center", fontsize=9, color=cs.INK)
+    cs.icon(ax, 65, y, "tick", size=2.8, colour=cs.SAGE)
+    ax.text(68, y, right, va="center", fontsize=9, color=cs.INK)
+cs.finish(fig, ax, 'Figure 3.1  A string is compact; a table has room for everything else.')
+```
+
+Reading and writing this format properly is what lets you take data in and give results back without quietly dropping half of what was there. The chapter goes in four steps. First we open a molblock and read it line by line. Then we write and read an SDF with properties attached. Then we stream a file too large to hold in memory. Finally we look hard at what is lost each time you convert from one format to another.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -46,9 +87,33 @@ block = Chem.MolToMolBlock(ethanol)
 print(block)
 ```
 
-Four parts. The first three lines are the **header**: a name (empty here), a line for the program that wrote the file, and a comment line. Then the **counts line**, `  3  2  0  0  0  0  0  0  0  0999 V2000`, which says three atoms, two bonds and, after a run of legacy fields, the format version. Then the **atom block**, one line per atom: x, y and z coordinates, the element symbol, and more legacy fields. Then the **bond block**, one line per bond: first atom, second atom, bond order, and the stereo flag. `M  END` closes it.
+It looks dense, but it has only four parts, and they always come in the same order.
 
-Two details matter in practice. Atom indices in a molblock start at **1**, while RDKit's `GetIdx()` starts at 0, which is a classic off-by-one when you parse these files by hand. And the coordinates here are a *drawing*: `Compute2DCoords` laid the molecule out for display, with every z equal to zero. A file from a crystal structure or a conformer generator carries real 3D coordinates in the same slot, and nothing in the format tells you which you have — you have to look at the z column.
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.6, 'The four parts of a molblock')
+rows = [(82, 15, "header: three lines", "name, program that wrote it, comment", cs.INK),
+        (65, 11, "3  2  0 …  V2000", "counts line: 3 atoms, 2 bonds, format version", cs.CORAL),
+        (45, 20, "x  y  z  C\nx  y  z  C\nx  y  z  O", "atom block: one line per atom, position then element", cs.OCEAN),
+        (24, 14, "1  2  1  0\n2  3  1  0", "bond block: first atom, second atom, order, stereo flag", cs.SAGE),
+        (10, 8, "M  END", "the end marker", cs.INK)]
+for y, h, text, says, colour in rows:
+    cs.box(ax, 20, y, text, w=32, h=h, colour=colour, bold=True, fontsize=9.5, wrap=34, radius=1)
+    ax.text(39, y, says, va="center", fontsize=9.5, color=colour)
+cs.molecule(ax, 88, 56, "CCO", w=18, h=24, label="ethanol: atoms 1, 2 and 3")
+cs.finish(fig, ax, 'Figure 3.2  Header, counts, atoms, bonds. Every V2000 molblock follows this plan.')
+```
+
+1. The first three lines are the **header**: a name (empty here), a line for the program that wrote the file, and a comment line.
+2. Then comes the **counts line**, `  3  2  0  0  0  0  0  0  0  0999 V2000`. It says three atoms, two bonds and, after a run of old fields nobody uses, the format version.
+3. The **atom block** has one line per atom: x, y and z coordinates, then the element symbol, then more old fields.
+4. The **bond block** has one line per bond: first atom, second atom, bond order, and a stereo flag. `M  END` closes the record.
+
+Two details matter in practice.
+
+**Counting starts at 1.** The first atom in a molblock is atom 1, but RDKit's `GetIdx()` calls the same atom 0. If you ever read these files by hand, this is the mistake you will make first.
+
+**The coordinates may be only a drawing.** Here `Compute2DCoords` laid the molecule out flat for display, so every z is zero. A file from a crystal structure carries real 3D positions in exactly the same columns. RDKit writes `2D` or `3D` in the second header line, but other programs may leave it blank, so look at the z column before you trust the numbers.
 
 ```{code-cell} ipython3
 def table_from_block(block):
@@ -71,7 +136,9 @@ print(atoms.to_string(index=False), "\n")
 print(bonds.to_string(index=False))
 ```
 
-Fixed-width columns, not comma-separated: the format predates CSV conventions and every field sits at a defined character position. That is why a molblock with a slightly wrong number of spaces fails to parse in one toolkit and works in another, and why you should never assemble one by hand with string concatenation when `MolToMolBlock` will do it correctly.
+Look at how the function finds each value. It does not split on commas or spaces. It cuts each line at fixed positions: characters 0 to 9 are x, characters 10 to 19 are y, and so on.
+
+This is called a **fixed-width** format, and it explains a common frustration. If someone adds or removes a single space, every value after it shifts out of its slot. One program may cope and another may fail on the same file. So never build a molblock by gluing strings together. `MolToMolBlock` does it correctly every time.
 
 ### What the table can carry that a string cannot
 
@@ -91,7 +158,11 @@ print("conformer is 3D:", with_h.GetConformer().Is3D())
 print(f"z runs from {min(z):.2f} to {max(z):.2f} A, so this is a real conformation")
 ```
 
-Explicit hydrogens, real coordinates, and — the third — **wedge bonds**, the drawing convention that puts a bond in front of or behind the plane of the page. A molblock stores stereochemistry twice over: once in the bond block's stereo flag (1 for a wedge, 6 for a hash) and once, when the file was written by a modern program, in the coordinates themselves. RDKit reads the wedges and assigns configuration from them.
+The first two things are on show here. Adding hydrogens makes the block longer, because each hydrogen now has its own line. Embedding the molecule gives it a real shape, and you can see that from the z values, which are no longer all zero.
+
+The third is **wedge bonds**. These are the solid and hashed triangles chemists draw to show a bond coming towards you or going away from you. In a flat drawing, the wedge is the only thing that says which mirror image you mean. The bond block stores it as a number in the stereo column: 1 for a solid wedge, 6 for a hashed one. In a 3D file no wedge is needed, because the positions themselves show the arrangement.
+
+RDKit reads the wedges and works out the configuration from them. The next block is butan-2-ol, written out by hand so you can see the flag.
 
 ```{code-cell} ipython3
 wedged = """
@@ -116,11 +187,34 @@ print("stereocentres:", Chem.FindMolChiralCenters(m, includeUnassigned=True,
 m
 ```
 
-The molecule is butan-2-ol, and the `1` in the fourth column of the bond line `1  3  1  1` is the wedge on the C–O bond, and it is what turns a flat drawing into a defined stereocentre. If a supplier sends you structures drawn without wedges, no amount of processing will recover the configuration; the information was never in the file.
+Find the bond line `1  3  1  1`. It says: atom 1 is joined to atom 3, by a single bond, with a solid wedge. That last `1` is the only thing that turns this flat drawing into one definite stereocentre.
+
+The lesson works in reverse too. If a supplier sends you flat structures drawn without wedges, no software can work out the configuration afterwards. The information was never in the file.
 
 ## SDF: connection tables with data attached
 
-An SDF file is one or more molblocks, each followed by property fields in the form `> <name>` on one line, the value on the next, a blank line between fields, and `$$$$` to end the record. RDKit writes them with `SDWriter` and reads them with `SDMolSupplier`, and properties travel on the molecule object as named properties.
+A MOL file describes one molecule and stops. An **SDF** extends the idea in two simple ways: it can hold many molecules, and each one can carry data.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.0, 'An SDF is a stack of index cards')
+for k in (2, 1):
+    cs.box(ax, 27 + 2.2 * k, 53 + 3.2 * k, "", w=44, h=62, colour=cs.OCEAN, fill="white", radius=1.2, zorder=2 - k * .5)
+cs.box(ax, 27, 53, "", w=44, h=62, colour=cs.OCEAN, fill="white", radius=1.2, zorder=3)
+cs.molecule(ax, 27, 70, "CC(=O)Oc1ccccc1C(=O)O", w=26, h=22)
+ax.text(27, 54.5, "molblock:  … M  END", ha="center", fontsize=9, color=cs.OCEAN, fontweight="bold", zorder=9)
+ax.text(8, 46, "> <logS_measured>\n-1.72\n\n> <assay_plate>\nP1", ha="left", va="top", fontsize=9, color=cs.PLUM, zorder=9)
+ax.text(27, 23.6, "\\$\\$\\$\\$", ha="center", fontsize=11, color=cs.CORAL, fontweight="bold", zorder=9)
+for y, says, colour in [(68, "the structure, exactly as in a MOL file", cs.OCEAN), (41, "named properties: a name line, a value line, a blank line", cs.PLUM),
+                        (25, "four dollar signs end the record", cs.CORAL)]:
+    cs.arrow(ax, (63, y), (57, y), colour=colour, width=1.5)
+    ax.text(64.5, y, cs._wrap(says, 34), va="center", fontsize=9.5, color=colour)
+cs.finish(fig, ax, 'Figure 3.3  One record of an SDF. The next record starts straight after the dollar signs.')
+```
+
+Each record is a molblock, followed by its properties. A property is written as `> <name>` on one line and the value on the next, with a blank line after it. The line `$$$$` ends the record, and the next compound begins.
+
+In RDKit, `SDWriter` writes these files and `SDMolSupplier` reads them. The properties travel on the molecule object itself: you attach one with `SetProp` and read it back with `GetProp`. The special property `_Name` is the title line at the top of the record.
 
 ```{code-cell} ipython3
 # Synthetic data: five compounds with made-up measurements, written for this example.
@@ -150,7 +244,9 @@ print("$$$$")
 print("file size:", sdf_path.stat().st_size, "bytes for", len(batch), "compounds")
 ```
 
-The tail of the record shows the field syntax. Note that every value is written as **text**: an SDF has no types, so a number comes back as a string and must be converted. Forgetting that is how a column of activities ends up sorted alphabetically, with `-10.2` between `-1.0` and `-2.3`.
+The end of the record shows the field layout just described. Notice one thing: every value is written as plain **text**. An SDF has no idea that `-1.72` is a number.
+
+This matters as soon as you sort. Text is sorted letter by letter, so `-10.2` lands between `-1.0` and `-2.3`, because `1` comes before `2`. The list looks sorted and is wrong. Always convert numeric fields to numbers before doing anything with them.
 
 ```{code-cell} ipython3
 records = []
@@ -166,11 +262,15 @@ print(back.dtypes.to_string())
 back
 ```
 
-`GetPropsAsDict` does the conversion for you where a value looks numeric, which is why `logS_measured` comes back as a float while `assay_plate` stays text. When you read a file written by someone else, check the dtypes before you trust them.
+`GetPropsAsDict` helps here. If a value looks like a number, it converts it. That is why `logS_measured` came back as a float while `assay_plate` stayed as text.
+
+It can only go by appearances, though. A batch code such as `0042` looks like a number and would lose its zeros; an activity written as `>10` does not look like one and stays text. When a file comes from someone else, print the dtypes and read them before you go on.
 
 ### Streaming a file too large to hold
 
-`SDMolSupplier` loads an index of the whole file, which is convenient for a few thousand compounds and impossible for a few million. `ForwardSDMolSupplier` reads forwards only, one record at a time, from any file-like object — including a gzip stream, which is how large collections are usually distributed.
+`SDMolSupplier` lets you jump to any record, as you would in a list. That is convenient, but it needs a plain file it can move around in, and it is tempting to pull every molecule into memory at once. For a few thousand compounds that is fine. For a few million it is not.
+
+`ForwardSDMolSupplier` works like a conveyor belt instead. One record arrives, you deal with it, and it is gone before the next one comes. You cannot go back, but the memory used stays small however long the file is. It also reads straight from a compressed gzip file, which is how large collections are usually shared.
 
 ```{code-cell} ipython3
 gz_path = WORK / "batch.sdf.gz"
@@ -191,7 +291,27 @@ print(f"mean heavy atoms {sum(heavy_atoms) / kept:.1f}")
 print(f"compressed {gz_path.stat().st_size} B vs plain {sdf_path.stat().st_size} B")
 ```
 
-The pattern to copy is the `if mol is None: continue` with a counter beside it. Public SDF files routinely contain records that no toolkit can parse — a broken valence, a truncated block, an exotic query feature — and a loop that silently skips them will under-report your dataset size without ever saying so. Count the failures and print the count.
+The pattern worth copying is `if mol is None`, with a counter beside it.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.9, 'Reading a large file as a conveyor belt')
+cs.icon(ax, 9, 62, "database", size=8, colour=cs.OCEAN, label="batch.sdf.gz")
+cs.arrow(ax, (15, 62), (25, 62), label="one record", label_offset=5)
+cs.box(ax, 36, 62, "did it parse?", w=19, h=16, colour=cs.INK, bold=True)
+cs.arrow(ax, (47, 66), (59, 78), colour=cs.SAGE, label="yes", label_offset=5)
+cs.arrow(ax, (47, 58), (59, 44), colour=cs.CORAL, label="None", label_offset=-6)
+cs.icon(ax, 64, 80, "tick", size=4.5, colour=cs.SAGE)
+ax.text(68, 80, "use it, then let it go", va="center", fontsize=10, color=cs.SAGE)
+cs.icon(ax, 64, 42, "cross", size=4.5, colour=cs.CORAL)
+ax.text(68, 42, "add 1 to the failure count", va="center", fontsize=10, color=cs.CORAL)
+cs.tip(ax, 50, 20, "At the end, print both numbers. A skipped record nobody counted is a silent error.", w=80)
+cs.finish(fig, ax, 'Figure 3.4  Memory use stays flat, and nothing disappears without being counted.')
+```
+
+Public files often contain records that a toolkit cannot parse: an atom with too many bonds, a block cut short, an unusual query feature. A loop that skips them in silence leaves you with a smaller dataset and no warning. Count the failures and print the count.
+
+To see this for real, the next cell damages one record on purpose. It rewrites a bond so that it points to atom 99, which does not exist.
 
 ```{code-cell} ipython3
 broken = sdf_path.read_text().replace("  1  2  1  0", "  1 99  1  0", 1)   # a bond to an atom that does not exist
@@ -205,7 +325,27 @@ print(f"{good} parsed, {bad} failed — and the loop ran to the end without rais
 
 ## What each conversion costs
 
-Every format carries a subset of what a molecule is, so every conversion loses something. The table below is the summary; the code underneath demonstrates the two losses that cause the most trouble.
+No format holds everything there is to know about a molecule. So whenever you move from one format to another, ask one question: *does the new format have a place for everything the old one held?* Whatever has no place is dropped, and no warning is given.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'What falls off on the way from SDF to SMILES')
+cs.icon(ax, 10, 62, "document", size=9, colour=cs.PLUM, label="SDF")
+for x, y, text, keep in [(34, 85, "atoms and bonds", True), (34, 69, "stereochemistry", True), (34, 53, "3D coordinates", False),
+                         (34, 37, "named properties", False)]:
+    colour = cs.SAGE if keep else cs.CORAL
+    cs.box(ax, x, y, text, w=26, h=11, colour=colour, fontsize=10)
+    if keep:
+        cs.arrow(ax, (48, y), (74, 66 + (y - 77) * .5), colour=colour)
+    else:
+        cs.arrow(ax, (48, y), (57, y - 10), colour=colour, curve=-.25, dashed=True)
+        ax.text(59, y - 10, "lost", va="center", fontsize=10, color=colour, fontweight="bold")
+cs.box(ax, 87, 66, "SMILES", w=20, h=16, colour=cs.OCEAN, bold=True, fontsize=12)
+cs.tip(ax, 50, 12, "Keep the original file, and keep an InChIKey so you can find your way back to it.", w=80)
+cs.finish(fig, ax, 'Figure 3.5  Two things survive the conversion and two do not.')
+```
+
+The table lists the common conversions. The code below it demonstrates the two losses that cause the most trouble.
 
 | From → to | Kept | Lost |
 |---|---|---|
@@ -230,7 +370,9 @@ print("property after SMILES round trip:",
       Chem.MolFromSmiles(Chem.MolToSmiles(tagged)).HasProp("batch"))
 ```
 
-Both results are obvious once stated and both are forgotten weekly. A pipeline that reads an SDF, converts to SMILES for convenience, models, and writes results out has thrown away the conformers and every field the depositor attached. If you need them later, keep the original file and join back on an identifier — which is exactly what the InChIKey of Chapter 2 is for.
+Both results are obvious once stated, and both are easy to forget.
+
+Picture a typical project. You read an SDF, convert to SMILES because it is convenient, train a model, and write the results out. Somewhere in the middle you lost the 3D shapes and every field the depositor attached, and nothing told you. The cure is simple: keep the original file, and keep an identifier in your table so you can join the two again. That is exactly what the InChIKey of Chapter 2 is for.
 
 One conversion that does *not* lose what you might expect:
 
@@ -243,7 +385,9 @@ print("via block:", Chem.MolToSmiles(via_block))
 print("stereo preserved:", Chem.MolToSmiles(chiral) == Chem.MolToSmiles(via_block))
 ```
 
-Stereochemistry survives the trip because `MolToMolBlock` writes wedge bonds derived from the `@` marker, and `MolFromMolBlock` reads them back. It survives only because both ends of the conversion were done properly: a molblock written without coordinates, or with the wedges stripped, would come back flat.
+Stereochemistry survived. `MolToMolBlock` saw the `@` in the SMILES and turned it into a wedge bond; `MolFromMolBlock` saw the wedge and turned it back into an `@`.
+
+It survived only because both ends did their job. If the wedges had been stripped out on the way, the molecule would have come back with no configuration at all.
 
 ```{admonition} 📊 Where real files come from
 :class: data-note
@@ -254,7 +398,7 @@ The SDF files you will meet are mostly from PubChem, ChEMBL and ZINC (Chapter 4)
 :class: tip
 - A connection table lists atoms with coordinates and bonds with orders in fixed-width columns; indices start at 1, not 0.
 - MOL and SDF can carry what SMILES cannot: coordinates, explicit hydrogens, wedge bonds and arbitrary named properties.
-- Nothing in the format says whether coordinates are a 2D drawing or a real conformation; check the z column.
+- Coordinates may be a flat drawing or a real shape. The header may say `2D` or `3D`, but check the z column to be sure.
 - `SDWriter` and `SDMolSupplier` move molecules and properties in and out; every SDF property is text until you convert it, and `GetPropsAsDict` does the obvious conversions.
 - `ForwardSDMolSupplier` streams a large or gzipped file one record at a time; always count the `None` records rather than skipping them silently.
 - Every conversion costs something. SMILES loses coordinates and properties; a molblock without wedges loses stereochemistry. Keep the original file and join back on an identifier.

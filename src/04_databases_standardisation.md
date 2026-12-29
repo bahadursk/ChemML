@@ -14,9 +14,43 @@ kernelspec:
 Uses Chapters 1–3. This is the chapter that turns a download into a dataset.
 ```
 
-There are now hundreds of millions of structures in public databases, and every one of them was deposited by somebody with their own conventions. The same compound appears as a free base in one record and a hydrochloride in another; as a neutral carboxylic acid here and a carboxylate there; drawn as the enol in one laboratory and the keto form in the next; with and without a water of crystallisation; sometimes as a mixture of two substances in a single record. None of this is error, exactly. It is the honest result of many people depositing what they actually had. It becomes error the moment you treat those records as interchangeable rows in a table and train a model on them.
+There are now hundreds of millions of structures in public databases, and every one of them was put there by somebody with their own habits.
 
-**Standardisation** is the step that turns deposited records into comparable ones: strip the counter-ions, settle the charge state, apply a consistent tautomer convention, and only then decide what is a duplicate. It is the least glamorous part of cheminformatics and the one that most often decides whether a project produces a real result. This chapter looks first at what the main public sources are for and what their terms allow, then builds a standardisation pipeline step by step, applies it to a deliberately messy extract, and ends by de-duplicating on the identifier from Chapter 2 — with a warning about what happens to the measurements when two rows become one.
+So the same compound turns up in many costumes. It is a free base in one record and a hydrochloride in another. It is a neutral carboxylic acid here and a charged carboxylate there. One laboratory draws the enol, the next draws the keto form. Some records include a water of crystallisation. Some hold two substances at once.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.2, 'One drug, four records')
+for x, y, smiles, name, colour in [(16, 74, "CC(=O)Oc1ccccc1C(=O)O", "neutral acid", cs.OCEAN), (16, 32, "CC(=O)Oc1ccccc1C(=O)[O-].[Na+]", "sodium salt", cs.CORAL),
+                                   (46, 74, "CC(=O)Oc1ccccc1C(=O)O.O", "with a water", cs.SAGE), (46, 32, "CC(=O)Oc1ccccc1C(=O)O.CC(=O)Oc1ccccc1C(=O)O", "written twice", cs.PLUM)]:
+    cs.molecule(ax, x, y, smiles, w=24, h=26, label=name, colour=colour)
+cs.arrow(ax, (61, 53), (74, 53), label="standardise", label_offset=5)
+cs.molecule(ax, 87, 55, "CC(=O)Oc1ccccc1C(=O)O", w=23, h=32, label="aspirin, one row")
+cs.finish(fig, ax, 'Figure 4.1  A computer sees four different strings. A chemist sees one drug.')
+```
+
+None of this is a mistake, exactly. People recorded what they actually had in the bottle. It becomes a mistake the moment you treat those records as separate, interchangeable rows and train a model on them.
+
+**Standardisation** is the step that makes the records comparable. You strip off the counter-ions, settle the charge, choose one tautomer, and only then decide what counts as a duplicate. It is not glamorous work, but it often decides whether a project produces a real result.
+
+The chapter has three parts. First we look at the main public sources and what their terms allow. Then we build a standardisation pipeline one step at a time and run it on a deliberately messy table. Finally we remove duplicates using the InChIKey from Chapter 2, and face the question that follows: when two rows become one, which measurement do you keep?
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -35,7 +69,21 @@ OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
 
 ## Where the molecules come from
 
-Three sources cover most of what a molecular modelling project needs, and they are built for different purposes.
+Three sources cover most of what a molecular modelling project needs. They look alike from a distance, but each was built to answer a different question.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.3, 'Three databases, three questions')
+for x, picture, name, question, colour in [(18, "database", "PubChem", "“What is known about this compound?”", cs.OCEAN),
+                                           (50, "target", "ChEMBL", "“What has been measured against this target?”", cs.PLUM),
+                                           (82, "flask", "ZINC", "“What can I buy and test?”", cs.SAGE)]:
+    cs.icon(ax, x, 74, picture, size=9, colour=colour)
+    cs.box(ax, x, 48, name, w=24, h=12, colour=colour, bold=True, fontsize=12)
+    cs.detail(ax, x, 38, question, colour=colour, wrap=28, fontsize=9.5)
+cs.finish(fig, ax, 'Figure 4.2  Choose the source by the question you are asking.')
+```
+
+The table gives the practical details.
 
 | | PubChem | ChEMBL | ZINC |
 |---|---|---|---|
@@ -48,7 +96,7 @@ Three sources cover most of what a molecular modelling project needs, and they a
 
 {cite:p}`kim2023` describes PubChem's scale and structure; {cite:p}`zdrazil2024` describes ChEMBL's curation; {cite:p}`tingle2023` describes ZINC-22's construction. Read the current terms on each site before redistributing anything: a licence that allows you to analyse data does not always allow you to republish it, and ChEMBL's share-alike condition in particular travels with any database you derive from it.
 
-Each has a Python interface. The calls below are shown rather than run, because this book must build without reaching the network, and because you should never put a live download inside a notebook that other people will execute — it will be slow, it will be different next week, and it will hammer somebody's free service.
+Each has a way in from Python. The calls below are shown but not run, for two reasons. This book must build without the internet. And a live download does not belong in a notebook that other people will run: it is slow, the answer may be different next week, and every run puts load on a service somebody provides for free.
 
 ```python
 # PubChem, via the pubchempy package
@@ -97,7 +145,17 @@ raw["parsed"] = [Chem.MolFromSmiles(s) is not None for s in raw.smiles]
 raw
 ```
 
-Every row parses. That is the trap: syntactic validity (Chapter 1) says nothing about whether two rows describe the same substance. Rows 1 and 2 are aspirin and its sodium salt; 3 and 4 are one drug as a salt and as a free base; 5 and 6 are tautomers; 7 is a hydrate; 8 is drawn in its protonated form; 9 is a record that contains the same molecule twice; and 10 is sodium chloride, which has no business in a dataset of drug activities.
+Every row parses, and that is the trap. As Chapter 1 showed, a valid string is not the same as a useful record. Go through the rows with a chemist's eye:
+
+- rows 1 and 2 are aspirin and its sodium salt;
+- rows 3 and 4 are one drug, as a salt and as a free base;
+- rows 5 and 6 are two tautomers of one compound;
+- row 7 is a hydrate, a drug with a water molecule beside it;
+- row 8 is drawn with an extra proton;
+- row 9 contains the same molecule twice;
+- row 10 is table salt, which has no business in a list of drug activities.
+
+The pictures make it plain.
 
 ```{code-cell} ipython3
 Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in raw.smiles],
@@ -106,9 +164,26 @@ Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in raw.smiles],
 
 ## Standardising, one step at a time
 
-RDKit's `MolStandardize` module implements the steps that most published pipelines agree on {cite:p}`bento2020`. Take them one at a time, because each does something specific and each can be wrong for your purpose.
+RDKit's `MolStandardize` module provides the steps that published pipelines commonly use {cite:p}`bento2020`. Think of them as a washing line with four pegs. We take them one at a time, because each does one specific job, and each can be the wrong choice for your purpose.
 
-**Cleanup** is the basic pass: it re-sanitises the molecule, normalises functional groups drawn in unusual but equivalent ways, and disconnects metals that a depositor drew as covalently bonded. The last of those is the one you see most often, because drawing programs differ on whether sodium acetate has a bond in it.
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.0, 'Four steps, each with one job')
+steps = [(13, "1  clean up", "CC(=O)O[Na]", "detach metals, tidy odd drawings", cs.INK), (38, "2  keep the parent", "CN(C)CCO.Cl", "drop counter-ions and solvents", cs.OCEAN),
+         (63, "3  uncharge", "CC(=O)[O-]", "neutral where that makes sense", cs.CORAL), (88, "4  one tautomer", "O=c1cccc[nH]1", "one agreed drawing", cs.PLUM)]
+for x, head, smiles, says, colour in steps:
+    cs.box(ax, x, 80, head, w=21, h=12, colour=colour, bold=True, fontsize=10)
+    cs.molecule(ax, x, 52, smiles, w=19, h=26)
+    cs.detail(ax, x, 35, says, colour=colour, wrap=22, fontsize=9)
+for x in (24, 49, 74):
+    cs.arrow(ax, (x, 80), (x + 3, 80), width=1.6)
+cs.tip(ax, 50, 14, "The order matters, and so does writing down what each step changed.", w=70)
+cs.finish(fig, ax, 'Figure 4.3  The standardisation pipeline. Below each step is a molecule it would act on.')
+```
+
+### Step 1: clean up
+
+**Cleanup** is the basic wash. It checks the molecule again, rewrites functional groups that were drawn in an unusual but equivalent way, and separates metals that somebody drew with an ordinary covalent bond. The last job is easy to picture: some people draw sodium acetate with a line between O and Na, and others draw two separate ions.
 
 ```{code-cell} ipython3
 for label, smi in [("sodium acetate, drawn covalently", "CC(=O)O[Na]"),
@@ -119,9 +194,13 @@ for label, smi in [("sodium acetate, drawn covalently", "CC(=O)O[Na]"),
           f"{Chem.MolToSmiles(rdMolStandardize.Cleanup(m))}")
 ```
 
-The sodium is pulled off and the pair becomes an ion pair, which is what the next step needs in order to recognise it as a salt. The two nitrobenzene spellings were already normalised on the way in — RDKit's SMILES parser does that one itself — which is a reminder that the division of labour between the parser and the standardiser is a toolkit's choice, not a law, and that a pipeline written for another toolkit may need steps that RDKit has already taken.
+Look at the first line. The sodium has been pulled off, leaving two separate ions. The next step needs exactly that, because it can only remove a counter-ion that is a separate piece.
 
-**Choosing the parent fragment** removes the counter-ions, solvents and other separate components, keeping the one you care about. `LargestFragmentChooser` keeps the biggest; `FragmentParent` applies the same idea with a built-in list of recognised salts and solvents.
+The two nitrobenzene spellings look the same before and after. That is because RDKit had already fixed them while reading the SMILES. Other toolkits may divide the work differently, so a pipeline written for one may need an extra step in another.
+
+### Step 2: keep the parent
+
+**Choosing the parent fragment** removes everything that is not joined to the molecule you care about: counter-ions, waters, solvents. `LargestFragmentChooser` follows a simple rule and keeps the biggest piece. `FragmentParent` does a cleanup first and then applies the same kind of choice.
 
 ```{code-cell} ipython3
 chooser = rdMolStandardize.LargestFragmentChooser()
@@ -134,9 +213,13 @@ for label, smi in [("diphenhydramine·HCl", "CN(C)CCOC(c1ccccc1)c1ccccc1.Cl"),
     print(f"{label:<22} {Chem.MolToSmiles(m):<46} -> {Chem.MolToSmiles(kept)}")
 ```
 
-Three of the four do what you want. The fourth is the warning: sodium chloride has no organic fragment, so "the largest fragment" is just the chloride ion, and the record survives into your dataset as a meaningless row. Fragment selection removes salts; it does not decide what belongs in the dataset. That remains a chemical judgement, and it needs a filter of its own.
+The first three do what you want. The fourth is a warning.
 
-**Uncharging** puts a molecule into its neutral form where that is chemically reasonable, so that a carboxylate and its acid, or an ammonium and its amine, are not treated as different compounds.
+Sodium chloride has no drug in it at all. But the rule says "keep the largest piece", so it keeps the chloride ion, and a meaningless row survives into your dataset. The step removes counter-ions. It does not decide whether a record *belongs*. That is a chemical judgement and it needs its own filter, which we add below.
+
+### Step 3: uncharge
+
+An acid and its carboxylate, or an amine and its ammonium ion, differ only by a proton. **Uncharging** brings them to the same neutral form, wherever a neutral form makes chemical sense.
 
 ```{code-cell} ipython3
 uncharger = rdMolStandardize.Uncharger()
@@ -148,9 +231,28 @@ for label, smi in [("carboxylate", "CC(=O)[O-]"), ("ammonium", "[NH3+]CCc1ccc(O)
           f"{Chem.MolToSmiles(uncharger.uncharge(m))}")
 ```
 
-Glycine stays a zwitterion, because neutralising it would require moving a proton that is genuinely there, and the quaternary ammonium keeps its permanent positive charge, because no neutral form of it exists. The uncharger is deliberately conservative, and that is the behaviour you want.
+The first two lines behave as expected. The last two are more interesting.
 
-**Tautomer canonicalisation** picks one tautomer by a published set of scoring rules, so that two depositors' drawings converge. It is the most aggressive step and the one to think hardest about.
+Glycine came in as a zwitterion, with one positive and one negative charge, and went out as the plain neutral form, `NCC(=O)O`. That is good for matching records, because everybody's glycine now looks the same. But remember that glycine in water really is a zwitterion. The neutral drawing is a bookkeeping choice, not a picture of what is in the flask.
+
+The quaternary ammonium keeps its charge. There is no proton to remove: that nitrogen is bonded to four carbons, and no neutral form exists.
+
+### Step 4: choose one tautomer
+
+Tautomers are forms of one compound that swap quickly by moving a hydrogen and a double bond.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.9, 'A hydrogen moves, a double bond follows')
+cs.molecule(ax, 25, 64, "Oc1ccccn1", w=26, h=36, highlight="[OH]c[n]", label="2-hydroxypyridine")
+cs.molecule(ax, 75, 64, "O=c1cccc[nH]1", w=26, h=36, highlight="O=c[nH]", label="2-pyridone")
+cs.arrow(ax, (41, 67), (59, 67), colour=cs.CORAL)
+cs.arrow(ax, (59, 60), (41, 60), colour=cs.CORAL)
+cs.tip(ax, 50, 26, "Same compound, two drawings: the hydrogen sits on O in one and on N in the other.", w=80)
+cs.finish(fig, ax, 'Figure 4.4  Two tautomers. A database may hold either one, or both.')
+```
+
+**Tautomer canonicalisation** lists the possible forms, scores each with a fixed set of rules, and keeps the winner, so that two people's drawings end up the same. It changes structures more than any other step, so it is the one to think hardest about.
 
 ```{code-cell} ipython3
 enumerator = rdMolStandardize.TautomerEnumerator()
@@ -164,7 +266,11 @@ for label, smi in [("2-hydroxypyridine", "Oc1ccccn1"), ("2-pyridone", "O=c1cccc[
           f"({n} tautomers found)")
 ```
 
-The two pyridine forms converge on one structure, and so do the two acetylacetone forms — note that the tautomer rules here are more aggressive than the InChI's mobile-hydrogen rules of Chapter 2, which kept the acetylacetone pair apart. Converging them is right if your question is "are these the same compound?" and wrong if your question is about hydrogen bonding, acidity or a mechanism, because the canonical form chosen by a scoring rule is not necessarily the one that predominates in water.
+The two pyridine drawings now give one structure, and so do the two acetylacetone drawings.
+
+Compare this with Chapter 2. The InChI also merged the pyridine pair, but it kept the acetylacetone pair apart. The rules here go further, because they also move hydrogens on and off carbon.
+
+Is going further good? It depends on your question. If you are asking *"are these two records the same compound?"*, yes. If you are studying hydrogen bonding, acidity or a mechanism, be careful. The rules choose a form by a scoring system, not by measuring anything, so the winner is not always the form that dominates in water.
 
 ```{admonition} ⚠️ Standardise for a purpose
 :class: warning
@@ -173,7 +279,9 @@ There is no universally correct pipeline. Matching compounds across sources want
 
 ## A pipeline, and what it changed
 
-Putting the steps in order gives a function you can apply to a column. Order matters: fragments first (so that you are not canonicalising a counter-ion), then charge, then tautomer, then a final cleanup.
+Now we put the pegs on one line: a single function you can apply to a whole column. The order is clean up, keep the parent, uncharge, choose the tautomer. Cleanup must come first, so that metals are already separate when we look for counter-ions. The parent comes before charge and tautomer, so that no effort is spent on a piece that is about to be thrown away.
+
+The function also does two things beginners often leave out. It refuses records with no carbon, which deals with the table salt. And it writes down what it changed.
 
 ```{code-cell} ipython3
 _chooser = rdMolStandardize.LargestFragmentChooser()
@@ -212,7 +320,7 @@ clean["what_changed"] = [o[2] for o in out]
 clean[["source_id", "standard_smiles", "what_changed"]]
 ```
 
-The `what_changed` column is the part to keep. A pipeline that silently transforms structures is impossible to debug six months later; one that records what it did to each row can be audited, and the audit is often where you discover that a step is firing on compounds you did not expect.
+Keep the `what_changed` column. Six months from now, somebody will ask why a structure in your table does not match the one in the database, and this column is the answer. Reading it is also a good way to find a step that is acting on compounds you did not expect. The chart counts how often each step did something.
 
 ```{code-cell} ipython3
 tally = clean.what_changed.str.split("; ").explode().value_counts()
@@ -231,7 +339,7 @@ plt.show()
 
 ## De-duplicating, and what happens to the data
 
-Now, and only now, is it safe to ask which rows are the same compound. Standardised InChIKey is the key.
+Only now is it safe to ask which rows are the same compound. We group the rows by the InChIKey of the *standardised* structure. Rows with the same key are the same compound.
 
 ```{code-cell} ipython3
 kept = clean.dropna(subset=["inchikey"]).copy()
@@ -242,7 +350,25 @@ for key, g in groups:
         print(f"{key}  {list(g.source_id)}  pIC50 {list(g.activity_pIC50)}")
 ```
 
-Ten records become nine organic ones and then five compounds. Aspirin accounts for three records — neutral, sodium salt and the record that contained it twice — while diphenhydramine and the pyridone pair account for two each; paracetamol and tyramine stand alone. That is the result you wanted, and it immediately raises the question that beginners skip. Each of those groups carries *more than one measurement*. What is the activity of the merged compound?
+Ten records became nine organic ones, and those nine are really five compounds. Aspirin accounts for three records: the neutral form, the sodium salt and the record that held it twice. Diphenhydramine and the pyridone pair account for two each. Paracetamol and tyramine stand alone.
+
+That is the result we wanted, but it raises a question that is easy to skip. Some groups now hold *more than one measurement*. What is the activity of the merged compound?
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Two measurements of one compound: merge or drop?')
+for y, a, b, says, picture, colour in [(74, 38, 43, "0.2 log units apart: ordinary scatter, keep the median", "tick", cs.SAGE),
+                                       (42, 17, 55, "2 log units apart: something differs, look before merging", "cross", cs.CORAL)]:
+    ax.plot([8, 62], [y, y], color="#b7c0c5", lw=2, solid_capstyle="round")
+    ax.scatter([a, b], [y, y], s=130, color=colour, edgecolors="white", zorder=4)
+    ax.plot([(a + b) / 2] * 2, [y - 5, y + 5], color=cs.INK, lw=1.8, ls=":" if picture == "cross" else "-")
+    ax.text((a + b) / 2, y + 7, "median", ha="center", fontsize=8.5, color=cs.INK)
+    cs.icon(ax, 69, y, picture, size=4, colour=colour)
+    ax.text(73, y, cs._wrap(says, 27), va="center", fontsize=9.5, color=colour)
+cs.detail(ax, 35, 30, "weaker  ←  activity (log scale)  →  stronger", wrap=60, fontsize=9)
+cs.finish(fig, ax, 'Figure 4.5  The gap between repeat measurements tells you whether merging them is honest.')
+```
+
 
 ```{code-cell} ipython3
 merged = (kept.groupby("inchikey")
@@ -255,7 +381,11 @@ merged = (kept.groupby("inchikey")
 merged.round(2)
 ```
 
-The median is the usual choice, because it does not move when one of several values is an outlier. The spread column is the one that should decide whether you keep the compound at all: a 0.2 log-unit disagreement between two measurements of the same substance is ordinary experimental variation, while a 2 log-unit disagreement means the two records are not measuring the same thing — different assay, different form, or an error — and averaging them manufactures a number that no experiment produced. Set a threshold, record it, and drop what exceeds it.
+The **median** is a sensible default. With three or more values, one wild result hardly moves it. (With only two values it is simply their average, so it offers no protection at all.)
+
+The **spread** column decides whether you should be merging in the first place. If two measurements differ by 0.2 log units, that is ordinary experimental scatter. If they differ by 2 log units, one says the compound is a hundred times stronger than the other. Something is different: the assay, the form of the compound, or a typing error. Averaging the two gives a number that no experiment ever produced.
+
+So choose a threshold, write it down, and set aside whatever exceeds it.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note

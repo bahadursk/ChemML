@@ -22,28 +22,35 @@ The picture below is the whole chapter in one view. Read it left to right: text 
 
 ```{code-cell} ipython3
 :tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
 import sys
+import urllib.request
 from pathlib import Path
-sys.path.insert(0, str(next(base for base in [Path.cwd(), *Path.cwd().parents]
-                            if (base / "chemml_schemes.py").exists())))
-from chemml_schemes import (scheme, box, arrow, note, detail, finish, bracket,
-                            OCEAN, CORAL, SAGE, PLUM, INK)
 
-fig, ax = scheme(9.6, 3.9, "From a line of text to something a model can read")
-box(ax, 12, 60, "CC(=O)Oc1ccccc1C(=O)O", w=19, h=18, colour=OCEAN, fontsize=8,
-    wrap=11, bold=True)
-box(ax, 37, 60, "a molecule object: atoms, bonds, rings", w=19, h=18, colour=SAGE,
-    wrap=15)
-box(ax, 62, 60, "an atom table and a bond table", w=19, h=18, colour=PLUM, wrap=15)
-box(ax, 87, 60, "numbers: descriptors, fingerprints, graphs", w=19, h=18,
-    colour=CORAL, wrap=15)
-for x0, x1, label in [(22, 27, "parse"), (47, 52, "read off"), (72, 77, "compute")]:
-    arrow(ax, (x0, 60), (x1, 60), label=label, label_offset=4.5)
-note(ax, "this is the step that quietly fails: a bad string returns None",
-     (16, 51), (14, 28), colour=CORAL, wrap=24, align="center")
-note(ax, "Chapters 6 to 12 live here", (87, 51), (84, 30), colour=PLUM, wrap=24,
-     align="center")
-finish(fig, ax, "Figure 1.1  The pipeline every chapter of this book sits inside.")
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.0, 'From a line of text to something a model can read')
+steps = [(12, "document", "text\nCC(=O)Oc1ccccc1C(=O)O", cs.OCEAN), (37, None, "a molecule object: atoms, bonds, rings", cs.SAGE),
+         (62, "database", "an atom table and a bond table", cs.PLUM), (87, "chart", "numbers: descriptors, fingerprints, graphs", cs.CORAL)]
+for x, picture, text, colour in steps:
+    if picture:
+        cs.icon(ax, x, 78, picture, size=7.5, colour=colour)
+    cs.box(ax, x, 48, text, w=19, h=20, colour=colour, wrap=17, fontsize=9)
+cs.molecule(ax, 37, 78, "CC(=O)Oc1ccccc1C(=O)O", w=20, h=24)
+for x, label in [(22, "parse"), (47, "read off"), (72, "compute")]:
+    cs.arrow(ax, (x, 48), (x + 5, 48), label=label, label_offset=5)
+cs.tip(ax, 50, 22, "The first arrow is the one that fails quietly: a bad string gives None, not an error.", w=84)
+cs.finish(fig, ax, 'Figure 1.1  The pipeline every chapter of this book sits inside.')
 ```
 
 The imports below are the working set for the whole chapter: RDKit's core `Chem` module, its drawing tools, NumPy and pandas for tables, and Matplotlib for figures. Setting `ipython_useSVG` makes structures render as sharp vector drawings rather than bitmaps. The last two imports load this book's own drawing helpers, which produce the schemes and the soft "cartoon" structures you will see throughout.
@@ -57,13 +64,7 @@ from IPython.display import SVG
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-import sys
-from pathlib import Path
 
-# The book's own drawing helpers (book/chemml_schemes.py): schemes and cartoon
-# structures. Everything they draw is original, built with Matplotlib and RDKit.
-sys.path.insert(0, str(next(base for base in [Path.cwd(), *Path.cwd().parents]
-                            if (base / "chemml_schemes.py").exists())))
 from chemml_schemes import (OCEAN, CORAL, SAGE, PLUM, INK, scheme, box, arrow,
                             note, chip, bracket, band, detail, finish, cartoon,
                             cartoon_row)
@@ -91,22 +92,17 @@ The scheme below shows all four rules at work on one real molecule, and the four
 
 ```{code-cell} ipython3
 :tags: [remove-input]
-fig, ax = scheme(9.6, 4.4, "Reading CC(=O)Oc1ccccc1C(=O)O one piece at a time")
-pieces = [("CC", "two carbons,\nsingle bond", OCEAN, 12),
-          ("(=O)", "a branch holding a\ndouble-bonded oxygen", CORAL, 30),
-          ("O", "back on the main walk:\nan ester oxygen", SAGE, 47),
-          ("c1ccccc1", "six aromatic carbons;\nthe two 1s close the ring", PLUM, 66),
-          ("C(=O)O", "a carboxylic acid\nhanging off the ring", CORAL, 87)]
-for text, meaning, colour, x in pieces:
-    box(ax, x, 66, text, w=15, h=12, colour=colour, fontsize=10, bold=True, wrap=12)
-    detail(ax, x, 50, meaning, colour=colour, wrap=22)
-for x0, x1 in [(19.5, 22.5), (37.5, 39.5), (54.5, 58), (73.5, 79.5)]:
-    arrow(ax, (x0, 66), (x1, 66), width=1.6)
-ax.text(50, 88, "the walk runs left to right, exactly as you would read it aloud",
-        ha="center", fontsize=9, color=INK, style="italic")
-ax.text(50, 20, "put the five pieces together and you have aspirin",
-        ha="center", fontsize=9.5, color=INK, fontweight="bold")
-finish(fig, ax, "Figure 1.2  A SMILES string is read in order, like a sentence.")
+fig, ax = cs.scheme(9.6, 5.2, 'Reading CC(=O)Oc1ccccc1C(=O)O one piece at a time')
+pieces = [(11, "CC", "two carbons, single bond", cs.OCEAN), (30, "(=O)", "a branch holding a double-bonded oxygen", cs.CORAL),
+          (49, "O", "back on the main walk: an ester oxygen", cs.SAGE), (68, "c1ccccc1", "six aromatic carbons; the two 1s close the ring", cs.PLUM),
+          (88, "C(=O)O", "a carboxylic acid hanging off the ring", cs.CORAL)]
+for x, text, says, colour in pieces:
+    cs.box(ax, x, 78, text, w=14, h=13, colour=colour, fontsize=11, bold=True)
+    cs.detail(ax, x, 67, says, colour=colour, wrap=20, fontsize=8.6)
+for x in (19, 38, 57, 76.5):
+    cs.arrow(ax, (x - .5, 78), (x + 3, 78), width=1.6)
+cs.molecule(ax, 50, 34, "CC(=O)Oc1ccccc1C(=O)O", w=36, h=34, label="put the five pieces together and you have aspirin")
+cs.finish(fig, ax, 'Figure 1.2  A SMILES string is read in order, like a sentence.')
 ```
 
 ```{code-cell} ipython3
@@ -233,20 +229,18 @@ So the rule is simple, and the scheme below says it in one picture. Two canonica
 
 ```{code-cell} ipython3
 :tags: [remove-input]
-fig, ax = scheme(9.6, 4.2, "Why you canonicalise before you compare")
-for y, text, colour in [(78, "CCO", OCEAN), (60, "OCC", CORAL), (42, "C(C)O", SAGE),
-                        (24, "[CH3][CH2][OH]", PLUM)]:
-    box(ax, 17, y, text, w=24, h=12, colour=colour, fontsize=10, bold=True, wrap=18)
-    arrow(ax, (30, y), (44, 51), width=1.4, colour=colour, curve=0.08)
-box(ax, 56, 51, "MolFromSmiles\n+ MolToSmiles", w=20, h=18, colour=INK,
-    fill="#e6eaec", fontsize=9, wrap=18, bold=True)
-box(ax, 84, 51, "CCO", w=20, h=14, colour=INK, fill="#dceaf4", fontsize=12, bold=True)
-arrow(ax, (66.5, 51), (73.5, 51), width=2.0)
-note(ax, "four spellings a chemist might type, all of them correct",
-     (17, 72), (36, 86), colour=INK, wrap=26, align="center")
-note(ax, "one canonical string: safe to compare, safe to use as a join key",
-     (84, 44), (72, 16), colour=INK, wrap=30)
-finish(fig, ax, "Figure 1.3  Canonicalisation is the step that makes string comparison mean something.")
+fig, ax = cs.scheme(9.6, 4.8, 'Why you canonicalise before you compare')
+for y, text, colour in [(82, "CCO", cs.OCEAN), (65, "OCC", cs.CORAL), (48, "C(C)O", cs.SAGE), (31, "[CH3][CH2][OH]", cs.PLUM)]:
+    cs.box(ax, 15, y, text, w=22, h=11, colour=colour, fontsize=10, bold=True, wrap=20)
+    cs.arrow(ax, (27, y), (40, 56.5), colour=colour, curve=(y - 56) / 250, width=1.6)
+cs.detail(ax, 15, 23, "four spellings a chemist might type, all of them correct", wrap=30, fontsize=8.8)
+cs.icon(ax, 50, 78, "gear", size=6, colour=cs.INK)
+cs.box(ax, 50, 56, "MolFromSmiles\nthen MolToSmiles", w=18, h=17, colour=cs.INK, bold=True, fontsize=9, wrap=18)
+cs.arrow(ax, (60, 56), (69, 56))
+cs.box(ax, 81, 56, "CCO", w=21, h=14, colour=cs.OCEAN, fontsize=13, bold=True)
+cs.molecule(ax, 81, 79, "CCO", w=20, h=18)
+cs.detail(ax, 81, 45, "one canonical string: safe to compare, safe to use as a join key", colour=cs.OCEAN, wrap=28, fontsize=8.8)
+cs.finish(fig, ax, 'Figure 1.3  Canonicalisation is the step that makes string comparison mean something.')
 ```
 
 There is one caveat, and it is important enough to state twice in this book. *Canonical* means canonical within one toolkit and one version. RDKit's canonical SMILES for a molecule need not match another program's, so a canonical SMILES is a key for your own analysis, not a universal identifier. Chapter 2 introduces InChIKey, which is designed for that job.
@@ -317,22 +311,17 @@ Stereochemistry is lost in two common ways, and both are silent — no error, no
 
 ```{code-cell} ipython3
 :tags: [remove-input]
-fig, ax = scheme(9.6, 4.0, "Two silent ways to throw stereochemistry away")
-box(ax, 16, 62, "C[C@H](N)C(=O)O\none enantiomer", w=24, h=16, colour=SAGE,
-    fontsize=8.6, wrap=20, bold=True)
-box(ax, 54, 80, "MolToSmiles(m,\nisomericSmiles=False)", w=30, h=14, colour=CORAL,
-    fontsize=8.4, wrap=26)
-box(ax, 54, 44, "save to a format with\nno place for stereo", w=30, h=14,
-    colour=CORAL, fontsize=8.4, wrap=26)
-box(ax, 88, 62, "CC(N)C(=O)O\nboth enantiomers", w=22, h=16, colour=INK,
-    fill="#e6eaec", fontsize=8.6, wrap=20, bold=True)
-arrow(ax, (28.5, 66), (38.5, 78), colour=CORAL, width=1.6, curve=0.1)
-arrow(ax, (28.5, 58), (38.5, 46), colour=CORAL, width=1.6, curve=-0.1)
-arrow(ax, (69.5, 78), (77, 68), colour=CORAL, width=1.6, curve=0.1)
-arrow(ax, (69.5, 46), (77, 56), colour=CORAL, width=1.6, curve=-0.1)
-note(ax, "no error is raised, and nothing downstream can put it back",
-     (88, 53), (72, 20), colour=CORAL, wrap=30)
-finish(fig, ax, "Figure 1.4  Configuration is easy to lose and impossible to recover.")
+fig, ax = cs.scheme(9.6, 4.8, 'Two silent ways to throw stereochemistry away')
+cs.molecule(ax, 14, 76, "C[C@H](N)C(=O)O", w=20, h=26)
+cs.box(ax, 14, 50, "C[C@H](N)C(=O)O\none enantiomer", w=24, h=16, colour=cs.SAGE, bold=True, fontsize=9, wrap=24)
+cs.box(ax, 50, 72, "MolToSmiles(m, isomericSmiles=False)", w=28, h=16, colour=cs.CORAL, fontsize=9, wrap=26)
+cs.box(ax, 50, 32, "save to a format with no place for stereo", w=28, h=16, colour=cs.CORAL, fontsize=9, wrap=26)
+cs.box(ax, 86, 50, "CC(N)C(=O)O\nwhich one? nobody knows", w=24, h=16, colour=cs.INK, bold=True, fontsize=9, wrap=26)
+cs.icon(ax, 86, 74, "warning", size=6.5, colour=cs.CORAL)
+for a, b, bend in [((27, 54), (35, 70), -.1), ((27, 46), (35, 34), .1), ((65, 70), (73, 55), -.1), ((65, 34), (73, 45), .1)]:
+    cs.arrow(ax, a, b, colour=cs.CORAL, curve=bend)
+cs.tip(ax, 50, 10, "No error is raised, and nothing downstream can put the information back.", w=74)
+cs.finish(fig, ax, 'Figure 1.4  Configuration is easy to lose and impossible to recover.')
 ```
 
 The first way is asking for a non-isomeric SMILES; the second is round-tripping through a file format that has no place to store configuration.
@@ -368,20 +357,17 @@ That is the whole data structure. Every descriptor in Module 3 and every graph n
 
 ```{code-cell} ipython3
 :tags: [remove-input]
-fig, ax = scheme(9.6, 4.4, "What a molecule is, once the text is gone")
-box(ax, 15, 62, "atom table\none row per atom", w=22, h=18, colour=OCEAN, wrap=16,
-    bold=True, fontsize=9.5)
-detail(ax, 15, 48, "element · charge\naromatic? · ring?\nhydrogens · degree", colour=OCEAN)
-box(ax, 44, 62, "bond table\none row per bond", w=22, h=18, colour=CORAL, wrap=16,
-    bold=True, fontsize=9)
-detail(ax, 44, 48, "begin · end\norder · aromatic?\nin a ring? · stereo", colour=CORAL)
-box(ax, 76, 62, "adjacency and distance matrices", w=24, h=18, colour=PLUM,
-    wrap=16, fontsize=9, bold=True)
-detail(ax, 76, 48, "1 if bonded, else 0\nand the bond count\nalong shortest paths", colour=PLUM)
-arrow(ax, (56, 62), (63.5, 62), width=1.8, label="combine")
-bracket(ax, 90, 50, 74, "everything in Modules 3 to 5 is computed from here",
-        colour=INK, wrap=22)
-finish(fig, ax, "Figure 1.5  Two tables and a matrix: the whole of a molecule, as software sees it.")
+fig, ax = cs.scheme(9.6, 4.6, 'What a molecule is, once the text is gone')
+cs.molecule(ax, 10, 64, "CC(=O)O", w=16, h=30, label="acetic acid")
+cs.arrow(ax, (19, 64), (24, 64))
+for x, head, says, colour in [(36, "atom table\none row per atom", "element, charge, aromatic? in a ring? hydrogens, degree", cs.OCEAN),
+                              (61, "bond table\none row per bond", "begin, end, order, aromatic? in a ring? stereo", cs.CORAL),
+                              (87, "adjacency and distance matrices", "1 if bonded, else 0; and the bond count along shortest paths", cs.PLUM)]:
+    cs.box(ax, x, 64, head, w=21, h=22, colour=colour, bold=True, wrap=20)
+    cs.detail(ax, x, 50, says, colour=colour, wrap=26, fontsize=8.8)
+cs.arrow(ax, (72.5, 64), (75.5, 64), width=1.6)
+cs.tip(ax, 50, 23, "Everything in Modules 3 to 5 is computed from these tables.", w=70)
+cs.finish(fig, ax, 'Figure 1.5  Two tables and a matrix: the whole of a molecule, as software sees it.')
 ```
 
 ```{code-cell} ipython3

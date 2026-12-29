@@ -39,7 +39,8 @@ from rdkit.Chem.Draw import rdMolDraw2D
 
 __all__ = ["OCEAN", "CORAL", "SAGE", "PLUM", "INK", "PAPER", "PALETTE", "TINT",
            "scheme", "box", "arrow", "note", "bracket", "band", "chip", "caption",
-           "detail", "finish", "cartoon", "cartoon_row", "find_file"]
+           "detail", "finish", "cartoon", "cartoon_row", "find_file",
+           "molecule", "icon", "tip"]
 
 OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
 INK, PAPER = "#10212b", "#fcfaf6"
@@ -195,15 +196,18 @@ def finish(fig, ax, text=None, *, fontsize=8.5, colour="#4a5a63", pad=5.0):
     uses only part of the 0–100 canvas.
     """
     used = [v for v in getattr(ax, "_used_y", []) if v is not None]
-    low = max(0.0, min(used) - pad) if used else 0.0
+    low = min(used) - pad if used else 0.0
     high = min(100.0, max(used + [100.0]) + 1.0)
     if text:
-        ax.text(50, low + 1.5, text, ha="center", va="bottom", fontsize=fontsize,
+        ax.text(50, low - 1.5, text, ha="center", va="bottom", fontsize=fontsize,
                 color=colour, style="italic")
-        low -= 4.0
+        low -= 5.5
     ax.set_ylim(low, high)
     fig.tight_layout()
-    return fig
+    fig.canvas.draw()
+    for draw in getattr(ax, "_deferred", []):   # molecules and icons need the final scale
+        draw()
+    # returns nothing on purpose: a returned figure would be displayed twice
 
 
 def caption(fig, text, *, fontsize=8.5, colour="#4a5a63"):
@@ -296,3 +300,228 @@ def cartoon_row(items, *, size=(250, 210), per_row=4, highlight=None, **kwargs):
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{total_w}" '
             f'height="{total_h}" viewBox="0 0 {total_w} {total_h}">'
             + "".join(parts) + "</svg>")
+
+
+# ---------------------------------------------------------------- molecules and icons
+def _defer(ax, draw):
+    if not hasattr(ax, "_deferred"):
+        ax._deferred = []
+    ax._deferred.append(draw)
+
+
+def _points_per_unit(ax):
+    """How many printer's points one canvas unit spans, across and up."""
+    window = ax.get_window_extent()
+    scale = 72.0 / ax.figure.dpi
+    (x0, x1), (y0, y1) = ax.get_xlim(), ax.get_ylim()
+    return window.width * scale / (x1 - x0), window.height * scale / (y1 - y0)
+
+
+def molecule(ax, x, y, smiles, *, w=22, h=26, highlight=None, highlight_colour=CORAL,
+             label=None, colour=INK, labels=True, fontsize=8.5, max_bond=26, zorder=5):
+    """A ball-and-stick cartoon molecule centred on (x, y) inside a scheme.
+
+    Carbon atoms are small dark balls; every other element is a larger coloured
+    ball carrying its symbol. Atoms matching the ``highlight`` SMARTS get a halo.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    mol = Chem.MolFromSmiles(smiles) if isinstance(smiles, str) else Chem.Mol(smiles)
+    if mol is None:
+        raise ValueError(f"cannot draw {smiles!r}")
+    rdDepictor.Compute2DCoords(mol)
+    rdDepictor.StraightenDepiction(mol)
+    Chem.Kekulize(mol, clearAromaticFlags=False)
+    xyz = mol.GetConformer().GetPositions()[:, :2]
+    marked = set()
+    if highlight:
+        for match in mol.GetSubstructMatches(Chem.MolFromSmarts(highlight)):
+            marked.update(match)
+    _used(ax, y - h / 2 - (5 if label else 0), y + h / 2)
+    if label:
+        ax.text(x, y - h / 2 - 1, _wrap(label, 30), ha="center", va="top",
+                fontsize=fontsize, color=colour, zorder=zorder + 5)
+        _used(ax, y - h / 2 - 1 - 3.6 * (_wrap(label, 30).count("\n") + 1))
+
+    def draw():
+        px, py = _points_per_unit(ax)
+        low, high = xyz.min(0), xyz.max(0)
+        span = high - low
+        pts = min((w * px) / (span[0] + 1.0), (h * py) / (span[1] + 1.0), max_bond / 1.5)
+        mid = (low + high) / 2
+        at = [(x + (cx - mid[0]) * pts / px, y + (cy - mid[1]) * pts / py) for cx, cy in xyz]
+        ring = mol.GetRingInfo()
+        width = max(1.4, pts * 0.13)
+        for i in marked:
+            ax.scatter(*at[i], s=(pts * 1.25) ** 2, color=TINT.get(highlight_colour, "#fde3db"),
+                       zorder=zorder, linewidths=0)
+        for bond in mol.GetBonds():
+            i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+            order = int(bond.GetBondTypeAsDouble())
+            dx, dy = xyz[j] - xyz[i]
+            length = (dx * dx + dy * dy) ** 0.5 or 1.0
+            nx, ny = -dy / length, dx / length
+            offsets = {1: [0.0], 2: [-0.13, 0.13], 3: [-0.2, 0.0, 0.2]}.get(order, [0.0])
+            tone = highlight_colour if i in marked and j in marked else "#5d6d76"
+            for off in offsets:
+                sx, sy = nx * off * pts / px, ny * off * pts / py
+                ax.plot([at[i][0] + sx, at[j][0] + sx], [at[i][1] + sy, at[j][1] + sy],
+                        color=tone, lw=width * (0.75 if order > 1 else 1.0),
+                        solid_capstyle="round", zorder=zorder + 1)
+        for atom in mol.GetAtoms():
+            i, z = atom.GetIdx(), atom.GetAtomicNum()
+            carbon = z == 6 and not atom.GetFormalCharge()
+            size = pts * (0.38 if carbon else 0.74)
+            tone = CARTOON_ATOMS.get(z, (0.45, 0.45, 0.5))
+            ax.scatter(*at[i], s=size ** 2, color=[tone], edgecolors="white",
+                       linewidths=max(0.5, pts * 0.025), zorder=zorder + 2)
+            edge, glint = (0.2, 0.24) if carbon or not labels else (0.29, 0.13)
+            ax.scatter(at[i][0] - size * edge / px, at[i][1] + size * edge / py,
+                       s=(size * glint) ** 2, color="white", alpha=0.55, linewidths=0,
+                       zorder=zorder + 3)
+            if labels and not carbon:
+                hs = atom.GetTotalNumHs()
+                sign = {1: "+", -1: "–"}.get(atom.GetFormalCharge(), "")
+                text = atom.GetSymbol() + ("" if not hs else "H" if hs == 1 else f"H$_{hs}$")
+                text += f"$^{{{sign}}}$" if sign else ""
+                ax.text(*at[i], text, ha="center", va="center_baseline", color="white",
+                        fontweight="bold", zorder=zorder + 4,
+                        fontsize=max(3.5, size * (0.62 if not hs and not sign else 0.40)))
+
+    _defer(ax, draw)
+
+
+def tip(ax, x, y, text, *, w=80, colour=CORAL, fontsize=9, wrap=90, h=None):
+    """The take-home sentence of a figure, on a tinted strip."""
+    body = _wrap(text, wrap)
+    height = h or 3.0 + 4.0 * (body.count("\n") + 1)
+    box(ax, x, y, body, w=w, h=height, colour=TINT.get(colour, "#fde3db"),
+        fill=TINT.get(colour, "#fde3db"), fontsize=fontsize, wrap=wrap, text_colour=INK)
+
+
+def icon(ax, x, y, name, *, size=11, colour=OCEAN, label=None, fontsize=8.5, zorder=6):
+    """A small flat pictogram. ``size`` is its width in canvas units."""
+    from matplotlib import patches as mp
+    from matplotlib.path import Path as MplPath
+    from matplotlib.transforms import Affine2D
+
+    tint = TINT.get(colour, "#e6eaec")
+    half = size * 1.05
+    _used(ax, y - half, y + half)
+    if label:
+        body = _wrap(label, 24)
+        ax.text(x, y - half - 1, body, ha="center", va="top", fontsize=fontsize, color=colour)
+        _used(ax, y - half - 1 - 3.6 * (body.count("\n") + 1))
+
+    def draw():
+        px, py = _points_per_unit(ax)
+        tf = Affine2D().scale(size, size * px / py).translate(x, y) + ax.transData
+        lw = 1.8
+
+        def add(patch, z=0):
+            patch.set_transform(tf)
+            patch.set_zorder(zorder + z)
+            patch.set_clip_on(False)
+            ax.add_patch(patch)
+
+        def poly(points, fill=tint, z=0, edge=colour, closed=True):
+            add(mp.Polygon(points, closed=closed, facecolor=fill, edgecolor=edge, lw=lw,
+                           joinstyle="round", fill=fill != "none"), z)
+
+        def line(points, z=1, edge=colour, width=lw):
+            add(mp.PathPatch(MplPath(points), facecolor="none", edgecolor=edge, lw=width,
+                             capstyle="round", joinstyle="round"), z)
+
+        def disc(cx, cy, r, fill=tint, z=1, edge=colour):
+            add(mp.Circle((cx, cy), r, facecolor=fill, edgecolor=edge, lw=lw), z)
+
+        if name == "flask":
+            poly([(-.12, .5), (-.12, .15), (-.42, -.42), (.42, -.42), (.12, .15), (.12, .5)], "white")
+            poly([(-.27, -.13), (-.42, -.42), (.42, -.42), (.27, -.13)], colour, 1)
+            line([(-.2, .5), (.2, .5)], 2)
+            disc(-.08, -.28, .05, "white", 3, "white"); disc(.12, -.22, .035, "white", 3, "white")
+        elif name == "database":
+            add(mp.Rectangle((-.38, -.36), .76, .72, facecolor=tint, edgecolor="none"))
+            line([(-.38, .36), (-.38, -.36)]); line([(.38, .36), (.38, -.36)])
+            for cy in (-.36, -.12, .12):
+                add(mp.Arc((0, cy), .76, .24, theta1=180, theta2=360, edgecolor=colour, lw=lw), 1)
+            add(mp.Ellipse((0, .36), .76, .24, facecolor="white", edgecolor=colour, lw=lw), 2)
+        elif name == "document":
+            poly([(-.34, .48), (.14, .48), (.34, .28), (.34, -.48), (-.34, -.48)], "white")
+            poly([(.14, .48), (.14, .28), (.34, .28)], tint, 1)
+            for cy, end in ((.12, .2), (-.04, .2), (-.2, .2), (-.34, .02)):
+                line([(-.2, cy), (end, cy)])
+        elif name == "magnifier":
+            line([(.14, -.14), (.44, -.44)], 0, width=5); disc(-.1, .1, .33, "white")
+            line([(-.28, .14), (-.2, .26)], 2)
+        elif name == "network":
+            layers = [(-.4, (.3, 0, -.3)), (0, (.4, .13, -.13, -.4)), (.4, (.18, -.18))]
+            for (xa, ya), (xb, yb) in zip(layers, layers[1:]):
+                for a in ya:
+                    for b in yb:
+                        line([(xa, a), (xb, b)], 0, width=0.7)
+            for (cx, ys), fill in zip(layers, ("white", colour, "white")):
+                for cy in ys:
+                    disc(cx, cy, .09, fill, 2)
+        elif name == "tree":
+            for a, b in (((0, .4), (-.26, 0)), ((0, .4), (.26, 0)), ((-.26, 0), (-.42, -.4)),
+                         ((-.26, 0), (-.12, -.4)), ((.26, 0), (.12, -.4)), ((.26, 0), (.42, -.4))):
+                line([a, b], 0)
+            for cx, cy, fill in ((0, .4, colour), (-.26, 0, tint), (.26, 0, tint), (-.42, -.4, "white"),
+                                 (-.12, -.4, "white"), (.12, -.4, "white"), (.42, -.4, "white")):
+                disc(cx, cy, .1, fill, 2)
+        elif name == "chart":
+            line([(-.44, .46), (-.44, -.42), (.46, -.42)])
+            for cx, top in ((-.26, -.1), (0, .14), (.26, .38)):
+                add(mp.Rectangle((cx - .09, -.42), .18, top + .42, facecolor=tint,
+                                 edgecolor=colour, lw=lw))
+        elif name == "laptop":
+            poly([(-.36, .34), (.36, .34), (.36, -.16), (-.36, -.16)], "white")
+            poly([(-.5, -.34), (.5, -.34), (.38, -.16), (-.38, -.16)], tint)
+            line([(-.22, .18), (-.1, .08), (-.22, -.02)]); line([(0, -.02), (.18, -.02)])
+        elif name == "person":
+            add(mp.Wedge((0, -.44), .4, 0, 180, facecolor=tint, edgecolor=colour, lw=lw))
+            disc(0, .2, .22, "white")
+        elif name == "warning":
+            poly([(0, .44), (.48, -.4), (-.48, -.4)])
+            line([(0, .16), (0, -.12)], 2, width=3); disc(0, -.27, .025, colour, 2)
+        elif name in ("tick", "cross"):
+            disc(0, 0, .42, colour, 0)
+            if name == "tick":
+                line([(-.2, 0), (-.05, -.16), (.22, .18)], 2, "white", 3)
+            else:
+                line([(-.16, .16), (.16, -.16)], 2, "white", 3)
+                line([(-.16, -.16), (.16, .16)], 2, "white", 3)
+        elif name == "target":
+            for r, fill in ((.46, tint), (.3, "white"), (.14, colour)):
+                disc(0, 0, r, fill)
+        elif name == "lock":
+            add(mp.Arc((0, .08), .42, .66, theta1=0, theta2=180, edgecolor=colour, lw=3))
+            poly([(-.34, .1), (.34, .1), (.34, -.44), (-.34, -.44)], tint, 1)
+            disc(0, -.13, .06, colour, 2); line([(0, -.16), (0, -.28)], 2, width=2.5)
+        elif name == "funnel":
+            poly([(-.46, .42), (.46, .42), (.1, -.04), (.1, -.44), (-.1, -.3), (-.1, -.04)])
+        elif name == "gear":
+            from math import cos, pi, sin
+            pts = []
+            for k in range(8):
+                for da, r in ((-.24, .33), (-.15, .46), (.15, .46), (.24, .33)):
+                    ang = k * pi / 4 + da
+                    pts.append((r * cos(ang), r * sin(ang)))
+            poly(pts); disc(0, 0, .14, "white")
+        elif name == "clock":
+            disc(0, 0, .44, "white"); line([(0, .26), (0, 0), (.18, -.1)], 2, width=2.4)
+        elif name == "protein":
+            poly([(-.45, .1), (-.35, .4), (-.12, .46), (-.1, .16), (.1, .1), (.16, .44), (.4, .36),
+                  (.47, 0), (.32, -.38), (0, -.46), (-.34, -.36)], tint)
+            line([(-.28, -.12), (-.14, -.24), (0, -.12), (.14, -.24), (.28, -.12)])
+        elif name == "pill":
+            add(mp.FancyBboxPatch((-.26, -.02), .52, .04, boxstyle="round,pad=.18",
+                                  facecolor="white", edgecolor=colour, lw=lw))
+            add(mp.FancyBboxPatch((-.26, -.02), .24, .04, boxstyle="round,pad=.18",
+                                  facecolor=colour, edgecolor=colour, lw=lw), 1)
+        else:
+            raise ValueError(f"no icon called {name!r}")
+
+    _defer(ax, draw)
