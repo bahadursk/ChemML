@@ -19,6 +19,38 @@ This book has spent twenty-five chapters building models. The last one turns the
 Four practical things follow: knowing how much room a benchmark has before you claim part of it, reporting enough that someone can check you, releasing enough that someone can build on you, and reviewing in a way that rewards the first three.
 
 ```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'What the last chapter is for')
+for x, name, body, colour, ic in [(16, "measure the room", "how much is left to win on this benchmark?", cs.OCEAN, "magnifier"),
+                                  (38, "report", "enough that a stranger can check you", cs.SAGE, "document"),
+                                  (62, "release", "enough that a stranger can build on you", cs.CORAL, "database"),
+                                  (86, "review", "including, and especially, your own work", cs.PLUM, "tick")]:
+    cs.box(ax, x, 78, name, w=21, h=12, colour=colour, wrap=20, fontsize=10, bold=True)
+    cs.icon(ax, x, 60, ic, size=7, colour=colour)
+    cs.detail(ax, x, 46, body, colour=colour, wrap=24, fontsize=8.5)
+cs.tip(ax, 50, 22, "A model's value is set less by its architecture than by the conventions of the community that judges it.", w=92, wrap=88)
+cs.finish(fig, ax, 'Figure 26.1  The four obligations that decide whether a result counts.')
+```
+
+
+```{code-cell} ipython3
 import json, tempfile, textwrap
 from pathlib import Path
 from rdkit import Chem, DataStructs, RDLogger
@@ -101,9 +133,32 @@ print(f"already captured by standard methods:    "
 print(f"remaining for any new method to claim:   {best - NOISE_FLOOR:.2f} log units")
 ```
 
-This is the single most useful table to build before entering a benchmark. Predicting the mean gives 2.18; a one-variable linear model on calculated logP — a model you can fit in your head — gives 1.23; adding molecular weight gives 1.06; standard machine learning on 199 descriptors reaches 0.57. The assay floor is around 0.54.
+This is the single most useful table to build before entering a benchmark.
 
-So standard methods have already captured 98 % of the available headroom, and everything any new architecture can possibly claim on this benchmark lives in the remaining 0.03 log units. A paper reporting 0.55 and a paper reporting 0.57 are not meaningfully different, and a paper reporting 0.45 is reporting something other than solubility.
+- Predicting the mean: **2.18**.
+- A one-variable linear model on calculated logP, which you could fit in your head: **1.23**.
+- Adding molecular weight: **1.06**.
+- Standard machine learning on 199 descriptors: **0.57**.
+- The assay noise floor: about **0.54**.
+
+So standard methods have already captured 98 % of the available headroom, and everything any new architecture can possibly claim on this benchmark lives in the remaining 0.03 log units.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'The headroom ladder')
+rungs = [("predict the mean", 2.18, "#9aa7ad"), ("logP alone", 1.23, cs.OCEAN),
+         ("logP and weight", 1.06, cs.OCEAN), ("199 descriptors, tuned", 0.57, cs.SAGE),
+         ("the assay floor", 0.54, cs.CORAL)]
+for k, (name, value, colour) in enumerate(rungs):
+    y = 81 - k * 14.5
+    width = 6 + (value / 2.18) * 62
+    cs.box(ax, 8 + width / 2, y, name, w=width, h=11, colour=colour, wrap=40, fontsize=9.5, bold=True)
+    ax.text(width + 12, y, f"RMSE {value:.2f}", va="center", fontsize=9.5, color=colour, fontweight="bold")
+cs.tip(ax, 50, 9, "A paper reporting 0.55 and one reporting 0.57 are not different. One reporting 0.45 is reporting something other than solubility.", w=94, wrap=92)
+cs.finish(fig, ax, 'Figure 26.2  Draw this before you claim part of a benchmark, not after.')
+```
+
+A paper reporting 0.55 and a paper reporting 0.57 are not meaningfully different, and a paper reporting 0.45 is reporting something other than solubility.
 
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(8, 3.8))
@@ -134,7 +189,25 @@ print(f"\nremaining headroom on this benchmark: "
       f"{best - NOISE_FLOOR:.3f} log units")
 ```
 
-Read those two outputs together and the problem becomes concrete. With a single split — which is what most papers report — nothing smaller than 0.12 log units is distinguishable, and the entire remaining headroom is 0.03. Even with a hundred seeds the resolution is 0.012, which is finer than the headroom but still means the whole question hinges on differences a tenth the size of the measurement error.
+Read those two outputs together and the problem becomes concrete.
+
+With a **single split** — which is what most papers report — nothing smaller than 0.12 log units is distinguishable. The entire remaining headroom is 0.03.
+
+Even with **a hundred seeds** the resolution is 0.012. That is finer than the headroom, but it means the whole question hinges on differences a tenth the size of the measurement error.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'Headroom against resolution')
+ax.plot([14, 86], [66, 66], color="#b7c0c5", lw=2.5, solid_capstyle="round")
+ax.annotate("", xy=(14, 78), xytext=(50, 78), arrowprops=dict(arrowstyle="<|-|>", color=cs.CORAL, lw=2))
+ax.text(32, 84, "what one split can resolve: 0.12", ha="center", fontsize=9.5, color=cs.CORAL, fontweight="bold")
+ax.annotate("", xy=(14, 54), xytext=(23, 54), arrowprops=dict(arrowstyle="<|-|>", color=cs.SAGE, lw=2))
+ax.text(30, 48, "what is left to win: 0.03", ha="left", fontsize=9.5, color=cs.SAGE, fontweight="bold")
+cs.tip(ax, 50, 26, "When the resolution is larger than the headroom, the benchmark is finished.", w=90, wrap=82)
+cs._used(ax, 44, 86)
+cs.finish(fig, ax, 'Figure 26.3  A benchmark has a lifetime, and this one has reached the end of its.')
+```
+
 
 ```{admonition} The uncomfortable conclusion
 :class: warning
@@ -239,7 +312,26 @@ print(f"\n{len(missing)} required files missing: {', '.join(missing.path)}"
       if len(missing) else "\nrelease is complete")
 ```
 
-The two that are missing from the example are the two that are missing from most real releases, and they are the two that matter most to a stranger. `CITATION.cff` is how a repository tells software, not just people, how to cite it — and it is what connects a GitHub repository to a Zenodo DOI. `data/manifest.json` is the content hash from Chapter 23, without which "we used the public solubility data" is not a reproducible statement.
+The two files missing from the example are the two missing from most real releases, and they are the two that matter most to a stranger.
+
+`CITATION.cff` is how a repository tells *software*, not just people, how to cite it — and it is what connects a GitHub repository to a Zenodo DOI.
+
+`data/manifest.json` is the content hash from Chapter 23, without which "we used the public solubility data" is not a reproducible statement.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'What a release has to contain')
+for x, name, colour in [(16, "README.md", cs.OCEAN), (38, "LICENSE", cs.OCEAN),
+                        (62, "requirements.txt", cs.OCEAN), (86, "data/README.md", cs.OCEAN)]:
+    cs.box(ax, x, 78, name, w=21, h=11, colour=colour, wrap=20, fontsize=9.5, bold=True)
+for x, name in [(28, "CITATION.cff"), (72, "data/manifest.json")]:
+    cs.box(ax, x, 54, name, w=34, h=12, colour=cs.CORAL, wrap=30, fontsize=10, bold=True)
+cs.detail(ax, 28, 38, "how machines cite you, and how Zenodo mints a DOI", colour=cs.CORAL, wrap=36, fontsize=9)
+cs.detail(ax, 72, 38, "the content hash, without which the data claim is not checkable", colour=cs.CORAL, wrap=36, fontsize=9)
+cs.tip(ax, 50, 16, "Audit it mechanically. A missing file is cheaper to find with a script than with a reviewer.", w=92, wrap=86)
+cs.finish(fig, ax, 'Figure 26.4  The six required files, and the two that are usually missing.')
+```
+
 
 ```{code-cell} ipython3
 citation = textwrap.dedent("""\
@@ -326,7 +418,19 @@ Three shifts seem well underway, and they are consistent with the measurements i
 
 **Scale is real but specific.** Large pretrained models help most where labels are scarcest, which is precisely where most real projects live — and least where a well-understood descriptor already encodes the physics {cite:p}`jiang2021,li2023`. Both halves of that sentence keep being confirmed, and the interesting work is in knowing which regime you are in.
 
-What has not changed, and is unlikely to, is the part this book has spent most of its length on. The chemistry is harder than the machine learning. Data quality decides more than architecture. A model that cannot say when it does not know is not usable. And the person who checks their own result hardest is the one whose results survive.
+What has not changed, and is unlikely to, is the part this book has spent most of its length on.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'What the twenty-six chapters add up to')
+for y, text, colour in [(80, "the chemistry is harder than the machine learning", cs.OCEAN),
+                        (60, "data quality decides more than architecture", cs.SAGE),
+                        (40, "a model that cannot say when it does not know is not usable", cs.CORAL),
+                        (20, "the person who checks their own result hardest is the one whose results survive", cs.PLUM)]:
+    cs.box(ax, 50, y, text, w=82, h=14, colour=colour, wrap=74, fontsize=10.5, bold=True)
+cs.finish(fig, ax, 'Figure 26.5  Four things that were true before any of these methods existed.')
+```
+
 
 ```{admonition} Summary
 :class: tip
