@@ -14,9 +14,44 @@ kernelspec:
 The first chapter with real measured data. Everything from here on is a model of something a laboratory actually measured.
 ```
 
-Up to this point the numbers have come from structures: a descriptor is computed, a fingerprint is derived, a cluster is found. Nothing has been predicted. A quantitative structure–activity or structure–property relationship — QSAR or QSPR — is the step where a measured quantity enters the picture, and a model learns to map structure onto it. The idea is almost a century old and the machinery has changed completely, but the question has not: given what a molecule looks like, what can we say about what it will do?
+Everything so far has gone one way: from a structure to a number. A descriptor is computed, a fingerprint derived, a cluster found. Nothing has been predicted, because nothing measured has entered the room.
 
-This chapter builds one model all the way through on real data: aqueous solubility, measured for 1128 compounds and published by Delaney in 2004 {cite:p}`delaney2004`. We will frame the problem, build a baseline that the model must beat, fit a model, read its residuals properly, work out where the remaining error comes from, and write down a model card that says what the thing is and is not good for. The chapters after this improve each step. None of them replaces this one, because a model you cannot describe in a page is a model you cannot defend.
+Now something does. A **quantitative structure–activity relationship** — QSAR, or QSPR when the target is a physical property — is a model that learns to map structure onto something a laboratory measured. The idea is nearly a century old and the machinery has changed completely, but the question has not: given what a molecule looks like, what can we say about what it will do?
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'One model, built in six steps')
+steps = [("frame the question", "what was measured, and how close is close enough?", cs.OCEAN),
+         ("build a baseline", "what does the obvious guess score?", cs.OCEAN),
+         ("fit the model", "the shortest step in the chapter", cs.SAGE),
+         ("read the residuals", "for shape, not size", cs.PLUM),
+         ("find where the error lives", "data, features or model?", cs.PLUM),
+         ("write the model card", "what it is, and when not to trust it", cs.CORAL)]
+for k, (name, says, colour) in enumerate(steps):
+    y = 84 - 15 * k
+    cs.box(ax, 22, y, f"{k + 1}  {name}", w=34, h=11.5, colour=colour, bold=True, fontsize=10, wrap=32)
+    ax.text(42, y, says, va="center", fontsize=9.5, color=colour)
+cs.finish(fig, ax, 'Figure 13.1  Fitting is one line. The other five steps are the chapter.')
+```
+
+The data are real: aqueous solubility measured for 1128 compounds and published by Delaney in 2004 {cite:p}`delaney2004`. Every later chapter improves one of these steps. None of them replaces this one, because a model you cannot describe in a page is a model you cannot defend.
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -48,7 +83,13 @@ def find_data(name):
 
 ## Framing a property as a learning problem
 
-Before any model, three questions: what exactly is the measured quantity, what will the model see, and what will count as success. Solubility makes all three concrete. The measurement is the base-10 logarithm of the solubility in mol/L at 25 °C — a log scale, because solubilities span eleven orders of magnitude in this set alone. The model will see only a structure. Success means predicting within the uncertainty that matters for a decision, which for solubility is usually better than one log unit.
+Before any model, answer three questions.
+
+**What exactly was measured?** Here, the base-10 logarithm of the solubility in mol/L at 25 °C. The logarithm matters: solubilities in this set span eleven orders of magnitude, from −11.6 to +1.6, and a model fitted to the raw numbers would care only about the most soluble compounds.
+
+**What will the model see?** Only a structure. Not the solid form, not the temperature, not the buffer.
+
+**What counts as success?** Something a decision depends on. For solubility, predictions good to about one log unit are usually enough to sort a compound into "fine", "needs formulation" or "hopeless". A model with an error of three log units cannot do even that.
 
 ```{code-cell} ipython3
 # Measured solubilities from Delaney (2004), via the DeepChem copy; see data/README.md.
@@ -72,7 +113,25 @@ print(f"{len(repeats)} records share an InChIKey with another "
 print(spread.sort_values("range", ascending=False).head(5).round(2).to_string())
 ```
 
-Eleven compounds in this set were measured twice, and the repeats mostly agree to within a couple of tenths of a log unit — except one, which differs by 1.03. That is the first honest number in this chapter, and it is not about any model: whatever the disagreement between repeat measurements is for your data, no model can be expected to predict better than it. Eleven repeats is too few to estimate the noise floor properly, which is itself worth knowing, because it means the floor here has to be taken from the literature on solubility measurement rather than from the file. Chapter 4's rule applies either way — merge the repeats, keep the median, and remember the spread.
+Eleven compounds were measured twice. Most repeats agree to within a couple of tenths of a log unit. One pair differs by 1.03.
+
+That number is the first honest one in this chapter, and it has nothing to do with any model.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The noise floor')
+ax.plot([10, 90], [62, 62], color="#b7c0c5", lw=2.5, solid_capstyle="round")
+for x, label, colour in [(34, "measurement 1", cs.OCEAN), (62, "measurement 2", cs.OCEAN)]:
+    ax.scatter([x], [62], s=150, color=colour, edgecolors="white", zorder=4)
+    ax.text(x, 55, label, ha="center", fontsize=9, color=colour)
+ax.annotate("", xy=(34, 72), xytext=(62, 72), arrowprops=dict(arrowstyle="<|-|>", color=cs.CORAL, lw=2))
+ax.text(48, 76, "1.03 log units, same compound", ha="center", fontsize=10, color=cs.CORAL, fontweight="bold")
+cs.tip(ax, 50, 36, "No model can be expected to predict more precisely than the experiment repeats itself.", w=88)
+cs._used(ax, 30, 84)
+cs.finish(fig, ax, 'Figure 13.2  How far two measurements of one compound disagree sets the target you are aiming at.')
+```
+
+Eleven repeats are far too few to pin the noise floor down properly, and knowing that is itself useful: it means the floor has to come from the literature on solubility measurement rather than from this file. Either way, Chapter 4's rule applies. Merge the repeats, keep the median, and remember the spread.
 
 ```{code-cell} ipython3
 merged = (data.groupby("inchikey")
@@ -112,7 +171,11 @@ print(X.shape, "descriptors; missing values:", int(X.isna().sum().sum()))
 X.describe().loc[["mean", "std", "min", "max"]].round(2)
 ```
 
-Nine descriptors, chosen because each one has a physical reason to matter for dissolution: how greasy the molecule is, how big, how polar, how flexible, how aromatic. That reasoning is the part of QSAR that cannot be automated, and it is worth more than the model choice.
+Nine descriptors, and each one was chosen because there is a physical reason it should matter when a solid dissolves in water.
+
+How greasy is it? A molecule that prefers oil to water dissolves badly, so `MolLogP` should carry a large negative weight. How big is it? A bigger molecule has to push more water aside. How polar, how flexible, how aromatic? Polar groups hydrogen-bond to water and help; flat aromatic systems stack in the crystal and hinder.
+
+That reasoning is the part of QSAR that cannot be automated, and it is worth more than the choice of algorithm.
 
 ```{code-cell} ipython3
 X_train, X_test, y_train, y_test, idx_train, idx_test = train_test_split(
@@ -129,7 +192,9 @@ Splitting at random assumes the compounds you will meet later resemble the ones 
 
 ## A baseline you must beat
 
-A model's score means nothing on its own. It means something compared with the simplest thing that could have been done instead. Two baselines are worth computing every time: predicting the mean, and predicting from the single most obvious descriptor.
+A model's score means nothing on its own. An RMSE of 1.0 is excellent for one problem and useless for another.
+
+A score means something only next to the simplest thing you could have done instead. Two baselines are worth computing every time: predict the average for everything, and predict from the one descriptor a chemist would have guessed.
 
 ```{code-cell} ipython3
 def report(name, y_true, y_pred):
@@ -147,7 +212,21 @@ print(f"logS = {logp_only.coef_[0]:.2f} x logP {logp_only.intercept_:+.2f}")
 pd.DataFrame(rows).set_index("model").round(3)
 ```
 
-One descriptor and a straight line already explain most of the variance, because solubility is, to a first approximation, lipophilicity with the sign flipped. Any model that does not clearly beat this line is not earning its complexity. This is also why published QSAR papers that report only R² against the mean are hard to read: the comparison that matters is against the obvious alternative.
+Look at what one line achieved. `logS = −0.94 × logP − 0.76` reaches an R² of 0.68, against 0.00 for predicting the mean. One descriptor and a straight line explain two-thirds of the variance, because to a first approximation solubility is lipophilicity with the sign flipped.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.9, 'What the model has to beat')
+for x, name, rmse, colour in [(20, "predict the mean", "RMSE 2.18", "#7b8a94"), (50, "logP alone", "RMSE 1.23", cs.OCEAN), (80, "your model", "?", cs.CORAL)]:
+    cs.box(ax, x, 70, name, w=24, h=13, colour=colour, bold=True, fontsize=10)
+    ax.text(x, 58, rmse, ha="center", fontsize=11, color=colour, fontweight="bold")
+for x in (34, 64):
+    cs.arrow(ax, (x, 70), (x + 4, 70), width=1.6)
+cs.tip(ax, 50, 34, "A model that does not clearly beat the second box has not earned its complexity.", w=84)
+cs.finish(fig, ax, 'Figure 13.3  Two baselines, computed before the model, and reported beside it.')
+```
+
+This is also why a QSAR paper that reports only R² against the mean is hard to read. Against that baseline almost anything looks good. The comparison that matters is against the obvious alternative.
 
 ## Fitting, predicting and reading the residuals
 
@@ -166,7 +245,13 @@ rows.append(report("Delaney's published ESOL", y_test,
 pd.DataFrame(rows).set_index("model").round(3)
 ```
 
-Four numbers, and the comparison tells the story. Nine descriptors beat one. Cross-validation on the training set agrees with the held-out test set, which means the split was not lucky. And Delaney's own published model, fitted on a larger training set with a carefully chosen aromatic-proportion term, scores 0.96 against our 1.00 — a useful reminder that the first competent model gets most of the way and the rest is hard. Read that comparison with care, though: Delaney's model was fitted on 2874 solubilities that may well include the compounds in our test set, so its number is not a held-out score at all. Comparing your model against a published prediction column is only fair when you know what that model was trained on.
+Four numbers, and the comparison tells the story.
+
+Nine descriptors beat one: RMSE falls from 1.23 to 1.00. Cross-validation on the training set gives 0.98, which agrees with the held-out 1.00, so the split was not a lucky one.
+
+Delaney's own published model scores 0.96 against our 1.00. The first competent model gets most of the way, and the rest is hard.
+
+But read that last comparison carefully. Delaney's model was fitted on 2874 solubilities, which may well include the very compounds in our test set. Its number is not a held-out score at all, and comparing your model with a published prediction column is only fair when you know what that model was trained on.
 
 ```{code-cell} ipython3
 coefficients = pd.Series(model[-1].coef_, index=X.columns).sort_values()
@@ -195,7 +280,11 @@ within_one = np.mean(np.abs(pred_test - y_test) < 1)
 print(f"{within_one:.0%} of test compounds predicted within 1 log unit")
 ```
 
-The coefficients are in units of standard deviations, so they are comparable: logP dominates, and it is negative, which is the chemistry we expected. The parity plot is the single most informative picture in QSAR, and the number under it — the fraction of predictions inside the tolerance the decision actually needs — is more useful than R² for anyone who has to act on the model.
+Because the descriptors were standardised first, the coefficients are in the same units and can be compared directly. logP dominates and its coefficient is negative, which is exactly the chemistry we expected: greasier means less soluble.
+
+The right-hand panel is a **parity plot**, the single most informative picture in QSAR. Measured on one axis, predicted on the other; a perfect model puts every point on the diagonal. The dashed lines mark one log unit either side, and 71 % of the test compounds fall between them.
+
+That percentage is more useful than R² to anyone who has to act on the model, because it answers their actual question: if I trust this prediction, how often will I be out by more than I can afford?
 
 ```{code-cell} ipython3
 residual = pred_test - y_test
@@ -215,11 +304,50 @@ print(f"residual mean {residual.mean():+.3f}, sd {residual.std():.3f}, "
       f"skew {pd.Series(residual).skew():.2f}")
 ```
 
-Residuals are read for *shape*, not size. A horizontal band of constant width means the model's error does not depend on what it predicted. A funnel means it does. A tilt means the model systematically over-predicts at one end and under-predicts at the other, which here would show up as regression towards the mean — the classic signature of a model that is too simple for its data.
+Residuals are read for *shape*, not size.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three residual plots, three different diagnoses')
+import numpy as np
+rngx = np.random.default_rng(13)
+xs = np.linspace(12, 88, 60)
+panels = [(0, "a flat band", "the error does not depend on the prediction: good", cs.SAGE, rngx.normal(0, 7, 60)),
+          (0, "a funnel", "the error grows with the prediction: the scale is wrong", cs.CORAL, rngx.normal(0, 1, 60) * (xs - 8) * .42),
+          (0, "a tilt", "over-predicts low, under-predicts high: the model is too simple", cs.CORAL, (50 - xs) * .55 + rngx.normal(0, 3, 60))]
+for k, (_, name, says, colour, resid) in enumerate(panels):
+    y0 = 82 - 30 * k
+    ax.plot([10, 90], [y0, y0], color="#b7c0c5", lw=1.2)
+    ax.scatter(xs, y0 + resid * .32, s=10, color=colour, alpha=.8, zorder=3)
+    ax.text(5, y0, name, ha="left", va="center", fontsize=10, color=colour, fontweight="bold", rotation=90)
+    cs.detail(ax, 50, y0 - 11, says, colour=colour, wrap=60, fontsize=9)
+cs._used(ax, 16, 92)
+cs.finish(fig, ax, 'Figure 13.4  Residuals against prediction. The pattern names the problem.')
+```
+
+A horizontal band of even width means the model's error does not depend on what it predicted, which is what you want. A funnel means it does. A tilt means the model over-predicts at one end and under-predicts at the other: the classic signature of a model too simple for its data.
+
+Here the mean residual is −0.05, the spread 1.00, and the skew 0.22. Close to a flat band, with a slight lean.
 
 ## Where the error comes from
 
-When a model is wrong, the error has three possible homes: the data, the features, or the model. Separating them is what turns a disappointing R² into a plan.
+When a model is wrong, the error lives in one of three places, and each has a different cure.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three homes for the error, three different fixes')
+for k, (name, symptom, fix, colour, picture) in enumerate([("the data", "the measurements disagree with each other", "better experiments, or accept the floor", cs.CORAL, "flask"),
+                                                           ("the features", "the model cannot see what matters", "a descriptor for the missing physics", cs.PLUM, "magnifier"),
+                                                           ("the model", "the relationship is not the shape you assumed", "a different algorithm", cs.OCEAN, "gear")]):
+    y = 80 - 27 * k
+    cs.icon(ax, 10, y, picture, size=7, colour=colour)
+    cs.box(ax, 32, y, name, w=20, h=14, colour=colour, bold=True, fontsize=11)
+    ax.text(44, y + 3, symptom, va="center", fontsize=9.5, color=cs.INK)
+    ax.text(44, y - 3.5, f"fix: {fix}", va="center", fontsize=9.5, color=colour)
+cs.finish(fig, ax, 'Figure 13.5  Diagnose before you treat. Each cause has its own cheap experiment.')
+```
+
+Separating them is what turns a disappointing R² into a plan. Three cheap experiments below, one per suspect.
 
 ```{code-cell} ipython3
 worst = pd.DataFrame({"name": merged.loc[idx_test, "name"].values,
@@ -275,11 +403,35 @@ diagnosis.append({"question": "nonlinear model, same features",
 print(pd.DataFrame(diagnosis).to_string(index=False))
 ```
 
-Three experiments, each aimed at one suspect, each cheap, and here they give a clear verdict. More data of the same kind helps a little and is flattening out. Two extra descriptors change the cross-validated error by less than one hundredth of a log unit. A random forest on exactly the same nine descriptors drops it from 0.98 to 0.71, which is a large improvement — solubility is simply not a linear function of these descriptors, and the straight line has been leaving signal on the table. That is the honest answer for this dataset, and it is not the answer you get every time: run the three experiments rather than assuming, because on another dataset the same three lines will tell you to go back to the laboratory or to the featuriser instead. Chapter 15 takes the nonlinear result seriously and does it properly.
+Three experiments, each aimed at one suspect, and here the verdict is clear.
+
+**More data?** Quadrupling the training set from 223 to 893 compounds improved the error from 1.07 to 0.98. Real, but flattening out: another thousand compounds of the same kind would buy very little.
+
+**More features?** Two extra descriptors changed the cross-validated error by less than one hundredth of a log unit.
+
+**A different model?** A random forest on exactly the same nine descriptors dropped the error from 0.98 to 0.71. That is a large improvement, and it says something definite: solubility is not a linear function of these descriptors, and the straight line has been leaving signal on the table.
+
+That is the answer for this dataset, not for every dataset. Run the three experiments rather than assuming, because on other data the same three lines will send you back to the laboratory or to the featuriser instead. Chapter 15 takes the nonlinear result seriously.
 
 ## Writing down a model card
 
-A model that lives in a notebook is a result. A model that other people use is a product, and it needs a label. A model card is half a page that says what the model predicts, on what data it was trained, how well it does, and — the part everyone omits — where it should not be used. The practice comes from machine learning more broadly, where such cards accompany released models, and it transfers to QSAR almost unchanged.
+A model that lives in a notebook is a result. A model other people use is a product, and a product needs a label.
+
+A **model card** is half a page that says what the model predicts, what it was trained on, how well it does, and — the part everyone omits — where it should not be used. The practice comes from machine learning more broadly, and it transfers to QSAR almost unchanged.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What belongs on a model card')
+left = [("what it predicts", cs.OCEAN), ("what it was trained on", cs.OCEAN), ("how it was split", cs.OCEAN)]
+right = [("how well it does, against a baseline", cs.SAGE), ("the ranges it has actually seen", cs.PLUM), ("where it should not be used", cs.CORAL)]
+for k, (text, colour) in enumerate(left):
+    cs.box(ax, 26, 80 - 22 * k, text, w=36, h=15, colour=colour, wrap=34, fontsize=10)
+for k, (text, colour) in enumerate(right):
+    cs.box(ax, 72, 80 - 22 * k, text, w=36, h=15, colour=colour, wrap=34, fontsize=10)
+cs.icon(ax, 92, 36, "warning", size=6, colour=cs.CORAL)
+cs.finish(fig, ax, 'Figure 13.6  The last box is the one that makes a model trustworthy.')
+```
+
 
 ```{code-cell} ipython3
 card = {
