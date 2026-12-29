@@ -14,7 +14,43 @@ kernelspec:
 A complete screening run, end to end, on a library we build ourselves so that we know the right answer.
 ```
 
-Virtual screening is the first piece of cheminformatics most chemists meet, usually in the form of a ranked list someone hands them. The list is the easy part. Producing one that is worth acting on means choosing a cascade of filters whose costs and error rates you understand, measuring enrichment in a way that cannot be gamed by the choice of decoys, and finishing with a triage step that applies judgement no model has.
+Virtual screening is the first piece of cheminformatics most chemists meet, usually in the form of a ranked list that somebody hands them. The list is the easy part.
+
+Producing one worth acting on means three things: a cascade of filters whose costs and error rates you understand, an enrichment measurement that cannot be gamed by the choice of decoys, and a triage step that applies judgement no model has.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'A screening campaign, end to end')
+cs.box(ax, 50, 84, "a library of 1,290 enumerated compounds", w=70, h=10, colour=cs.PLUM, wrap=58, fontsize=10, bold=True)
+for y, name, body, colour, ic in [(68, "cheap filters first", "properties, structural alerts, synthesisability", cs.OCEAN, "funnel"),
+                                  (48, "rank what survives", "similarity to known actives, and a trained model", cs.SAGE, "chart"),
+                                  (28, "triage by hand", "thirty compounds a chemist agrees to test", cs.CORAL, "person")]:
+    cs.box(ax, 40, y, name, w=42, h=12, colour=colour, wrap=38, fontsize=10, bold=True)
+    cs.icon(ax, 76, y, ic, size=7, colour=colour)
+    cs.detail(ax, 88, y, body, colour=colour, wrap=22, fontsize=8.5)
+cs.arrow(ax, (40, 78.5), (40, 74.5), colour="#9aa7ad")
+cs.arrow(ax, (40, 62), (40, 54.5), colour="#9aa7ad")
+cs.arrow(ax, (40, 42), (40, 34.5), colour="#9aa7ad")
+cs.tip(ax, 50, 12, "Every stage trades library removed against actives lost. Measure both, at every stage.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 21.1  The cascade, from a whole library to a tray of compounds.')
+```
 
 Everything in this chapter runs on a synthetic library with a known answer. That is deliberate: in a real campaign you cannot measure how many actives your filters threw away, and here you can.
 
@@ -134,7 +170,24 @@ print(f"compounds to rank: {len(unknown)}")
 
 ## A cascade: cheap filters first
 
-A screening cascade runs the cheapest, most reliable filters first and the expensive ones on what survives. The measure that matters at each stage is not how much it removes, but the ratio of the two: how much of the library it discards against how many actives it loses.
+A screening cascade runs the cheapest, most reliable filters first, and the expensive ones only on what survives.
+
+The number that matters at each stage is not how much it removes. It is the ratio of two things: how much of the library it discards, against how many actives it throws away with them.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Judging a filter by two numbers, not one')
+cs.box(ax, 50, 80, "a filter that removes half the library is good news only if it keeps the actives", w=84, h=13, colour=cs.PLUM, wrap=70, fontsize=10, bold=True)
+cs.box(ax, 26, 62, "property window", w=42, h=12, colour=cs.SAGE, wrap=38, fontsize=10, bold=True)
+cs.box(ax, 74, 62, "structural alerts", w=42, h=12, colour=cs.CORAL, wrap=38, fontsize=10, bold=True)
+cs.detail(ax, 26, 46, "removes 6% of the library and 0% of the actives: free", colour=cs.SAGE, wrap=40, fontsize=9.5)
+cs.detail(ax, 74, 46, "removes 39% of the library and 24% of the actives: expensive", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.chip(ax, 26, 30, "automate it", colour=cs.SAGE)
+cs.chip(ax, 74, 30, "let a chemist review it", colour=cs.CORAL)
+cs.tip(ax, 50, 12, "An alert filter rejects real compounds. That is a judgement, not a calculation.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 21.2  Two retention columns tell very different stories.')
+```
+
 
 ```{code-cell} ipython3
 alert_params = FilterCatalog.FilterCatalogParams()
@@ -180,7 +233,7 @@ known_fps = [library.fp[i] for i in known_actives]
 survivors["similarity"] = [max(DataStructs.BulkTanimotoSimilarity(fp, known_fps))
                            for fp in survivors.fp]
 
-# 2. A classifier trained on the 150 measured compounds.
+# 2. A classifier trained on the 300 measured compounds.
 def features(frame):
     return pd.DataFrame({
         "MolWt": [Descriptors.MolWt(m) for m in frame.mol],
@@ -223,7 +276,28 @@ print(pd.DataFrame(rows).set_index("ranking").round(2).to_string())
 print(f"\nbase hit rate in the surviving pool: {survivors.active.mean():.1%}")
 ```
 
-Enrichment factors are the currency of virtual screening: EF at 1% of 10 means the top 1% of the ranked list contains ten times the hit rate of the pool. Note which method wins at which depth — similarity searching is usually sharp at the very top, where it finds analogues of what you already know, while a trained model does better across a broader slice because it has learned something more general than "looks like these five".
+Enrichment factors are the currency of virtual screening. An EF of 10 at 2% means the top 2% of the ranked list contains ten times the hit rate of the pool.
+
+Notice which method wins at which depth.
+
+- At 2%, similarity searching scores 13.7 and the model only 4.6. Similarity is sharp at the very top, where it finds analogues of the five compounds you already know.
+- At 10%, the model has caught up and passed it, 6.41 against 5.95, because it has learned something more general than "looks like these five".
+- The consensus beats both everywhere: 18.3 at 2%, and a ROC AUC of 0.929.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Why two rankings beat either one')
+cs.box(ax, 26, 84, "similarity to known actives", w=42, h=13, colour=cs.OCEAN, wrap=38, fontsize=10, bold=True)
+cs.box(ax, 74, 84, "a model trained on the measured set", w=42, h=13, colour=cs.SAGE, wrap=38, fontsize=10, bold=True)
+cs.detail(ax, 26, 66, "excellent at the very top; finds relatives of what you know", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 74, 66, "steadier deeper down; generalises past the known series", colour=cs.SAGE, wrap=40, fontsize=9.5)
+cs.arrow(ax, (32, 56), (44, 46), colour="#9aa7ad")
+cs.arrow(ax, (68, 56), (56, 46), colour="#9aa7ad")
+cs.box(ax, 50, 38, "average the two percentile ranks: EF 18.3 at the top 2%", w=64, h=13, colour=cs.CORAL, wrap=58, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "Consensus works because the two rankings fail on different compounds.", w=90, wrap=82)
+cs.finish(fig, ax, 'Figure 21.3  Similarity is sharp at the top; the model is steadier deeper down.')
+```
+
 
 ## Decoy bias, and how to avoid fooling yourself
 
@@ -250,7 +324,25 @@ for label, decoys in [("random decoys", random_decoys), ("property-matched decoy
           f"EF@5% {enrichment(logp_only, subset.active, 0.05):.1f}")
 ```
 
-A "model" that knows nothing but lipophilicity scores well against randomly chosen decoys and much less well against decoys matched for size and lipophilicity. The difference is not a property of the method — it is a property of the benchmark. Published enrichment factors are comparable only when the decoy sets are built the same way, which is why property-matched decoy sets exist and why a screening result quoted without its decoy design is uninterpretable.
+A "model" that knows nothing but lipophilicity scores a ROC AUC of 0.700 against randomly chosen decoys, and only 0.571 against decoys matched for size and lipophilicity.
+
+The difference is not a property of the method. It is a property of the benchmark.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'The decoys decide how good your screen looks')
+cs.box(ax, 27, 86, "random decoys", w=42, h=11, colour=cs.CORAL, fontsize=10.5, bold=True)
+cs.box(ax, 75, 86, "property-matched decoys", w=42, h=11, colour=cs.OCEAN, wrap=38, fontsize=10.5, bold=True)
+cs.molecule(ax, 14, 60, "CCO", w=16, h=18, label="small and polar")
+cs.molecule(ax, 40, 60, "CC(=O)Nc1ccc(F)cc1", w=24, h=20, label="an active")
+cs.molecule(ax, 64, 60, "CC(=O)Nc1ccc(F)cc1", w=24, h=20, label="an active")
+cs.molecule(ax, 90, 60, "CCC(=O)Nc1ccc(C)cc1", w=24, h=20, label="same size, same logP")
+cs.detail(ax, 27, 36, "logP alone scores 0.70: it is separating big from small", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 36, "logP alone scores 0.57: nearly nothing left", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.tip(ax, 50, 14, "An enrichment factor quoted without its decoy design cannot be compared with anyone else's.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 21.4  Easy decoys make any method look like a discovery.')
+```
+
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -278,7 +370,26 @@ for label, chosen in [("top 30 by score", greedy), ("30 diverse from the top 120
           f"median SA {chosen.SA.median():.2f}")
 ```
 
-This is the decision a project actually makes, and here the price of diversity is brutal: 13 hits from the greedy pick against 2 from the diverse one, in exchange for 28 scaffolds instead of 21. MaxMin deliberately selects the most unusual compounds in the shortlist, and in a library where activity is concentrated in one region of chemical space those are exactly the compounds least likely to be active.
+This is the decision a project actually makes, and here the price of diversity is brutal.
+
+The greedy pick — the top 30 by score — returns **13 hits across 21 scaffolds**. The diverse pick returns **2 hits across 28 scaffolds**.
+
+MaxMin deliberately chooses the most unusual compounds in the shortlist, and in a library where activity is concentrated in one region of chemical space, those are exactly the compounds least likely to be active.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What the diversity budget buys and what it costs')
+cs.box(ax, 50, 80, "thirty compounds to test, chosen from a shortlist of 120", w=80, h=12, colour=cs.PLUM, wrap=66, fontsize=10, bold=True)
+for x, name, hits, scaf, colour in [(20, "top 30 by score", "13 hits", "21 scaffolds, 10 with hits", cs.SAGE),
+                                    (50, "30 diverse picks", "2 hits", "28 scaffolds, 2 with hits", cs.CORAL),
+                                    (80, "20 greedy + 10 diverse", "14 hits", "the same 10 hit scaffolds", cs.OCEAN)]:
+    cs.box(ax, x, 64, name, w=27, h=13, colour=colour, wrap=24, fontsize=9.5, bold=True)
+    cs.chip(ax, x, 48, hits, colour=colour)
+    cs.detail(ax, x, 36, scaf, colour=colour, wrap=24, fontsize=9)
+cs.tip(ax, 50, 14, "Diversity buys information for the next round. With one round left, take the hits.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 21.5  Hits now against scaffolds for later, measured rather than assumed.')
+```
+
 
 So the trade-off is real but it must be measured rather than assumed. Diversity buys information for the *next* round — a hit from an unexplored scaffold is worth more than the fourth analogue of a known one — but on this library it costs eleven hits to buy seven scaffolds, and a project with one round of testing left should take the greedy pick. A reasonable compromise, and what most campaigns actually do, is to split the budget: twenty compounds from the top of the ranking and ten diverse ones from further down.
 
