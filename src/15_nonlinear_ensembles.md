@@ -14,9 +14,40 @@ kernelspec:
 The same solubility data and the same split, now with models that can bend.
 ```
 
-Chapter 13 ended with an uncomfortable result: a random forest on exactly the same nine descriptors cut the cross-validated error by a quarter. Chapter 14 then showed that no amount of care with linear algebra closes that gap. The reason is chemical rather than statistical. Solubility depends on terms that multiply rather than add — a large molecule that is also greasy is far worse than either property suggests on its own — and a straight line cannot represent a product.
+Chapter 13 ended with an uncomfortable result: a random forest on exactly the same nine descriptors cut the cross-validated error by a quarter. Chapter 14 then showed that no amount of care with linear algebra closes that gap.
 
-This chapter fits models that can: random forests, gradient boosting and kernel methods. It also deals with the thing that makes them dangerous. A flexible model has knobs, and knobs can be turned until the validation score looks good, at which point the validation score has become a training score in disguise. The second half of the chapter is about doing that search honestly, knowing when more data would help more than more tuning, and putting error bars on a comparison so that two models can actually be told apart.
+The reason is chemical, not statistical. A linear model adds its terms up. It can say "greasier is less soluble" and "bigger is less soluble", but it cannot say "a molecule that is both at once is worse than either effect suggests". That is a *product*, and a sum of terms cannot represent one.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What a straight line cannot say')
+cs.box(ax, 24, 84, "a linear model adds:\neffect of size  +  effect of greasiness", w=42, h=16, colour=cs.OCEAN, wrap=42, fontsize=9.5, bold=True)
+cs.box(ax, 74, 84, "chemistry multiplies:\nbig AND greasy is far worse than either alone", w=42, h=16, colour=cs.CORAL, wrap=42, fontsize=9.5, bold=True)
+cs.molecule(ax, 16, 48, "CCO", w=16, h=18, label="small, polar: dissolves")
+cs.molecule(ax, 46, 48, "CCCCCCCCCCCC", w=22, h=18, label="big, greasy: badly")
+cs.molecule(ax, 82, 48, "CC(C)CCCCCCCCCCCCCCCCc1ccc(cc1)c1ccccc1", w=30, h=20, label="big and greasy: hopeless")
+cs.tip(ax, 50, 18, "A tree can split on one descriptor and then on another, which is how it represents a product.", w=90)
+cs.finish(fig, ax, 'Figure 15.1  Interactions are why a flexible model wins here.')
+```
+
+This chapter fits models that can bend: random forests, gradient boosting and kernel methods. It also deals with what makes them dangerous. A flexible model has knobs, and knobs can be turned until the validation score looks good — at which point the validation score has quietly become a training score. The second half of the chapter is about searching honestly, knowing when more data would help more than more tuning, and putting error bars on a comparison so that two models can actually be told apart.
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -73,9 +104,26 @@ print(f"{X.shape[1]} descriptors, train {len(X_train)}, test {len(X_test)}")
 
 ## Trees, forests and boosting
 
-A regression tree splits the data on one descriptor at a time: *is logP above 2.8?* Each split carves the descriptor space into boxes and predicts the mean of each box. One tree is a poor model — it is jagged, and it memorises. The useful thing is what happens when you combine many of them.
+A **regression tree** asks one question at a time. *Is logP above 2.8?* If yes, go right and ask another question; if no, go left. Each question cuts the descriptor space in two, and after a few questions you are in a small box containing a handful of compounds. The tree predicts their average.
 
-A **random forest** grows hundreds of deep trees, each on a bootstrap sample of the compounds and each considering a random subset of descriptors at every split, then averages them. The averaging cancels the individual trees' noise and leaves the structure they agree on. **Gradient boosting** does the opposite: it grows small trees in sequence, each one fitted to the error the previous ones left behind.
+One tree is a poor model. It is jagged, it changes completely if you remove a few compounds, and with enough questions it simply memorises the training set. The useful thing is what happens when you combine many trees, and there are two opposite ways to do it.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.8, 'Two ways to combine trees')
+cs.box(ax, 50, 83, "random forest: many deep trees, grown independently, then averaged", w=76, h=12, colour=cs.OCEAN, wrap=72, fontsize=10, bold=True)
+for k in range(5):
+    cs.icon(ax, 18 + k * 16, 68, "tree", size=8, colour=cs.OCEAN)
+cs.detail(ax, 50, 56, "each sees a different sample and different descriptors; the average cancels their noise", colour=cs.OCEAN, wrap=90, fontsize=9.5)
+cs.box(ax, 50, 42, "gradient boosting: many small trees, each fixing what the last ones got wrong", w=76, h=12, colour=cs.CORAL, wrap=72, fontsize=10, bold=True)
+for k in range(5):
+    cs.icon(ax, 18 + k * 16, 24, "tree", size=5.5 - k * 0.5, colour=cs.CORAL)
+    if k < 4:
+        cs.arrow(ax, (24 + k * 16, 24), (29 + k * 16, 24), colour=cs.CORAL, width=1.5)
+cs.detail(ax, 50, 12, "the sequence matters: each tree is fitted to the error the others left behind", colour=cs.CORAL, wrap=90, fontsize=9.5)
+cs.finish(fig, ax, 'Figure 15.2  Forests average away noise; boosting chases what is left.')
+```
+
 
 ```{code-cell} ipython3
 models = {
@@ -103,13 +151,15 @@ comparison = pd.DataFrame(rows).set_index("model").round(3)
 print(comparison.to_string())
 ```
 
-Three things in that table deserve more attention than the ranking.
+Three columns in that table deserve more attention than the ranking does.
 
-The gap between the train and CV columns is the model's appetite for memorising. A random forest fits its training data almost perfectly — that is normal and not, by itself, a problem, because the out-of-fold score is what counts. But a model whose train error is near zero and whose CV error is poor is telling you it has learned the compounds rather than the chemistry.
+**The train-to-CV gap** measures appetite for memorising. Gradient boosting fits its training data to 0.142 and its held-out folds to 0.651; the random forest, 0.252 against 0.673. Those gaps are normal for an ensemble and not in themselves a problem, because only the out-of-fold number counts. But a model with near-zero training error and poor CV error is telling you it learned the compounds rather than the chemistry.
 
-The CV standard deviation is as important as the mean. Boosting, the random forest, ridge and the SVR are separated by 0.04 log units while each varies by 0.04 to 0.08 between folds, so that ranking is not stable, and reporting "model A beat model B" without that number is reporting noise. Kernel ridge is the exception: at 1.09 it is clearly worse than everything else, which says nothing against the method and everything about the `gamma` I guessed for it. Kernel methods are unusable without tuning, and the next section is about doing that honestly.
+**The CV standard deviation** matters as much as the mean. Boosting, the forest, ridge and the SVR lie within 0.06 log units of each other, while each varies by 0.04 to 0.09 between folds. That ranking is not stable, and reporting "model A beat model B" without the spread is reporting noise.
 
-And the seconds column is a real engineering constraint, not a footnote. A model that takes ten times as long to fit is ten times as expensive to validate properly, and validation is where the time actually goes.
+Kernel ridge is the exception at 1.088, clearly worse than everything else. That says nothing against the method and everything about the `gamma` value guessed for it. Kernel methods are unusable without tuning.
+
+**The seconds column** is an engineering constraint, not a footnote. The random forest took 60 seconds where boosting took 4. Multiply by every fold of every search, and the slow model is the one you will end up validating less carefully.
 
 ```{admonition} ⚠️ The test column is for reading last
 :class: warning
@@ -118,7 +168,9 @@ It is printed here because this chapter is about comparing methods, and the comp
 
 ## Hyperparameter search without fooling yourself
 
-Every model above has settings that were guessed. Searching them properly means fitting many models, each evaluated by cross-validation, and never letting the test set near the search.
+Every model above had settings that were guessed, and kernel ridge showed what a bad guess costs. Searching properly means fitting many models, each scored by cross-validation, and keeping the test set out of it entirely.
+
+A **random search** samples settings at random from ranges you specify. That sounds lazier than trying every combination, and it is usually better: most settings do not matter much, and a random search spends its budget sampling many values of the ones that do.
 
 ```{code-cell} ipython3
 search = RandomizedSearchCV(
@@ -151,7 +203,27 @@ print(f"\nspread across the 30 settings: best {tried['CV RMSE'].min():.3f}, "
 print(f"typical fold-to-fold sd for the best setting: {tried['fold sd'].iloc[0]:.3f}")
 ```
 
-Compare those numbers before you celebrate. Thirty settings span 0.622 to 0.789, the median is 0.653, and the fold-to-fold standard deviation of the winner is 0.039. So the gain from tuning — median to best, about 0.03 — is smaller than the noise in the score being optimised. The winner is a real improvement over the worst settings, which differ by far more than the noise, but the choice *among the top few* is a coin toss, and the second-best setting on this table would be just as defensible. Reporting the search — how many settings, over what ranges, chosen by what score — is part of reporting the model, and it is almost always missing from papers.
+Compare the numbers before celebrating.
+
+Thirty settings spanned 0.622 to 0.789. The median was 0.653. The fold-to-fold standard deviation of the winner was 0.039.
+
+So the gain from tuning — median to best, about 0.03 — is *smaller than the noise in the score being optimised*. The winner is genuinely better than the worst settings, which differ by far more than the noise. But the choice among the top few is a coin toss: the second entry in that table scored 0.622 as well, with completely different settings.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Tuning: a real gain, and a gain that is noise')
+ax.plot([12, 88], [62, 62], color="#b7c0c5", lw=2.5, solid_capstyle="round")
+for x, label, colour in [(14, "worst\n0.789", cs.CORAL), (52, "median\n0.653", "#7b8a94"), (84, "best\n0.622", cs.SAGE)]:
+    ax.scatter([x], [62], s=130, color=colour, edgecolors="white", zorder=4)
+    ax.text(x, 52, label, ha="center", va="top", fontsize=9.5, color=colour)
+ax.annotate("", xy=(76, 74), xytext=(88, 74), arrowprops=dict(arrowstyle="<|-|>", color=cs.INK, lw=1.8))
+ax.text(82, 78, "fold-to-fold noise", ha="center", fontsize=9, color=cs.INK)
+cs.tip(ax, 50, 30, "The distance from median to best is about the size of the noise. The distance from worst to median is not.", w=92, wrap=76)
+cs._used(ax, 24, 84)
+cs.finish(fig, ax, 'Figure 15.3  Tuning rescues bad settings. It does not reliably separate good ones.')
+```
+
+Reporting the search — how many settings, over what ranges, scored how — is part of reporting the model, and it is almost always missing from papers.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -160,7 +232,27 @@ Tuning rarely moves a QSAR model as much as the chemistry does. Going from nine 
 
 ## Learning curves: more data, or better features?
 
-A learning curve answers a question that no single score can: would another hundred compounds help, or has the model extracted what the features contain?
+A single score tells you how good the model is. A **learning curve** tells you what to do next, which is more useful.
+
+You fit the same model on increasing fractions of the training data and plot the cross-validated error against the number of compounds. The shape of the right-hand end answers a question money depends on.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'How to read the end of a learning curve')
+import numpy as np
+xs = np.linspace(14, 86, 60)
+for ys, name, verdict, colour, dy in [(70 - 22 * (xs - 14) / 72, "still falling", "more compounds will help: go and measure", cs.SAGE, 0),
+                                      (58 - 14 * (1 - np.exp(-(xs - 14) / 16)), "flattened", "the features are the limit: go back to Module 2", cs.CORAL, 0)]:
+    ax.plot(xs, ys + dy, color=colour, lw=2.5)
+    ax.text(88, ys[-1] + dy, name, va="center", fontsize=10, color=colour, fontweight="bold")
+    cs.detail(ax, 50, 30 + (8 if colour == cs.SAGE else 0), verdict, colour=colour, wrap=60, fontsize=9.5)
+ax.annotate("", xy=(12, 78), xytext=(12, 36), arrowprops=dict(arrowstyle="-", color="#b7c0c5", lw=1.4))
+ax.text(9, 58, "error", rotation=90, va="center", fontsize=9, color="#7b8a94")
+ax.text(50, 20, "training compounds", ha="center", fontsize=9, color="#7b8a94")
+cs._used(ax, 14, 84)
+cs.finish(fig, ax, 'Figure 15.4  The slope at the right-hand end says whether to buy data or build features.')
+```
+
 
 ```{code-cell} ipython3
 fractions = np.linspace(0.15, 1.0, 7)
@@ -190,7 +282,13 @@ table.index.name = "training compounds"
 print(table.round(3).to_string())
 ```
 
-Read the curves from left to right. At 107 compounds the *least* flexible model wins — ridge at 0.855 against 0.896 for the forest and 0.937 for boosting — because there is not yet enough data to support the ensembles' capacity. The lines cross between 300 and 400 compounds, and from there the ensembles pull ahead and stay ahead. That crossing point is a property of this dataset and these features, and Chapter 18 measures it deliberately.
+Read these curves from left to right, because the ordering changes.
+
+At 107 compounds the *least* flexible model wins: ridge at 0.855, against 0.896 for the forest and 0.937 for boosting. With so few compounds there is not enough information to support an ensemble's capacity, and the simple model's rigidity is an advantage.
+
+The lines cross between 300 and 400 compounds. From there the ensembles pull ahead and stay ahead, ending at 0.652 for boosting against 0.707 for ridge.
+
+That crossing point is a property of this dataset and these features, not a law. Chapter 18 measures a similar crossing deliberately, for deep models.
 
 Then read the right-hand end, which is what the curve is usually drawn for. A curve still falling steeply says more compounds would help, and the cheapest improvement is measurement. A curve that has flattened says the features, not the data, are the limit — go back to Module 2 and compute something the model cannot currently see. Here all three are still drifting down over the last two hundred compounds, the ensembles from about 0.70 to 0.65, so more data would help a little; the flattening slope suggests better features would help more.
 
@@ -217,9 +315,17 @@ print(f"\nper-fold advantage of boosting over ridge: mean {difference.mean():.3f
       f"sd {difference.std():.3f}, positive in {int((difference > 0).sum())}/10 folds")
 ```
 
-Compare the two models *within* each fold rather than comparing their averages. Paired differences remove the part of the variation that comes from the fold being easy or hard, which is usually larger than the difference between the models — look at the spread of the fold scores, 0.55 to 0.92 for ridge, against the 0.04 that separates the two models' means.
+Compare two models *within* each fold rather than comparing their averages.
 
-And then read the result honestly. Untuned boosting beats ridge by 0.038 log units on average, with a per-fold standard deviation of 0.074, and it wins in seven folds out of ten. That is a hint, not a finding. The sentence to write is "gradient boosting was slightly better on average, but the difference was within fold-to-fold variation", and then, if the difference matters to you, to tune both models properly and look again — which the next cell does for boosting alone and finds a clearer gap on the test set.
+The reason is in the table. Ridge scores between 0.55 and 0.93 depending on which fold it is being tested on: a spread of 0.37. The gap between ridge and boosting is 0.04. If you compare averages from separate runs, the fold-to-fold variation swamps the thing you are trying to measure.
+
+Pairing removes it. Both models face the same fold, so the part of the difficulty that comes from the fold itself cancels, and what remains is the difference between the models.
+
+Now read the result honestly.
+
+Untuned boosting beats ridge by 0.038 log units on average. The per-fold standard deviation of that difference is 0.074, twice the difference itself. Boosting wins in seven folds out of ten, loses in three.
+
+That is a hint, not a finding. The sentence to write is: *gradient boosting was slightly better on average, but the difference was within fold-to-fold variation.* If the difference matters to your decision, tune both models properly and look again.
 
 ```{code-cell} ipython3
 fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
