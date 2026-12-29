@@ -14,9 +14,44 @@ kernelspec:
 Uses Chapters 6 and 8. The question here is what the numbers mean, not how to compute them.
 ```
 
-Chapter 6 produced two hundred descriptors in a single line and left the obvious question hanging: what are they? They are not two hundred independent facts about a molecule. They fall into a small number of families, each answering a different kind of question — what is this molecule made of, how is it put together, and how will it behave in a solvent — and within each family most of the members are variations on one idea. Knowing which family a descriptor belongs to tells you what it can possibly explain, which is the difference between a model you can defend and a correlation you cannot.
+Chapter 6 produced two hundred descriptors in a single line and left the obvious question hanging: what *are* they?
 
-This chapter takes the families in turn, measures how much they repeat one another, deals with the awkward distributions they have, and then confronts something that Chapter 4 set up: several descriptors change when the standardisation choices change, which means the "properties" of a compound in your table are partly properties of your pipeline.
+They are certainly not two hundred independent facts about a molecule. They fall into a small number of families, and within each family most members are variations on one idea. Each family answers a different kind of question.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'Three families, three questions about one molecule')
+cs.molecule(ax, 14, 56, "CC(=O)Oc1ccccc1C(=O)O", w=24, h=30, label="aspirin")
+for y, head, question, example, colour in [(84, "constitutional", "what is it made of?", "13 heavy atoms, 1 ring, 1 donor", cs.OCEAN),
+                                           (54, "topological", "how is it put together?", "Chi1v 3.62, BertzCT 343", cs.PLUM),
+                                           (24, "physicochemical", "how will it behave in a solvent?", "cLogP 1.31, TPSA 63.6", cs.SAGE)]:
+    cs.arrow(ax, (27, 56), (37, y), colour=colour, curve=(56 - y) / 320)
+    cs.box(ax, 54, y, head, w=24, h=13, colour=colour, bold=True, fontsize=11)
+    ax.text(68, y + 2.5, question, va="center", fontsize=10, color=colour)
+    ax.text(68, y - 3, example, va="center", fontsize=9, color=cs.INK, style="italic")
+cs.finish(fig, ax, 'Figure 9.1  Which family a descriptor belongs to tells you what it can possibly explain.')
+```
+
+Knowing the family is not pedantry. It tells you what a descriptor can possibly explain, which is the difference between a model you can defend and a correlation you cannot.
+
+The chapter takes the families in turn, measures how much they repeat one another, deals with their awkward distributions, and then confronts something Chapter 4 set up: several descriptors change when your standardisation choices change. Some of what your table calls a property of the compound is really a property of your pipeline.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -69,11 +104,18 @@ table = pd.DataFrame({n: {k: f(m) for k, f in families.items()} for n, m in mols
 table.round(2)
 ```
 
-**Constitutional descriptors** count things: atoms, rings, rotatable bonds, donors. They are the easiest to interpret and the coarsest — decane and cyclodecane have the same ten carbons, and only the ring count and the rotatable-bond count distinguish them.
+**Constitutional descriptors** count things: atoms, rings, rotatable bonds, donors. They are the easiest to interpret and the coarsest. Decane and cyclodecane both have ten carbons, and in that table only the ring count and the rotatable-bond count tell them apart.
 
-**Topological descriptors** are computed from the graph's connectivity, usually from the adjacency or distance matrix of Chapter 1. The **chi** (connectivity) indices sum terms over bonded pairs weighted by how many neighbours each atom has, so they grow with size and branching. The **kappa** shape indices compare the molecule's graph with the most linear and most branched graphs of the same size. **Balaban's J** is a distance-based index designed to be nearly independent of size, so it separates shapes rather than weights. **Bertz CT** is a complexity measure built from the distribution of bonds and atom types. These numbers are genuinely informative and genuinely hard to interpret one at a time: nobody has an intuition for a Chi1v of 4.2, and their value is in separating molecules, not in explaining them.
+**Topological descriptors** come from the connectivity graph, usually from the adjacency or distance matrix of Chapter 1. Four of them appear above.
 
-**Physicochemical descriptors** estimate behaviour. `cLogP` predicts octanol–water partitioning by summing atomic contributions fitted to measured values; `TPSA` sums tabulated surface contributions of polar atoms; `MolMR` is molar refractivity, which tracks polarisability and volume. These are the ones a chemist can argue with, because each makes a claim about the physical world.
+- The **chi** connectivity indices add up a term for every bonded pair, weighted by how many neighbours each atom has. They grow with size and with branching.
+- The **kappa** shape indices compare a molecule's graph with the most linear and the most branched graph of the same size, so they say where it sits between those extremes. Decane scores 9.00 and cyclodecane 5.76: a chain is as linear as ten atoms can be.
+- **Balaban's J** is built from distances and designed to be nearly independent of size, so it separates shapes rather than weights.
+- **Bertz CT** measures complexity from the mix of bonds and atom types. Caffeine scores 617 and decane 40, which matches the intuition that one is intricate and the other is a straight line.
+
+These are genuinely informative and genuinely hard to interpret one at a time. Nobody has an intuition for a Chi1v of 4.2. Their value is in separating molecules, not in explaining them.
+
+**Physicochemical descriptors** estimate behaviour. `cLogP` predicts how a molecule would divide between octanol and water, by adding up contributions fitted to measured compounds. `TPSA` adds up tabulated surface contributions from the polar atoms. `MolMR`, molar refractivity, tracks polarisability and volume. These are the ones a chemist can argue with, because each makes a claim about the physical world.
 
 ```{code-cell} ipython3
 comparison = table.loc[["decane", "cyclodecane", "naphthalene", "benzene"]]
@@ -81,7 +123,25 @@ comparison[["heavy atoms", "rings", "rotatable", "Chi1v", "Kappa2", "Balaban J",
             "cLogP", "TPSA"]].round(2)
 ```
 
-Decane and cyclodecane again: identical heavy-atom counts, nearly identical cLogP, and clearly different Kappa2 and Balaban J, because one is a chain and the other a ring. Benzene and naphthalene differ in everything that scales with size. If your model needs to distinguish chain from ring it needs a topological descriptor; if it needs to distinguish oily from polar it needs a physicochemical one. Choosing the family is the first modelling decision, and it is made long before any algorithm is chosen.
+Follow decane and cyclodecane across that row. Same ten heavy atoms. cLogP 4.15 against 3.90, barely different. But Kappa2 is 9.00 against 5.76 and Balaban J is 2.65 against 2.00, because one is an open chain and the other is a ring.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.3, 'Same atoms, different descriptors')
+cs.molecule(ax, 22, 64, "CCCCCCCCCC", w=30, h=24, label="decane")
+cs.molecule(ax, 60, 64, "C1CCCCCCCCC1", w=24, h=26, label="cyclodecane")
+for k, (name, a, b, same) in enumerate([("heavy atoms", "10", "10", True), ("cLogP", "4.15", "3.90", True),
+                                        ("Kappa2", "9.00", "5.76", False), ("Balaban J", "2.65", "2.00", False)]):
+    y = 84 - 15 * k
+    colour = "#7b8a94" if same else cs.CORAL
+    ax.text(76, y, name, fontsize=9.5, color=colour, ha="left", va="center")
+    ax.text(95, y + 2.6, a, fontsize=9.5, color=colour, ha="center", va="center")
+    ax.text(95, y - 2.6, b, fontsize=9.5, color=colour, ha="center", va="center")
+cs.tip(ax, 44, 26, "A model that must tell a chain from a ring needs a topological descriptor; nothing else here does it.", w=82)
+cs.finish(fig, ax, 'Figure 9.2  Constitutional and physicochemical descriptors miss the difference. Topological ones catch it.')
+```
+
+Choosing the family is the first modelling decision, and you make it long before you choose an algorithm.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -90,7 +150,7 @@ cLogP is a *prediction*, not a measurement, and it is a prediction made by a sim
 
 ## How much do the columns repeat each other?
 
-With a larger set the redundancy becomes measurable. The library below is enumerated from building blocks, so it is synthetic by construction and reproducible from the code.
+Eight molecules cannot show you how much the columns overlap. A hundred can. The library below is enumerated from building blocks with the machinery of Chapter 7, so it is synthetic by construction and reproducible from the code.
 
 ```{code-cell} ipython3
 # Synthetic library: amides enumerated from building blocks, written for this example.
@@ -142,7 +202,27 @@ plt.tight_layout()
 plt.show()
 ```
 
-The result is typical of descriptor matrices and worth internalising: a few components account for most of the variance, and a large fraction of all descriptor pairs are correlated above 0.9. Two hundred columns are perhaps ten to twenty independent directions. That has three consequences, taken up later in the book. Linear models become unstable, because the coefficients can be traded between correlated columns (Chapter 14). Feature importances become unreadable, because importance is shared arbitrarily among a redundant group (Chapter 20). And adding more descriptors stops helping long before you run out of descriptors.
+The two panels say the same thing in different ways. On the left, a handful of principal components already account for 90 % of all the variation in 139 columns. On the right, a sizeable share of every possible pair of descriptors correlates above 0.9.
+
+Put plainly: a matrix of two hundred columns holds perhaps ten to twenty independent directions. The rest is repetition.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two hundred columns, a dozen real directions')
+groups = [("size", ["MolWt", "HeavyAtomCount", "MolMR", "Chi1v"], cs.OCEAN),
+          ("polarity", ["TPSA", "NOCount", "HBD", "cLogP"], cs.SAGE),
+          ("complexity", ["BertzCT", "Kappa2", "rings", "fsp3"], cs.PLUM)]
+for k, (name, members, colour) in enumerate(groups):
+    y = 80 - 28 * k
+    for j, member in enumerate(members):
+        cs.chip(ax, 12 + 16 * j, y, member, colour=colour, fontsize=8)
+    cs.bracket(ax, 70, y - 5, y + 5, "", colour=colour)
+    cs.box(ax, 86, y, f"one direction:\n{name}", w=22, h=13, colour=colour, bold=True, fontsize=9.5, wrap=22)
+cs.detail(ax, 36, 92, "columns that nearly repeat one another", colour=cs.INK, wrap=60, fontsize=9.5)
+cs.finish(fig, ax, 'Figure 9.3  Descriptors crowd into groups. Most of the matrix is one fact told many times.')
+```
+
+This has three consequences, each taken up later in the book. Linear models become unstable, because two correlated columns can trade coefficients without changing the fit (Chapter 14). Feature importances become unreadable, because importance is shared arbitrarily within a redundant group (Chapter 20). And adding more descriptors stops helping long before you run out of descriptors to add.
 
 ```{code-cell} ipython3
 corr_df = X.corr().abs()
@@ -156,7 +236,7 @@ print(pairs.iloc[(pairs - 0.02).abs().argsort()[:5]].round(3).to_string())
 
 ## Distributions, skew and what to do about them
 
-Descriptors are not normally distributed, and several are counts that pile up at zero. A model that assumes otherwise — or a scaler applied to a long tail — will behave oddly.
+Many methods quietly assume that a feature is roughly symmetrical around its mean. Descriptors often are not. Some are counts that pile up at zero because most molecules do not contain the group being counted; others have a long tail to the right. A standard scaler applied to a long tail produces a column where almost every value sits just below zero and a handful sit at +6.
 
 ```{code-cell} ipython3
 show = ["MolWt", "MolLogP", "TPSA", "NumRotatableBonds", "BertzCT", "NumAromaticRings"]
@@ -183,11 +263,17 @@ summary = pd.DataFrame({"skew": skew_before, "skew after log1p": logged.skew(),
 summary.round(2)
 ```
 
-Read the table rather than applying a rule. A log transform helps a quantity that is positive and spans orders of magnitude, and does nothing useful for a count that only runs from zero to four, where the skew is a fact about the chemistry rather than a distortion to be fixed. The honest default is: standardise everything (so that no descriptor dominates by its units), transform only what the distribution argues for, and never transform a column without looking at it first.
+Read that table rather than applying a rule to it. For most of these columns the log transform made the skew *worse*, not better, because these are not long-tailed quantities: this library is narrow and its descriptors are nearly symmetrical. TPSA is the only one the transform clearly helps.
+
+A log transform is for a quantity that is positive and spans orders of magnitude. It does nothing useful for a count that runs from zero to four, where the skew is a fact about the chemistry rather than a distortion to fix.
+
+So the honest default is: standardise everything, so that no descriptor dominates merely because of its units; transform only what the distribution argues for; and never transform a column you have not looked at.
 
 ## Descriptors depend on decisions you made earlier
 
-This is the part that catches people. Several descriptors are properties of the *record* rather than of the substance, because they change with the salt form, the charge state and the tautomer — the three things Chapter 4 standardised.
+This is the part that catches people.
+
+Several descriptors describe the *record* rather than the substance. They change with the salt form, the charge state and the tautomer, which are precisely the three things Chapter 4 standardised away.
 
 ```{code-cell} ipython3
 variants = {
@@ -207,7 +293,11 @@ for name, smi in variants.items():
 pd.DataFrame(rows).T.round(2)
 ```
 
-The sodium salt weighs 22 more than the acid and has a cLogP the acid does not. The carboxylate has lost a donor. The two tautomers keep the same donor count but differ in acceptors, in TPSA and in cLogP — exactly the descriptors a hydrogen-bonding or permeability model would lean on. None of these differences is wrong; each is a correct description of a different thing. The error would be to have half your dataset standardised and half not, so that the model learns a pattern that is really a record-keeping artefact.
+Go down the table a row at a time.
+
+The sodium salt weighs 22 more than the acid, because the sodium is in the formula. The carboxylate has lost a hydrogen-bond donor, because the acidic hydrogen is gone. The two tautomers keep the same donor count but differ in acceptors, in TPSA and in cLogP — exactly the descriptors that a hydrogen-bonding or permeability model leans on hardest.
+
+None of these numbers is wrong. Each correctly describes a different thing. The error comes when half your dataset is standardised and half is not: the model then learns a pattern that is really a record-keeping artefact, and it will look like chemistry.
 
 ```{admonition} ⚠️ Standardise first, then featurise, always in that order
 :class: warning
@@ -228,11 +318,15 @@ print("largest spread across spellings:", float(np.ptp(values.values, axis=0).ma
 values.round(3).head(3)
 ```
 
-Five random traversals of the same molecule give the same descriptors — but notice the first line. They are not *bit-identical*: a few values differ in the sixteenth decimal place, because the atoms are summed in a different order and floating-point addition is not associative. That is why the invariance test in Chapter 8 used `np.allclose` rather than `==`, and why any check of this kind needs a tolerance. Within that tolerance, graph descriptors are safe to compute on data from mixed sources — as long as the *chemistry* was standardised first.
+Five random traversals of the same molecule gave the same descriptors. But notice the first line: they are not *bit*-identical.
+
+A few values differ in about the sixteenth decimal place. The reason is arithmetic, not chemistry. Adding the same numbers in a different order gives a very slightly different answer in floating point, because each addition rounds. Traverse the atoms in a different order and the rounding falls differently.
+
+That is why Chapter 8's invariance test used `np.allclose` and not `==`, and why any check of this kind needs a tolerance. Within that tolerance, graph descriptors are safe to compute on data from mixed sources — as long as the *chemistry* was standardised first.
 
 ## Reading a descriptor table like a chemist
 
-The last skill is the least technical. Given a table, say what kind of molecule each row is.
+The last skill in this chapter is the least technical and the most useful. Given a table of numbers and no names, say what kind of molecule each row is. Try it on the four rows below before reading on.
 
 ```{code-cell} ipython3
 mystery = pd.DataFrame({
@@ -244,9 +338,17 @@ mystery = pd.DataFrame({
 mystery
 ```
 
-Row A is small, extremely polar, five donors, one ring and entirely sp³ — a sugar. Row B is heavy, very greasy, four rings and almost no polarity — a steroid or a lipid. Row C is modest in size, slightly polar, no donors at all but two rings and several acceptors — an N-methylated heteroaromatic, which is to say something like caffeine. Row D is the classic oral drug profile: around 200 daltons, cLogP 3, one ring, one donor. They are glucose, cholesterol, caffeine and ibuprofen, which you can confirm against the first table in this chapter.
+**Row A** is small, extremely polar, has five donors, one ring, and every carbon sp³. Lots of OH groups on a saturated ring: a sugar.
 
-That exercise is worth repeating on your own data, because the ability to look at a row and say "that cannot be right" is what catches a broken pipeline before a model is trained on it.
+**Row B** is heavy, very greasy, four rings, almost no polarity, and nearly all sp³. Four fused saturated rings and one OH: a steroid.
+
+**Row C** is modest in size, slightly polar, and has *no* donors at all despite several acceptors. That combination means every nitrogen is substituted. Two rings and a flat skeleton: an N-methylated heteroaromatic, something like caffeine.
+
+**Row D** is the classic oral drug profile: around 200 daltons, cLogP near 3, one ring, one donor.
+
+They are glucose, cholesterol, caffeine and ibuprofen, which you can check against the first table in this chapter.
+
+Repeat that exercise on your own data from time to time. The ability to look at a row and say "that cannot be right" is what catches a broken pipeline before a model gets trained on it.
 
 ```{admonition} Summary
 :class: tip

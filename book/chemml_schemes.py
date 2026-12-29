@@ -197,7 +197,7 @@ def finish(fig, ax, text=None, *, fontsize=8.5, colour="#4a5a63", pad=5.0):
     """
     used = [v for v in getattr(ax, "_used_y", []) if v is not None]
     low = min(used) - pad if used else 0.0
-    high = min(100.0, max(used + [100.0]) + 1.0)
+    high = max(used + [100.0]) + 1.0   # the title lives just above 100
     if text:
         ax.text(50, low - 1.5, text, ha="center", va="bottom", fontsize=fontsize,
                 color=colour, style="italic")

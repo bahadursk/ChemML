@@ -14,9 +14,44 @@ kernelspec:
 Uses Chapters 2, 7 and 9. The chapter is about judgement as much as code.
 ```
 
-A screening library has a million compounds and a budget for a thousand assays. Something has to choose, and for thirty years the first cut has been made by rules: molecular weight below 500, cLogP below 5, not too many donors, no reactive groups, nothing that lights up every assay it touches. These rules are cheap, they are fast, and they are right often enough to have shaped which compounds exist, because vendors stock what passes them.
+A screening library holds a million compounds. The budget runs to a thousand assays. Something has to choose.
 
-They are also routinely misused. A rule derived from oral drugs is applied to compounds that will be injected. A guideline about *likelihood* is used as a *verdict* on individual molecules. A set of substructure alerts assembled from one laboratory's assay history is treated as a law of chemistry. This chapter implements the main filters properly, shows what they do to a library, and then does the thing that is almost never done: audits a filter against labelled data, to see what it costs in missed actives.
+For thirty years the first cut has been made by rules: molecular weight below 500, cLogP below 5, not too many hydrogen-bond donors, no reactive groups, nothing that lights up every assay it touches. The rules are cheap and fast, and they have been right often enough to shape which compounds exist, because vendors stock what passes them.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'The funnel, and the question nobody asks')
+cs.icon(ax, 14, 70, "funnel", size=11, colour=cs.OCEAN)
+for k, (text, colour) in enumerate([("a million compounds", cs.OCEAN), ("property rules", cs.OCEAN),
+                                    ("structural alerts", cs.PLUM), ("a thousand assays", cs.SAGE)]):
+    cs.box(ax, 45, 84 - 17 * k, text, w=30, h=13, colour=colour, bold=k in (0, 3), fontsize=10)
+    if k < 3:
+        cs.arrow(ax, (45, 77.5 - 17 * k), (45, 73.5 - 17 * k), width=1.6)
+cs.icon(ax, 82, 56, "warning", size=7, colour=cs.CORAL)
+ax.text(88, 56, cs._wrap("how many of the actives went out with the rest?", 22), va="center", fontsize=10, color=cs.CORAL)
+cs.finish(fig, ax, 'Figure 10.1  Every stage removes compounds. Only an audit says what it removed.')
+```
+
+The rules are also routinely misused. A rule derived from oral drugs gets applied to compounds that will be injected. A statement about *likelihood* is used as a *verdict* on one molecule. A list of substructure alerts assembled from one laboratory's assay history is treated as a law of chemistry.
+
+This chapter implements the main filters properly, shows what they do to a library, and then does the thing that is almost never done: audits a filter against labelled data, to see what it costs in actives you will never now find.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -37,7 +72,21 @@ rng = np.random.default_rng(1023)
 
 ## The rule of five and its descendants
 
-Lipinski and colleagues looked at compounds that had reached the later stages of clinical development and noticed that poor absorption was more likely when molecular weight exceeded 500, cLogP exceeded 5, hydrogen-bond donors exceeded 5 or acceptors exceeded 10 {cite:p}`lipinski1997`. Every threshold is a multiple of five, hence the name. Veber later added that oral bioavailability in rats correlated with having ten or fewer rotatable bonds and a polar surface area under 140 Å² {cite:p}`veber2002`.
+Lipinski and colleagues looked at compounds that had reached the later stages of clinical development, and noticed that poor absorption was more likely when any of four quantities was too large {cite:p}`lipinski1997`.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'The rule of five')
+for k, (name, limit, colour) in enumerate([("molecular weight", "> 500", cs.OCEAN), ("cLogP", "> 5", cs.PLUM),
+                                           ("H-bond donors", "> 5", cs.SAGE), ("H-bond acceptors", "> 10", cs.CORAL)]):
+    x = 15 + 24 * k
+    cs.box(ax, x, 74, name, w=21, h=13, colour=colour, fontsize=9.5, wrap=18, bold=True)
+    ax.text(x, 62, limit, ha="center", fontsize=12, color=colour, fontweight="bold")
+cs.tip(ax, 50, 36, "Two or more of these, and oral absorption is less likely. One on its own says very little, and none of it applies to a compound that will be injected.", w=88, wrap=70)
+cs.finish(fig, ax, 'Figure 10.2  Four thresholds, every one a multiple of five. Hence the name.')
+```
+
+Veber later added that oral bioavailability in rats went with having ten or fewer rotatable bonds and a polar surface area under 140 Å² {cite:p}`veber2002`.
 
 ```{code-cell} ipython3
 def profile(mol):
@@ -76,9 +125,11 @@ drug_table[numeric] = drug_table[numeric].astype(float)
 drug_table.round(2)
 ```
 
-Everything here passes the rule of five except cholesterol, whose cLogP of 7.4 breaks one rule — and cholesterol is of course absorbed perfectly well from food, by a route the rule knows nothing about. That is the first lesson: a single violation means very little. Lipinski's own formulation was that compounds breaking **two or more** rules are less likely to be orally absorbed, and even that is a statement about populations.
+Everything in that table passes except cholesterol, whose cLogP of 7.4 breaks one rule. And cholesterol is absorbed perfectly well from food, by a route involving bile salts that the rule knows nothing about.
 
-Pass/fail rules also throw away information. A compound with a molecular weight of 501 is treated exactly like one of 900. **QED**, the quantitative estimate of drug-likeness, instead combines eight properties into a single score between 0 and 1 by asking how typical each value is among approved oral drugs {cite:p}`bickerton2012`.
+That is the first lesson. One violation means very little. Lipinski's own formulation was that compounds breaking **two or more** rules are less likely to be orally absorbed, and even that describes a population, not a molecule.
+
+The second lesson is about the shape of the rule. Pass or fail throws information away: a compound of molecular weight 501 is treated exactly like one of 900, and a compound of 499 is waved through. **QED**, the quantitative estimate of drug-likeness, scores instead of judging. It combines eight properties into one number between 0 and 1, by asking how typical each value is among approved oral drugs {cite:p}`bickerton2012`.
 
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(7.4, 4.0))
@@ -94,7 +145,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-QED ranks rather than judges, and its ranking is informative: the small, bland, orally dosed compounds score highest; glucose and metformin score low because they are far more polar than a typical oral drug, despite both being given by mouth. A score is a better tool than a threshold when you have more candidates than capacity, which is the usual situation.
+Read the ranking, and then read it sceptically.
+
+The small, unremarkable, orally dosed compounds score highest, which is reassuring. Glucose and metformin score low, because both are far more polar than a typical oral drug — and both are taken by mouth every day by millions of people. QED is measuring resemblance to the average approved drug, not whether a compound works.
+
+Still, a score beats a threshold when you have more candidates than capacity, which is the usual situation. You can rank by it and work down the list.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -132,7 +187,22 @@ for name, smi in suspects.items():
     print(f"{name:<18} {len(hits):>2} alert(s)  {shown[:72]}")
 ```
 
-**PAINS** — pan-assay interference compounds — are substructures that came up repeatedly as hits across unrelated assays in one set of screening campaigns {cite:p}`baell2010`. Quinones and catechols are the classic examples: they are redox-active, they absorb light, they react with proteins, and a "hit" containing one is more likely to be an artefact than a ligand. The **Brenk** list targets groups that are reactive, unstable or toxic enough to be unwelcome in a lead {cite:p}`brenk2008`.
+**PAINS** stands for pan-assay interference compounds. These are substructures that kept coming up as hits across unrelated assays in one set of screening campaigns {cite:p}`baell2010`. A compound that appears to hit every target you test it against is probably not hitting any of them.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Why a quinone hits everything')
+cs.molecule(ax, 15, 62, "O=C1C=CC(=O)C=C1", w=22, h=26, label="a quinone")
+for k, (text, colour) in enumerate([("swaps electrons with whatever is nearby", cs.CORAL),
+                                    ("absorbs light where the assay reads it", cs.CORAL),
+                                    ("reacts with protein side chains", cs.CORAL)]):
+    cs.arrow(ax, (29, 66 - 2 * k), (41, 84 - 20 * k), colour=colour, curve=.08)
+    cs.box(ax, 70, 84 - 20 * k, text, w=42, h=14, colour=colour, wrap=42, fontsize=9.5)
+cs.tip(ax, 50, 22, "A hit containing one of these is more likely an artefact than a ligand.", w=76)
+cs.finish(fig, ax, 'Figure 10.3  Interference is chemistry, not fraud: the compound really does affect the readout.')
+```
+
+Quinones and catechols are the classic examples. The **Brenk** list is a different idea: groups that are reactive, unstable or toxic enough that you would not want them in a lead compound, whatever the assay says {cite:p}`brenk2008`.
 
 ```{code-cell} ipython3
 flagged = {n: s for n, s in suspects.items() if alerts(Chem.MolFromSmiles(s))}
@@ -141,7 +211,11 @@ legends = [f"{n}: {len(alerts(m))} alerts" for n, m in zip(flagged, mols)]
 Draw.MolsToGridImage(mols, legends=legends, molsPerRow=4, subImgSize=(210, 175))
 ```
 
-Two things to take from this. First, paracetamol — a drug taken by hundreds of millions of people — is flagged, because its structure contains a group that in a screening deck would be worth a second look. An alert is a reason to think, not a reason to delete. Second, alerts are *empirical*: the PAINS patterns come from a particular set of assay technologies in a particular period, and their general applicability has been questioned in the literature {cite:p}`capuzzi2017`. Use them as prompts for scrutiny of hits, not as a sieve applied to a whole library.
+Two things to take from this.
+
+First, **paracetamol is flagged**. A drug taken by hundreds of millions of people trips an alert, because its aminophenol group is the kind of thing worth a second look in a screening deck. An alert is a reason to think, not a reason to delete.
+
+Second, alerts are **empirical**. The PAINS patterns came from a particular set of assay technologies in a particular period, and how far they generalise has been questioned in the literature {cite:p}`capuzzi2017`. They are a record of what misbehaved in one setting, not a law of chemistry.
 
 ```{admonition} ⚠️ Where alerts belong in a workflow
 :class: warning
@@ -200,7 +274,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-Look at how little happens. The property filters remove nothing at all, and only the structural alerts take a meaningful bite. That is not a failure of the code; it is what these filters do to a library built from ordinary, commercially available building blocks. The rules were derived from compounds like these, and vendors stock building blocks that produce compounds like these, so a library enumerated from a catalogue is drug-like before anyone filters it. The filters earn their keep on libraries that are *not* — combinatorial explosions, generative output (Chapter 25), natural-product collections — and the only honest way to know whether a cascade is helping is to measure what it removes. Which is a question about the actives, and needs labels.
+Look at how little happens. The property filters remove nothing at all, and only the structural alerts take a meaningful bite.
+
+That is not a bug in the code. It is what these filters do to a library built from ordinary, commercially available building blocks. The rules were derived from compounds like these, and vendors stock building blocks that make compounds like these. A library enumerated from a catalogue is drug-like before anyone filters it, and running a drug-likeness cascade over it is mostly ceremony.
+
+Filters earn their keep on libraries that are not already drug-like: combinatorial explosions, generative output (Chapter 25), natural-product collections. And the only honest way to know whether a cascade is helping is to measure what it removes. That is a question about the actives, and answering it needs labels.
 
 ## Auditing a filter on labelled data
 
@@ -231,9 +309,25 @@ audit_table = pd.DataFrame([audit(m, k) for k, m in stages.items()]).set_index("
 audit_table.round(1)
 ```
 
-This is the table that should accompany every filter and almost never does. **Recall** is the share of actives that survive; **enrichment** is how much richer the surviving set is than the library as a whole. A filter that halves the library and keeps 90% of the actives is doing real work. A filter that halves the library and keeps half the actives has achieved nothing that picking at random would not, while looking principled.
+This is the table that should accompany every filter and almost never does. Two columns carry it.
 
-Here the first three stages have an enrichment of exactly 1.0, because they remove almost nothing, and the alert stage removes a sixth of the library to gain about a tenth in hit rate — at the cost of one active. On this library, with these labels, the cascade is barely worth running.
+**Recall** is the share of actives that survived the filter. If it is 90 %, you kept nine actives in ten.
+
+**Enrichment** is how much richer the surviving set is than the library was. An enrichment of 2 means a hit rate twice as high as before, so you find twice as much per assay.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What a filter is for, and how to tell whether it worked')
+for y, head, kept, recall, verdict, colour, picture in [(74, "halves the library, keeps 90% of actives", "50% kept", "90% recall", "real work", cs.SAGE, "tick"),
+                                                        (34, "halves the library, keeps 50% of actives", "50% kept", "50% recall", "no better than a coin", cs.CORAL, "cross")]:
+    cs.box(ax, 30, y, head, w=44, h=16, colour=colour, wrap=42, fontsize=10, bold=True)
+    cs.icon(ax, 62, y, picture, size=4.4, colour=colour)
+    ax.text(68, y, verdict, va="center", fontsize=11, color=colour, fontweight="bold")
+cs.tip(ax, 50, 12, "Both look equally principled from the outside. Only the audit tells them apart.", w=82)
+cs.finish(fig, ax, 'Figure 10.4  A filter is worth running only if the actives survive it better than the rest.')
+```
+
+On this library the first three stages have an enrichment of exactly 1.0, because they remove almost nothing. The alert stage removes about a sixth of the library and raises the hit rate by roughly a tenth, at the cost of one active. With these labels, the cascade is barely worth running.
 
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(6.6, 4.2))
