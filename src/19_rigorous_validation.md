@@ -14,9 +14,45 @@ kernelspec:
 The chapter that makes every earlier number worse. That is the point: a model that looks worse under an honest test has not got worse, it has stopped lying.
 ```
 
-Every score in this book so far came from a random split. A random split asks: *given a sample of this collection, how well do we predict the rest of the same collection?* That is almost never the question a project needs answered. The real question is about compounds that have not been made yet, from series that may not exist yet, measured next year — and a random split systematically flatters a model's ability to answer it, because the test compounds have close analogues in the training set.
+Every score in this book so far came from a random split. A random split asks one question: *given a sample of this collection, how well do we predict the rest of the same collection?*
 
-This chapter replaces the random split with splits that mimic the real task, hunts for the leakage that quietly inflates published results, and introduces the one experiment that detects a model fitted to noise: y-randomisation. It finishes with the short section of a methods write-up that lets someone else reproduce your split exactly.
+That is almost never the question a project needs answered. The real question is about compounds that have not been made yet, from series that may not exist yet, measured next year.
+
+A random split flatters a model's ability to answer that, because the test compounds have close analogues sitting in the training set.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Two questions that give very different numbers')
+cs.box(ax, 27, 81, "the question a random split asks", w=44, h=11, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 81, "the question a project asks", w=44, h=11, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.detail(ax, 27, 74, "fill in the gaps in a collection I already have", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 74, "predict chemistry I have not made yet", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.molecule(ax, 14, 50, "CC(=O)Nc1ccc(O)cc1", w=22, h=20, label="in training")
+cs.molecule(ax, 40, 50, "CCOc1ccc(NC(C)=O)cc1", w=24, h=20, label="in test: a close relative")
+cs.molecule(ax, 64, 50, "CC(=O)Nc1ccc(O)cc1", w=22, h=20, label="in training")
+cs.molecule(ax, 90, 50, "C1CC2CCC1(CC2)C(=O)NC1CC1", w=26, h=20, label="in test: a new scaffold")
+cs.tip(ax, 50, 16, "The model did not change between these two pictures. Only the question did.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 19.1  A random split tests interpolation; a project needs extrapolation.')
+```
+
+This chapter replaces the random split with splits that mimic the real task, hunts for the leakage that quietly inflates published results, and introduces the one experiment that detects a model fitted to noise: y-randomisation. It ends with the short piece of a methods section that lets someone else reproduce your split exactly.
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -73,6 +109,23 @@ print(f"{len(compounds)} compounds, {compounds.scaffold.nunique()} Bemis–Murck
 
 ## Three ways to split, and what each one asks
 
+The three rules below differ in one way: what they refuse to let the model see.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Three splitting rules')
+for x, name, body, colour in [(20, "random", "shuffle the rows and cut", cs.OCEAN),
+                              (50, "scaffold", "whole Bemis\u2013Murcko scaffolds go to one side", cs.SAGE),
+                              (80, "cluster", "whole similarity clusters go to one side", cs.CORAL)]:
+    cs.box(ax, x, 84, name, w=26, h=11, colour=colour, fontsize=10.5, bold=True)
+    cs.detail(ax, x, 68, body, colour=colour, wrap=28, fontsize=9.5)
+    cs.chip(ax, x, 50, ["easy", "harder", "hardest"][[20, 50, 80].index(x)], colour=colour)
+cs.box(ax, 50, 32, "median similarity of a test compound to its nearest training compound: 0.53, 0.36, 0.32", w=86, h=13, colour=cs.PLUM, wrap=76, fontsize=9.5, bold=True)
+cs.tip(ax, 50, 12, "That one number says how hard your test set really was. Publish it.", w=90, wrap=80)
+cs.finish(fig, ax, 'Figure 19.2  The rule decides how much help the model gets.')
+```
+
+
 ```{code-cell} ipython3
 def random_split(fraction=0.2, seed=42):
     order = np.random.default_rng(seed).permutation(len(compounds))
@@ -111,7 +164,11 @@ for label, (train, test) in splits.items():
           f"{np.median(similarity):.2f}")
 ```
 
-That last number is the whole chapter in one line. Under a random split, a typical test compound has a close relative in the training set; under a scaffold or cluster split it does not. The model is being asked a harder — and more realistic — question.
+That last number is the whole chapter in one line.
+
+Under a random split, a typical test compound has a relative at Tanimoto 0.53 in the training set. Under a scaffold split, 0.36. Under a cluster split, 0.32.
+
+The model is being asked a harder — and far more realistic — question.
 
 ```{code-cell} ipython3
 model = HistGradientBoostingRegressor(random_state=0, max_iter=400)
@@ -144,7 +201,14 @@ plt.tight_layout()
 plt.show()
 ```
 
-The same model and the same data: RMSE 0.69 under the random split, 0.95 under the scaffold split, 0.91 under the cluster split, and the fraction of predictions within one log unit falling from 85% to 73%. Nothing about the model changed. The question did. Which number belongs in a paper depends on the claim: a random split supports "this model interpolates within a known collection", and nothing more. If the claim is "this model predicts new chemistry", only the scaffold or cluster number is evidence for it.
+The same model, the same data, three numbers: RMSE 0.69 under the random split, 0.95 under the scaffold split, 0.91 under the cluster split. The fraction of predictions within one log unit falls from 85% to 73%.
+
+Nothing about the model changed. The question did.
+
+Which number belongs in a paper depends on the claim being made.
+
+- "This model interpolates within a known collection" — the random split is evidence for that, and for nothing more.
+- "This model predicts new chemistry" — only the scaffold or cluster number is evidence for that.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -174,7 +238,22 @@ Notice the bias, not just the error. When the test compounds differ systematical
 
 ## Leakage
 
-Leakage is information crossing from test to training that would not be available in reality. It has three common forms in cheminformatics, and all three inflate scores without producing any error message.
+Leakage is information crossing from the test set into training that would not be available in reality. It has three common forms in cheminformatics, and all three inflate scores without producing a single error message.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three ways information crosses the line')
+cs.box(ax, 50, 80, "leakage: the test set answers a question it should not know", w=80, h=11, colour=cs.PLUM, wrap=66, fontsize=10.5, bold=True)
+for x, name, body, colour, ic in [(20, "duplicates", "the same compound under two names, one each side", cs.CORAL, "cross"),
+                                  (50, "analogues", "not identical, but close enough that the answer is known", cs.OCEAN, "network"),
+                                  (80, "preprocessing", "a scaler or selector fitted on all the data", cs.SAGE, "gear")]:
+    cs.box(ax, x, 66, name, w=26, h=11, colour=colour, fontsize=10, bold=True)
+    cs.icon(ax, x, 50, ic, size=8, colour=colour)
+    cs.detail(ax, x, 36, body, colour=colour, wrap=28, fontsize=9)
+cs.tip(ax, 50, 14, "The fixes: de-duplicate by InChIKey, report similarity bands, and put every fitted step in a Pipeline.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 19.3  Leakage is silent: nothing fails, the score just improves.')
+```
+
 
 ```{code-cell} ipython3
 # 1. Duplicates. The same compound under two names, one in each side of the split.
@@ -197,7 +276,11 @@ if leaked.sum() > 2:
     print(f"  RMSE on the rest           : {root_mean_squared_error(y_dup[test_idx][~leaked], prediction[~leaked]):.3f}")
 ```
 
-Only five records in this file are affected, because Chapter 13 already merged the duplicates — but look at their error: 0.11 against 0.60 for everything else. A record whose twin is in the training set is not being predicted, it is being recalled. In a dataset assembled from several sources, where the same compound appears under a trade name, a code number and a salt form, those records can be a tenth of the test set, and they will carry your reported score.
+Only five records in this file are affected, because Chapter 13 already merged the duplicates. But look at their error: **0.11, against 0.60 for everything else.**
+
+A record whose twin sits in the training set is not being predicted. It is being recalled.
+
+In a dataset assembled from several sources — where the same compound appears under a trade name, a code number and a salt form — those records can be a tenth of the test set, and they will carry your reported score.
 
 ```{code-cell} ipython3
 # 2. Analogues. Not identical, but close enough that the answer is effectively known.
@@ -237,7 +320,26 @@ Scaling leakage is small here — and note that the leaky version came out sligh
 
 ## y-randomisation
 
-The oldest and best sanity check in QSAR. Shuffle the labels, destroying any real relationship, and run the entire modelling procedure again. A trustworthy procedure should now produce nothing. If it still produces a decent score, the score was coming from the procedure rather than from the chemistry.
+The oldest and best sanity check in QSAR, and it takes one line.
+
+Shuffle the labels, destroying any real relationship between structure and property, then run the **entire** modelling procedure again — selection, tuning, cross-validation, all of it.
+
+A trustworthy procedure now produces nothing. If it still produces a decent score, that score was coming from the procedure, not from the chemistry.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'What a shuffled run should look like')
+cs.box(ax, 26, 84, "shuffle the labels", w=38, h=11, colour=cs.PLUM, wrap=34, fontsize=10, bold=True)
+cs.arrow(ax, (46, 84), (56, 84), colour="#9aa7ad")
+cs.box(ax, 76, 84, "re-run the whole procedure", w=38, h=11, colour=cs.PLUM, wrap=34, fontsize=10, bold=True)
+cs.box(ax, 26, 56, "healthy: no better than predicting the mean", w=38, h=14, colour=cs.SAGE, wrap=34, fontsize=10, bold=True)
+cs.box(ax, 76, 56, "alarming: still a respectable score", w=38, h=14, colour=cs.CORAL, wrap=34, fontsize=10, bold=True)
+cs.detail(ax, 26, 40, "here: 2.37 against 2.10 for the mean, and the real model at 0.64", colour=cs.SAGE, wrap=40, fontsize=9.5)
+cs.detail(ax, 76, 40, "the pipeline is fitting noise; find out which step", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.tip(ax, 50, 16, "With fifty compounds and two hundred descriptors this test is not optional.", w=90, wrap=80)
+cs.finish(fig, ax, 'Figure 19.4  Shuffle the labels and the model should collapse.')
+```
+
 
 ```{code-cell} ipython3
 folds = KFold(5, shuffle=True, random_state=0)
@@ -274,7 +376,23 @@ plt.show()
 
 ## Reporting a split so that others can repeat it
 
-A methods section that says "the data was split 80:20" is not reproducible. What makes it reproducible is small: the rule, the seed, the resulting sizes, and a hash of the actual membership.
+A methods section that says "the data was split 80:20" is not reproducible. Somebody else running the same words will get a different split, and a different number.
+
+What makes it reproducible is small, and fits in one JSON block: the rule, the seed, the resulting sizes, and a hash of the actual membership.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'What a reproducible split record contains')
+for x, name, body, colour in [(16, "the rule", "scaffold, cluster, random, by date", cs.OCEAN),
+                              (38, "the seed", "the exact number you used", cs.SAGE),
+                              (62, "the sizes", "how many each side holds", cs.CORAL),
+                              (86, "a hash of the members", "so a reader can check they rebuilt it", cs.PLUM)]:
+    cs.box(ax, x, 80, name, w=21, h=12, colour=colour, wrap=20, fontsize=9.5, bold=True)
+    cs.detail(ax, x, 62, body, colour=colour, wrap=22, fontsize=9)
+cs.tip(ax, 50, 32, "Add the median nearest-neighbour similarity and the count of unseen scaffolds, and the split can be compared with anyone else's.", w=92, wrap=88)
+cs.finish(fig, ax, 'Figure 19.5  Four lines that remove a whole class of irreproducible comparison.')
+```
+
 
 ```{code-cell} ipython3
 def describe_split(label, train, test, rule):
