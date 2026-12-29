@@ -14,9 +14,44 @@ kernelspec:
 Everything here runs in NumPy. No deep-learning framework is needed to understand what a graph neural network does — and understanding it is the point of this chapter.
 ```
 
-Every model so far has been fed a fixed list of numbers: descriptors chosen by a chemist, or fingerprint bits produced by a fixed algorithm. A graph neural network removes that step. It takes the molecular graph itself — atoms, bonds, and a few properties of each — and *learns* what to compute from it, adjusting the featurisation to the property being predicted.
+Every model so far has been fed a fixed list of numbers: descriptors chosen by a chemist, or fingerprint bits produced by a fixed algorithm. Somebody decided in advance what about the molecule was worth counting.
 
-That is a genuinely different idea, and it deserves to be understood mechanically rather than accepted as magic. This chapter builds the machinery by hand: atom and bond features, one round of message passing in a dozen lines of NumPy, the readout that turns atom vectors into a molecule vector. Then it does the more useful thing and shows the limits — the molecules a message-passing network provably cannot tell apart, and the chemistry a graph does not contain at all.
+A graph neural network removes that step. It takes the molecular graph itself — atoms, bonds, and a few properties of each — and *learns* what to compute from it, adjusting the featurisation to the property being predicted.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two ways to turn a molecule into numbers')
+cs.molecule(ax, 16, 66, "CC(=O)Nc1ccc(O)cc1", w=26, h=24, label="the molecule")
+cs.arrow(ax, (31, 72), (41, 84), colour=cs.OCEAN)
+cs.arrow(ax, (31, 60), (41, 48), colour=cs.CORAL)
+cs.box(ax, 64, 84, "fixed recipe: descriptors or fingerprint bits, decided before any data", w=46, h=14, colour=cs.OCEAN, wrap=44, fontsize=9.5, bold=True)
+cs.box(ax, 64, 48, "learned recipe: weights adjusted against the property you measured", w=46, h=14, colour=cs.CORAL, wrap=44, fontsize=9.5, bold=True)
+cs.detail(ax, 64, 70, "the same numbers whatever you are predicting", colour=cs.OCEAN, wrap=52, fontsize=9)
+cs.detail(ax, 64, 34, "different numbers for solubility and for toxicity", colour=cs.CORAL, wrap=52, fontsize=9)
+cs.tip(ax, 50, 14, "Learned does not mean better. It means the choice has moved from you to the data.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 17.1  A graph network moves the featurisation inside the model.')
+```
+
+That is a genuinely different idea, and it deserves to be understood mechanically rather than accepted as magic. This chapter builds the machinery by hand: atom and bond features, message passing in a dozen lines of NumPy, the readout that turns atom vectors into a molecule vector.
+
+Then it does the more useful thing and shows the limits — the molecules a message-passing network provably cannot tell apart, and the chemistry a graph does not contain at all.
 
 ```{code-cell} ipython3
 from collections import Counter
@@ -36,9 +71,39 @@ rng = np.random.default_rng(11)
 
 ## Message passing in plain terms
 
-Think of each atom as holding a short description of itself: *I am a carbon, aromatic, two heavy neighbours, no charge*. In one round of message passing, every atom sends its description along each bond, every atom collects the descriptions arriving from its neighbours, and each atom updates its own description to account for what it received. After one round, an atom's description depends on its immediate neighbours. After two, on the neighbours of its neighbours. After three, on everything within three bonds.
+Think of each atom as holding a short description of itself: *I am a carbon, aromatic, two heavy neighbours, no charge.*
 
-If that sounds like the Morgan algorithm from Chapter 11, it is — the two are the same procedure. The difference is what happens to the collected information. Morgan hashes it into a bit; a neural network multiplies it by a weight matrix that is adjusted during training, so the network can learn to emphasise the parts of the neighbourhood that matter for the property at hand and ignore the rest.
+One round of message passing has three steps.
+
+1. Every atom **sends** its description along each of its bonds.
+2. Every atom **collects** the descriptions arriving from its neighbours.
+3. Every atom **updates** its own description to account for what arrived.
+
+After one round an atom knows about its immediate neighbours. After two, about their neighbours. After three, about everything within three bonds.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'How far an atom can see, round by round')
+import numpy as np
+centres = [22, 50, 78]
+nodes = [(0, 0, 0), (-9, 0, 1), (9, 0, 1), (-16, 7, 2), (16, 7, 2), (-16, -7, 3), (16, -7, 3)]
+edges = [(0, 1), (0, 2), (1, 3), (1, 5), (2, 4), (2, 6)]
+for k, cx in enumerate(centres):
+    cs.box(ax, cx, 83, f"after {k + 1} round{'s' if k else ''}", w=24, h=10, colour=cs.PALETTE[k], fontsize=10, bold=True)
+    for i, j in edges:
+        ax.plot([cx + nodes[i][0] * 0.55, cx + nodes[j][0] * 0.55],
+                [62 + nodes[i][1] * 1.3, 62 + nodes[j][1] * 1.3], color="#9aa7ad", lw=1.2, zorder=2)
+    for nx, ny, depth in nodes:
+        lit = depth <= k + 1
+        ax.scatter([cx + nx * 0.55], [62 + ny * 1.3], s=150 if depth == 0 else (95 if lit else 60),
+                   color=cs.PALETTE[k] if lit else "#d6dde1",
+                   edgecolors=cs.INK if depth == 0 else "white", lw=1.4 if depth == 0 else 1.2, zorder=4)
+    cs.detail(ax, cx, 44, ["its neighbours", "their neighbours too", "everything three bonds away"][k], colour=cs.PALETTE[k], wrap=24, fontsize=9.5)
+cs.tip(ax, 50, 22, "Depth is a chemical choice: three rounds is roughly the reach of a Morgan radius-3 fingerprint.", w=92, wrap=84)
+cs.finish(fig, ax, "Figure 17.2  Each round widens the neighbourhood an atom's vector summarises.")
+```
+
+If that sounds like the Morgan algorithm from Chapter 11, it is — they are the same procedure. The difference is what happens to the collected information. Morgan **hashes** it into a bit. A network **multiplies** it by a weight matrix that training adjusts, so it can learn to emphasise the parts of the neighbourhood that matter for this property and ignore the rest.
 
 ```{code-cell} ipython3
 molecule = Chem.MolFromSmiles("CC(=O)Nc1ccc(O)cc1")      # paracetamol
@@ -60,7 +125,22 @@ print(pd.DataFrame(adjacency.astype(int),
 
 ## Atom and bond features a graph model consumes
 
-Before any learning, each atom becomes a vector. The choice of what goes in is the same kind of decision as choosing descriptors, and it is just as consequential — a graph network cannot learn from information you did not give it.
+Before any learning, each atom becomes a vector of numbers. What goes in is the same kind of decision as choosing descriptors, and just as consequential: **a graph network cannot learn from information you did not give it.**
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, "What one atom's vector is made of")
+cs.box(ax, 50, 80, "one atom \u2192 a row of 30 numbers", w=66, h=11, colour=cs.PLUM, fontsize=10.5, bold=True)
+for x, name, body, colour in [(14, "element", "C N O F S Cl Br I P", cs.OCEAN),
+                              (38, "degree", "1 2 3 4 heavy neighbours", cs.SAGE),
+                              (62, "charge and H count", "-1 0 +1; 0-3 hydrogens", cs.CORAL),
+                              (86, "hybridisation, aromatic, in a ring", "sp sp2 sp3 + two flags", cs.PLUM)]:
+    cs.box(ax, x, 62, name, w=21, h=14, colour=colour, wrap=20, fontsize=9.5, bold=True)
+    cs.detail(ax, x, 46, body, colour=colour, wrap=22, fontsize=9)
+cs.tip(ax, 50, 22, "Not in there: 3D shape, stereochemistry, protonation state, anything about the whole molecule.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 17.3  The atom feature vector, and what it leaves out.')
+```
+
 
 ```{code-cell} ipython3
 ELEMENTS = ["C", "N", "O", "F", "S", "Cl", "Br", "I", "P"]
@@ -214,7 +294,20 @@ A masked atom is usually determined by its surroundings, which is exactly why se
 
 ## What a graph model can and cannot see
 
-Message passing has a precise theoretical limit: it is no more discriminating than the Weisfeiler–Leman colour-refinement test. If two graphs have the same WL colouring, no amount of training, width or depth will let a standard message-passing network tell them apart. For molecules that is not an abstraction.
+Message passing has a precise theoretical limit. It is no more discriminating than the **Weisfeiler–Leman colour-refinement test**, an old graph-theory procedure that does exactly what message passing does with the labels instead of the numbers.
+
+If two graphs end up with the same WL colouring, no amount of training, width or depth will let a standard message-passing network tell them apart. For molecules that is not an abstraction.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Two substances a message-passing network cannot separate')
+cs.molecule(ax, 26, 66, "C1CCCCC1", w=30, h=28, label="cyclohexane: one ring of six")
+cs.molecule(ax, 74, 66, "C1CC1.C1CC1", w=34, h=28, label="two cyclopropanes: two rings of three")
+cs.box(ax, 50, 34, "every carbon has exactly two carbon neighbours, each with two carbon neighbours, for ever", w=80, h=13, colour=cs.CORAL, wrap=72, fontsize=9.5, bold=True)
+cs.tip(ax, 50, 14, "Colour refinement never separates them, so neither does the network \u2014 yet a Morgan fingerprint does.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 17.4  The Weisfeiler–Leman ceiling, in chemistry a chemist would never confuse.')
+```
+
 
 ```{code-cell} ipython3
 def weisfeiler_leman(smiles, rounds=5):
@@ -271,7 +364,28 @@ for label, (a, b) in invisible.items():
           f"same InChIKey: {Chem.MolToInchiKey(Chem.MolFromSmiles(a)) == Chem.MolToInchiKey(Chem.MolFromSmiles(b))}")
 ```
 
-Read the two columns together. Stereochemistry is invisible to a plain graph: cis- and trans-but-2-ene, and the two enantiomers of alanine, give identical colourings although InChI knows they are different compounds with different biology. Tautomers are the opposite problem: the two forms of 4-hydroxypyridine have *different* colourings, so a graph model will treat them as two substances and may predict two different values, while standard InChI merges them into one key because in solution they are one substance. A graph model inherits every representation decision from Module 1, and inherits it silently.
+Read the two columns together, because they fail in opposite directions.
+
+**Stereochemistry is invisible to a plain graph.** Cis- and trans-but-2-ene give identical colourings. So do the two enantiomers of alanine, although InChI knows they are different compounds with different biology.
+
+**Tautomers are the opposite problem.** The two forms of 4-hydroxypyridine have *different* colourings, so a graph model treats them as two substances and may predict two different values — while standard InChI merges them into one key, because in solution they are one substance.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'The graph is not the molecule')
+cs.box(ax, 27, 81, "different compounds, one graph", w=44, h=11, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 81, "one substance, two graphs", w=44, h=11, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.molecule(ax, 14, 58, "C/C=C/C", w=22, h=20, label="cis")
+cs.molecule(ax, 40, 58, "C/C=C\\C", w=22, h=20, label="trans")
+cs.molecule(ax, 62, 58, "O=c1cc[nH]cc1", w=24, h=20, label="keto")
+cs.molecule(ax, 88, 58, "Oc1ccncc1", w=24, h=20, label="enol")
+cs.detail(ax, 27, 32, "the model cannot tell them apart; biology can", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 32, "the model treats one compound as two", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.tip(ax, 50, 14, "Write down what your property depends on, then check whether it survives into the graph.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 17.5  A graph model inherits every representation decision of Module 1, silently.')
+```
+
+A graph model inherits those decisions whether or not you made them deliberately.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
