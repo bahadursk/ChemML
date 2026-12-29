@@ -14,9 +14,46 @@ kernelspec:
 Uses Chapters 1–6, especially the SMARTS of Chapter 2.
 ```
 
-Two questions run through all of applied cheminformatics. *Does this molecule contain that?* — the substructure question, which is how you find the compounds in a collection that carry a warhead, a scaffold or a liability. And *what would this become?* — the reaction question, which is how virtual libraries are enumerated, how retrosynthesis tools work backwards, and how a medicinal chemist's "what if we put a fluorine there" becomes ten thousand structures to score.
+Two questions run through all of applied cheminformatics.
 
-Both are built on graph matching, and both are easy to get subtly wrong. A query drawn as a saturated ring will not find the aromatic version. A reaction template that matches twice on a symmetrical substrate produces products you did not intend. A library enumerated without checking produces structures that no chemist would attempt and that will nonetheless be scored, ranked and reported. This chapter does each operation carefully and spends as much effort on checking the output as on generating it.
+*Does this molecule contain that?* This is the **substructure** question. It is how you find every compound in a collection that carries a particular scaffold, a reactive group or a known liability.
+
+*What would this become?* This is the **reaction** question. It is how virtual libraries get enumerated, how retrosynthesis tools work backwards, and how a chemist's "what if we put a fluorine there" turns into ten thousand structures to score.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.5, 'Two questions, one kind of machinery')
+cs.icon(ax, 12, 72, "magnifier", size=8, colour=cs.OCEAN)
+cs.box(ax, 40, 72, "does this molecule contain that?", w=34, h=15, colour=cs.OCEAN, bold=True, wrap=32)
+cs.detail(ax, 40, 62, "find the hits in a collection", colour=cs.OCEAN, wrap=34)
+cs.molecule(ax, 78, 72, "CC(=O)Oc1ccccc1C(=O)O", w=22, h=22, highlight="C(=O)[OH]")
+cs.icon(ax, 12, 30, "gear", size=8, colour=cs.CORAL)
+cs.box(ax, 40, 30, "what would this become?", w=34, h=15, colour=cs.CORAL, bold=True, wrap=32)
+cs.detail(ax, 40, 20, "build the products", colour=cs.CORAL, wrap=34)
+cs.molecule(ax, 78, 30, "O=C(NCc1ccccc1)c1ccccc1", w=24, h=22, highlight="C(=O)N", highlight_colour=cs.CORAL)
+cs.finish(fig, ax, 'Figure 7.1  Both questions are answered by matching a pattern onto a graph.')
+```
+
+Both rest on the same machinery, and both are easy to get subtly wrong in ways that produce an answer rather than an error. A query drawn as a saturated ring will not find the aromatic version. A reaction template that matches twice on a symmetrical substrate hands you the same product twice. A library enumerated without checking contains structures no chemist would attempt, and they will be scored, ranked and reported along with the rest.
+
+So this chapter spends as much effort on checking the output as on producing it.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -35,7 +72,23 @@ OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
 
 ## Three kinds of matching
 
-"Is this compound in my collection?" has three different answers depending on what you mean.
+"Is this compound in my collection?" sounds like one question. It is three, and they give different answers.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'Three ways to ask whether a compound is in your collection')
+for x, name, says, hits, colour in [(16, "exact", "the same molecule, atom for atom", "1 hit", cs.OCEAN),
+                                    (50, "substructure", "contains this piece somewhere", "3 hits", cs.CORAL),
+                                    (84, "same scaffold", "built on the same ring system", "6 hits", cs.PLUM)]:
+    cs.box(ax, x, 78, name, w=26, h=13, colour=colour, bold=True, fontsize=11)
+    cs.detail(ax, x, 68, says, colour=colour, wrap=26)
+    ax.text(x, 54, hits, ha="center", fontsize=11, color=colour, fontweight="bold")
+cs.molecule(ax, 16, 32, "OC(=O)c1ccccc1", w=20, h=22, label="benzoic acid only")
+cs.molecule(ax, 50, 32, "CC(=O)Oc1ccccc1C(=O)O", w=22, h=22, highlight="OC(=O)c1ccccc1", highlight_colour=cs.CORAL, label="aspirin too")
+cs.molecule(ax, 84, 32, "CC(C)Cc1ccc(cc1)C(C)C(=O)O", w=24, h=22, highlight="c1ccccc1", highlight_colour=cs.PLUM, label="ibuprofen too")
+cs.finish(fig, ax, 'Figure 7.2  The same library, searched three ways, with benzoic acid as the query.')
+```
+
 
 ```{code-cell} ipython3
 library = {
@@ -62,7 +115,11 @@ print("substructure     :", sub)
 print("same scaffold    :", same_scaffold)
 ```
 
-Exact matching finds one compound. Substructure matching finds every molecule containing a benzene ring with a carboxylic acid attached — aspirin, salicylic acid and benzoic acid itself, but not ibuprofen, whose acid is one carbon away from the ring. **Bemis–Murcko scaffold** matching strips side chains down to the ring systems and the linkers between them {cite:p}`bemis1996`, so it groups every benzene-cored compound together, which is far too coarse here and exactly right when you want to count the distinct chemotypes in a screening library (Chapter 12).
+**Exact matching** found one compound, because only benzoic acid is benzoic acid.
+
+**Substructure matching** found three: aspirin, salicylic acid and benzoic acid itself. Each contains a benzene ring with a carboxylic acid attached directly to it. Ibuprofen did not qualify, and the reason is worth seeing: its acid group sits one carbon away from the ring, so the pattern does not fit.
+
+**Bemis–Murcko scaffold** matching found six. A scaffold is what is left when you strip the side chains away and keep only the ring systems and whatever links them {cite:p}`bemis1996`. Every compound here built around a benzene ring reduces to the same bare ring, so they all group together. That is far too coarse for this question and exactly right for a different one: how many distinct chemotypes does a screening library contain? Chapter 12 uses it that way.
 
 ```{code-cell} ipython3
 scaffold_counts = pd.Series(scaffolds).value_counts()
@@ -76,7 +133,9 @@ Three distinct scaffolds in eight compounds, and six of the eight share one. Eve
 
 ### Where substructure queries go wrong
 
-A query built with `MolFromSmiles` is a *molecule* used as a pattern, and it carries the aromaticity of what you typed. A query built with `MolFromSmarts` is a pattern language, and can be deliberately vague.
+Here is the mistake that costs people an afternoon.
+
+A query built with `MolFromSmiles` is a *molecule* being used as a pattern, and it carries the aromaticity of exactly what you typed. A query built with `MolFromSmarts` is a question, and a question can be deliberately vague.
 
 ```{code-cell} ipython3
 targets = {"benzene": "c1ccccc1", "cyclohexane": "C1CCCCC1",
@@ -94,7 +153,21 @@ table = pd.DataFrame({qname: {tname: Chem.MolFromSmiles(t).HasSubstructMatch(q)
 table.T
 ```
 
-The first two rows are the trap. A benzene query does not match cyclohexane and a cyclohexane query does not match benzene, because aromatic and aliphatic atoms are different atom types as far as matching is concerned — this is the single most common reason a substructure search "mysteriously" returns nothing. The third query, written in SMARTS with `[#6]` meaning "a carbon of any kind", matches all four. The fourth matches any atom that sits in a six-membered ring.
+The first two rows are the trap, and they are symmetrical. A benzene query does not find cyclohexane. A cyclohexane query does not find benzene. As far as matching is concerned, an aromatic carbon and an aliphatic carbon are different kinds of atom, as different as carbon and nitrogen.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Why a search returns nothing')
+cs.molecule(ax, 20, 62, "c1ccccc1", w=20, h=24, label="query: c1ccccc1")
+for x, smiles, name, ok in [(55, "C1CCCCC1", "cyclohexane", False), (85, "c1ccncc1", "pyridine", False)]:
+    cs.molecule(ax, x, 62, smiles, w=20, h=24, label=name)
+    cs.icon(ax, x + 13, 66, "cross", size=3.4, colour=cs.CORAL)
+cs.arrow(ax, (31, 62), (43, 62), colour=cs.CORAL, dashed=True, label="no match", label_offset=5)
+cs.tip(ax, 50, 26, "Write [#6] for a carbon of any kind, or [r6] for any atom in a six-ring, when you mean either.", w=88)
+cs.finish(fig, ax, 'Figure 7.3  Aromatic and aliphatic atoms do not match each other. This is the usual reason a search finds nothing.')
+```
+
+The third query avoids the problem. Written in SMARTS, `[#6]` means "a carbon, aromatic or not", so it matches all four targets. The fourth, `[r6]`, matches any atom that sits in a six-membered ring, whatever it is made of.
 
 ```{code-cell} ipython3
 amine = Chem.MolFromSmarts("[NX3;H2,H1;!$(NC=O)]")      # primary or secondary amine, not amide
@@ -109,11 +182,28 @@ print("with useChirality=True        :",
       racemate.HasSubstructMatch(chiral_q, useChirality=True))
 ```
 
-By default matching **ignores stereochemistry**, so an (*R*) query matches the (*S*) compound. That default is right for finding a chemotype and wrong for finding a specific isomer, and since Chapter 1 went to such trouble to preserve configuration it is worth passing `useChirality=True` deliberately when it matters.
+By default, matching **ignores stereochemistry**. A query drawn as one enantiomer matches the other one, and matches the compound with no configuration at all.
+
+Is that wrong? Not always. If you are looking for a chemotype, you want both enantiomers. If you are looking for one specific isomer, because only one of them is active, you do not. Chapter 1 went to trouble to keep configuration in your data; `useChirality=True` is how you ask the search to use it.
 
 ## Reactions as templates
 
-A reaction in RDKit is a SMARTS-like template with the atoms mapped: `[C:1](=[O:2])[OH]>>[C:1](=[O:2])Cl` says "an acid becomes an acid chloride, and these atoms are the same atoms before and after". `RunReactants` applies it.
+A reaction in RDKit is written as a template: a pattern for what goes in, then `>>`, then a pattern for what comes out. The numbers after the colons are **atom maps**, and they are the heart of it.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'How a reaction template works')
+ax.text(50, 88, "[C:1](=[O:2])[OX2H1]  .  [N:3]   >>   [C:1](=[O:2])[N:3]", ha="center", fontsize=12, color=cs.INK, fontweight="bold")
+cs.detail(ax, 50, 80, "the same label before and after means the same atom, with everything attached to it", wrap=72, fontsize=9.5)
+cs.molecule(ax, 16, 48, "OC(=O)c1ccccc1", w=22, h=24, highlight="C(=O)[OH]", label="acid")
+ax.text(33, 48, "+", ha="center", va="center", fontsize=16, color=cs.INK)
+cs.molecule(ax, 46, 48, "NCc1ccccc1", w=20, h=24, highlight="[NX3;H2]", highlight_colour=cs.SAGE, label="amine")
+cs.arrow(ax, (58, 48), (68, 48))
+cs.molecule(ax, 85, 48, "O=C(NCc1ccccc1)c1ccccc1", w=26, h=24, highlight="C(=O)N", label="amide")
+cs.finish(fig, ax, 'Figure 7.4  Atom 1 keeps its ring on the way through, because the label says it is the same atom.')
+```
+
+`RunReactants` applies the template to a tuple of reactants and hands back the products.
 
 ```{code-cell} ipython3
 amide_coupling = AllChem.ReactionFromSmarts(
@@ -129,7 +219,13 @@ Draw.MolsToGridImage([acid, amine, product], legends=["acid", "amine", "amide"],
                      molsPerRow=3, subImgSize=(220, 180))
 ```
 
-Three details decide whether a template behaves. The **atom maps** carry substituents across: `[C:1]` in the product is the same carbon, with whatever was attached to it. The **exclusions** in the amine query — `!$(N=*)` and `!$(N[C]=[O,S,N])` — stop the template firing on an imine or an existing amide, which is the kind of thing that makes an enumerated library full of impossible products. And **products are not sanitised** when they come out, so you must do it yourself before computing anything.
+Three details decide whether a template behaves.
+
+**The atom maps carry substituents across.** `[C:1]` in the product is the same carbon as `[C:1]` in the reactant, and it arrives with the benzene ring still attached, even though the template never mentions a ring.
+
+**The exclusions keep it honest.** The two conditions on the amine, `!$(N=*)` and `!$(N[C]=[O,S,N])`, stop the template firing on an imine or on a nitrogen that is already an amide. Without them, an enumeration fills up with products that could not be made.
+
+**Products come out unsanitised.** RDKit has built a graph, not yet a molecule: the ring information and aromaticity are not worked out. Call `SanitizeMol` yourself before you compute anything from the product.
 
 ```{code-cell} ipython3
 symmetrical = Chem.MolFromSmiles("OC(=O)c1ccc(C(=O)O)cc1")      # terephthalic acid
@@ -140,7 +236,9 @@ for s in smiles:
     print(" ", s)
 ```
 
-A diacid has two sites, so the template fires twice and returns the same product twice — once for each way of matching. Deduplicating on canonical SMILES is not optional; without it, your library's size and its composition are both wrong.
+Terephthalic acid has two identical acid groups, so the template found two ways to match and returned two product sets. But the two products are the same molecule; the only difference is which end of the symmetrical molecule reacted.
+
+So deduplicate on canonical SMILES. It is not optional. Without it, both the size of your library and its composition are wrong, and the error grows with every symmetrical building block you add.
 
 ## Enumerating a small library
 
@@ -175,7 +273,9 @@ print(f"{len(acids)} acids x {len(amines)} amines = {len(acids) * len(amines)} c
 lib.head(8).round(2)
 ```
 
-Twenty combinations give twenty products here because every pairing is productive and none collides. That will not always be true: a template that cannot fire on a given pair returns nothing at all, silently, and your library is then smaller than the grid you think you enumerated. Print the comparison every time.
+Twenty combinations gave twenty products, because every pairing worked and no two products coincided.
+
+Do not expect that. When a template cannot fire on a pair, `RunReactants` returns an empty list and says nothing about it. Your library is then smaller than the grid you think you enumerated, and the missing rows are invisible. Print the two numbers side by side every time, as the cell above does.
 
 ```{code-cell} ipython3
 show = lib.head(10)
@@ -186,7 +286,7 @@ Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in show["product"]],
 
 ## Checking that the products make sense
 
-An enumerated library is a hypothesis about what could be made, and it needs the same scepticism as any other model output. Three checks catch most of the nonsense.
+An enumerated library is not a set of compounds. It is a hypothesis about what could be made, and it deserves the same scepticism as any other model output. Three automatic checks catch most of the nonsense: does it parse, is it a sensible size, is it absurdly greasy.
 
 ```{code-cell} ipython3
 checks = pd.DataFrame({
@@ -229,7 +329,24 @@ for a, n in awkward_pairs:
         print("   ", s)
 ```
 
-Both of these enumerate happily and neither is a sensible single-step synthesis: the diamine can react at either nitrogen, the diacid at either carbonyl, and in a flask you would get a mixture, polymer, or an intramolecular product the template knows nothing about. Templates encode *connectivity change*, not feasibility, selectivity, protecting groups or yield. Chapter 21 returns to this when triaging screening hits, and Chapter 25 to the synthesisability scores that try to put a number on it.
+Both of these enumerated happily, and neither is a sensible one-step synthesis.
+
+Oxalic acid has two acid groups one bond apart; the diamine has two nitrogens on neighbouring carbons. In a flask, each would react at either site, and you would get a mixture, or a polymer, or a ring the template has never heard of. Nothing in the output hints at any of that.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What a template does not know')
+for k, (text, colour) in enumerate([("which site reacts first", cs.CORAL), ("whether a group needs protecting", cs.CORAL),
+                                    ("whether the yield is 90% or 0%", cs.CORAL), ("whether a ring forms instead", cs.CORAL)]):
+    cs.icon(ax, 20, 80 - 16 * k, "cross", size=3.4, colour=colour)
+    ax.text(25, 80 - 16 * k, text, va="center", fontsize=10.5, color=cs.INK)
+cs.box(ax, 78, 58, "a template says only:\nthese bonds break,\nthose bonds form", w=30, h=24, colour=cs.OCEAN, bold=True, wrap=28, fontsize=10)
+cs.icon(ax, 78, 84, "gear", size=7, colour=cs.OCEAN)
+cs.tip(ax, 50, 20, "The gap between “the template fired” and “a chemist can make it” is where virtual libraries lose credibility.", w=90)
+cs.finish(fig, ax, 'Figure 7.5  A template encodes a change in connectivity. Everything else is your job.')
+```
+
+Chapter 21 comes back to this when triaging screening hits, and Chapter 25 to the synthesisability scores that try to put a number on it.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note

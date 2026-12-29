@@ -14,9 +14,46 @@ kernelspec:
 Uses Chapters 1–4. This chapter explains what has been happening behind `MolFromSmiles` all along.
 ```
 
-Every chapter so far has called `Chem.MolFromSmiles` and taken the result on trust. That function does far more than parse: between the text going in and the molecule coming out, RDKit works out which atoms are aromatic, how many hydrogens each atom carries, what the rings are, and whether the valences are possible at all — a process called **sanitisation**. Understanding it is the difference between a pipeline that silently drops five per cent of a public dataset and one that salvages those records on purpose, and between a drawing that looks right and one that is right.
+Every chapter so far has called `Chem.MolFromSmiles` and trusted the answer. It is time to open the box.
 
-This chapter opens up sanitisation and shows how to run it in pieces, how to rescue molecules that fail it, how to edit a molecule atom by atom when you need to build or modify structures in code, how to draw molecules so that a reader learns something from the picture, and how to attach data to a molecule so that it survives the rest of your pipeline.
+That function does much more than read text. A SMILES string says which atoms are joined to which, and almost nothing else. It does not say how many hydrogens each atom carries, which rings are aromatic, or whether the arrangement is chemically possible at all. RDKit works all of that out, in a step called **sanitisation**.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What MolFromSmiles does in the time it takes to blink')
+cs.box(ax, 12, 68, "“c1ccccc1C(=O)O”\nnine atoms and some brackets", w=22, h=20, colour=cs.OCEAN, bold=True, wrap=22, fontsize=9)
+cs.arrow(ax, (24, 68), (33, 68), label="parse", label_offset=5)
+cs.box(ax, 45, 68, "a bare graph:\natoms and bonds, nothing worked out", w=22, h=20, colour=cs.INK, wrap=24, fontsize=9)
+cs.arrow(ax, (57, 68), (66, 68), label="sanitise", label_offset=5)
+cs.molecule(ax, 88, 68, "c1ccccc1C(=O)O", w=22, h=24)
+for k, text in enumerate(["which rings are there", "which atoms are aromatic", "how many hydrogens each atom carries",
+                          "is this arrangement even possible"]):
+    cs.icon(ax, 40, 44 - 9 * k, "tick", size=2.6, colour=cs.SAGE)
+    ax.text(43, 44 - 9 * k, text, va="center", fontsize=9.5, color=cs.INK)
+ax.text(40, 51, "sanitisation answers:", ha="center", fontsize=9.5, color=cs.SAGE, fontweight="bold")
+cs.finish(fig, ax, 'Figure 5.1  The chemistry is derived, not read. That is what sanitisation does.')
+```
+
+Why should you care about a step that normally just works? Two reasons. When a public file has a few thousand records that fail, knowing which part of sanitisation rejected them is the difference between dropping them and rescuing them on purpose. And when two programs disagree about a molecule, this is usually where the disagreement begins.
+
+The chapter opens sanitisation up and runs it in pieces. Then it rescues molecules that fail. Then it edits molecules atom by atom, draws them so a reader learns something from the picture, and attaches data to them so the data survives the rest of your pipeline.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -34,7 +71,7 @@ OCEAN, CORAL, SAGE, PLUM = "#0b5d8a", "#ef6a4c", "#5a9e6f", "#7a3b6e"
 
 ## What sanitisation actually does
 
-Parse a SMILES with sanitisation switched off and you get the bare graph: atoms and bonds exactly as written, with none of the chemistry worked out. Comparing that molecule with the sanitised one shows what the step contributes.
+The easiest way to see what sanitisation contributes is to switch it off. Pass `sanitize=False` and you get the bare graph: the atoms and bonds exactly as written, with no chemistry worked out. Put that molecule beside a normal one and the difference is the step's whole contribution.
 
 ```{code-cell} ipython3
 smi = "c1ccccc1C(=O)O"            # benzoic acid, written aromatic
@@ -59,7 +96,9 @@ def snapshot(mol, label):
 pd.DataFrame([snapshot(raw, "unsanitised"), snapshot(san, "sanitised")]).set_index("molecule").T
 ```
 
-The unsanitised molecule knows that atom 0 was written in lower case, so it is flagged aromatic, but it has no ring information, no hybridisation and no hydrogen count: those are *derived* properties, and deriving them is sanitisation's job. Run it explicitly and you can choose which parts to do.
+Compare the two columns. The unsanitised molecule knows that atom 0 was typed in lower case, so it is flagged aromatic. Beyond that it knows nothing: no ring count, no hybridisation, no hydrogen count. Those are *derived*, and deriving them is sanitisation's job.
+
+Sanitisation is not one action but a short list of them, and you can run them one at a time.
 
 ```{code-cell} ipython3
 operations = {
@@ -81,7 +120,31 @@ for name, flag in operations.items():
           f"implicitH={ask(a.GetNumImplicitHs)}")
 ```
 
-Read it as a sequence of derivations. Ring perception comes first, because aromaticity cannot be assigned without knowing the rings. Kekulisation then assigns alternating single and double bonds, which is why the aromatic flag drops away and `SANITIZE_SETAROMATICITY` has to put it back. `SANITIZE_PROPERTIES` is the valence check, the step that rejects a pentavalent carbon. Hybridisation and hydrogen counts come last. The `not computed` entries are worth noticing: several of these operations invalidate the ring cache, so a molecule part-way through sanitisation is in a state where perfectly ordinary questions have no answer. In normal use you call none of this, because `MolFromSmiles` runs the lot. It matters when a molecule fails, because then you want to know *which* operation failed.
+Read the output as a sequence, because each step depends on the one before.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 5.0, 'Sanitisation, one operation at a time')
+steps = [("find the rings", "aromaticity cannot be judged without them", cs.OCEAN),
+         ("kekulise", "assign alternating single and double bonds", cs.PLUM),
+         ("check valences", "reject a nitrogen with four bonds and no charge", cs.CORAL),
+         ("set aromaticity", "put the aromatic flags back", cs.SAGE),
+         ("hybridisation, hydrogens", "the last derived facts", cs.INK)]
+for k, (name, says, colour) in enumerate(steps):
+    y = 84 - 17 * k
+    cs.box(ax, 20, y, f"{k + 1}  {name}", w=32, h=13, colour=colour, bold=True, fontsize=9.5, wrap=30)
+    ax.text(39, y, says, va="center", fontsize=9.5, color=colour)
+    if k < 4:
+        cs.arrow(ax, (20, y - 6.5), (20, y - 10.5), width=1.6)
+cs.icon(ax, 88, 50, "warning", size=7, colour=cs.CORAL, label="step 3 is where most public records fail")
+cs.finish(fig, ax, 'Figure 5.2  Each operation depends on the one above it, which is why the order is fixed.')
+```
+
+Ring perception comes first, because aromaticity cannot be assigned without knowing the rings. Kekulisation then lays alternating single and double bonds around each aromatic ring, which is why the aromatic flag drops away for a moment and `SANITIZE_SETAROMATICITY` has to put it back. `SANITIZE_PROPERTIES` is the valence check: the step that asks whether this arrangement of bonds is possible. Hybridisation and hydrogen counts come last.
+
+The `not computed` entries are worth a second look. Several of these operations clear the ring cache, so a molecule caught part-way through sanitisation is in a state where perfectly ordinary questions have no answer.
+
+In normal use you call none of this, because `MolFromSmiles` runs the whole list. It matters when a molecule fails, because then you want to know *which* operation rejected it.
 
 ```{code-cell} ipython3
 problems = {"pentavalent nitrogen": "CN(C)(C)C",
@@ -98,11 +161,35 @@ for label, s in problems.items():
     print(f"{label:<38} {'OK' if int(failed) == 0 else f'failed at {failed}'}")
 ```
 
-`catchErrors=True` turns an exception into a returned flag naming the operation that failed, which is what you want inside a loop over a hundred thousand records. The two valence failures are caught by `SANITIZE_PROPERTIES`: `CN(C)(C)C` is a nitrogen with four single bonds and no charge, and the *tert*-butyl-like carbon has five. The five-membered all-carbon aromatic ring `c1cccc1` fails later, at `SANITIZE_KEKULIZE`, because no arrangement of single and double bonds satisfies five aromatic carbons — a different kind of error with a different remedy. The nitrogen's fix is chemical, not computational: it should have been written `C[N+](C)(C)C`.
+`catchErrors=True` is the flag that makes this usable in bulk. Instead of raising an exception that stops your loop, it returns the name of the operation that failed.
+
+The results group into three kinds of failure, and each has a different remedy.
+
+**A valence that cannot exist.** `CN(C)(C)C` is a nitrogen with four single bonds and no charge, which no nitrogen does. `c1ccccc1C(C)(C)(C)C` has a carbon with five. Both are caught by `SANITIZE_PROPERTIES`. The first has an obvious fix and the second does not: a four-bonded nitrogen is almost always a missing `+` charge, so it should have been written `C[N+](C)(C)C`.
+
+**A ring that cannot be kekulised.** `c1cccc1` is five aromatic carbons in a ring, and there is no way to lay alternating single and double bonds around it. This fails later, at `SANITIZE_KEKULIZE`.
+
+**Text that is not a molecule.** `hello` never reaches sanitisation at all. The parser rejects it first.
 
 ### Salvaging what you can
 
-Sometimes a record is wrong in a way you can repair, and throwing it away loses real data. The pattern is: parse without sanitising, fix the specific problem, then sanitise.
+Sometimes a record is wrong in a way you can repair, and throwing it away loses real data. The recipe has three steps, and the middle one is yours.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.9, 'Rescuing a record instead of dropping it')
+for x, text, says, colour in [(16, "parse with\nsanitize=False", "take the graph as written", cs.OCEAN),
+                              (50, "make one\nspecific repair", "a four-bonded neutral N gets a + charge", cs.CORAL),
+                              (84, "sanitise\nnow", "if it passes, keep it; if not, drop it", cs.SAGE)]:
+    cs.box(ax, x, 70, text, w=24, h=18, colour=colour, bold=True, wrap=22, fontsize=9.5)
+    cs.detail(ax, x, 59, says, colour=colour, wrap=26, fontsize=9)
+for x in (29, 63):
+    cs.arrow(ax, (x, 70), (36 if x == 29 else 70, 70), width=1.8)
+cs.tip(ax, 50, 36, "Repair only what you can verify. A rule that guesses puts invented chemistry in your data.", w=86)
+cs.finish(fig, ax, 'Figure 5.3  The repair is specific and recorded. Everything else is a guess.')
+```
+
+Below, the repair looks for a nitrogen with four bonds and no charge, which is nearly always a positive charge somebody forgot to type.
 
 ```{code-cell} ipython3
 def repair_quaternary_n(smiles):
@@ -124,7 +211,9 @@ for s in ["CN(C)(C)C", "CN(C)(C)CCO", "CCO"]:
     print(f"{s:<14} -> {Chem.MolToSmiles(repaired) if repaired else 'unrecoverable'}")
 ```
 
-Two records that `MolFromSmiles` would have returned `None` for are now usable choline-like cations. Repairs like this must be *specific*: a rule that guesses at a structure you cannot verify will put invented chemistry into your dataset. Fixing an obviously missing charge is reasonable; guessing which of two tautomers a depositor meant is not.
+Two records that `MolFromSmiles` would have thrown away are now usable cations, and ethanol passed through untouched, which is just as important: a repair rule that changes molecules that were never broken is worse than no rule at all.
+
+Keep repairs *specific*. Adding a missing charge is safe, because there was only one possible answer. Guessing which tautomer a depositor meant is not safe, because there were several, and your guess would become data.
 
 ```{admonition} ⚠️ Record every repair
 :class: warning
@@ -133,7 +222,9 @@ Keep a column saying which records were repaired and how, exactly as the standar
 
 ## Editing a molecule
 
-`Mol` objects are read-only. To change one you use an `RWMol`, which supports adding and removing atoms and bonds, or one of the higher-level functions that wrap it.
+A `Mol` object cannot be changed. If you want a different molecule you must build one.
+
+The low-level tool is `RWMol`, a read-write molecule that lets you add and remove atoms and bonds by index. It is powerful and easy to get wrong, because you are responsible for every index. There are higher-level functions for the common jobs, and you should prefer them.
 
 ```{code-cell} ipython3
 mol = Chem.MolFromSmiles("CCOc1ccccc1")        # phenetole
@@ -147,7 +238,9 @@ Draw.MolsToGridImage([mol, edited], legends=["phenetole", "after RWMol edit"],
                      molsPerRow=2, subImgSize=(250, 200))
 ```
 
-Index 4 was an aromatic CH; adding a chlorine to it gives a chloro-phenetole, and sanitisation afterwards fixes the hydrogen count. For common edits there are shortcuts that are harder to get wrong.
+Index 4 was an aromatic carbon with one hydrogen on it. Adding a chlorine there gives a chloro-phenetole, and the sanitisation afterwards quietly drops the hydrogen count on that carbon from one to zero.
+
+Notice what made this work: you had to know that index 4 was the atom you wanted. Change the input SMILES and index 4 is a different atom. That fragility is why the following shortcuts, which find their target by pattern rather than by number, are usually the better choice.
 
 ```{code-cell} ipython3
 paracetamol = Chem.MolFromSmiles("CC(=O)Nc1ccc(O)cc1")
@@ -171,7 +264,15 @@ Draw.MolsToGridImage([paracetamol, methylated, stripped],
                      molsPerRow=3, subImgSize=(230, 190))
 ```
 
-Three outcomes, and the third is the lesson. Replacing the phenol gives methoxyacetanilide, because the replacement fragment's first atom is used as the join. Deleting the carboxylic acid from aspirin leaves phenyl acetate, which is a real molecule and a useful scaffold. The last call looks reasonable and produces two disconnected fragments: the query matched four atoms including the nitrogen that was attached to the ring, and the replacement had no way of knowing which of its own atoms should take over that bond. When a replacement spans the point of attachment, give `replacementConnectionPoint` explicitly or build the product with `molzip` instead — and always check the output for a dot.
+Three outcomes, and the third is the lesson.
+
+The first worked: replacing the phenol's `OH` with `OC` gives methoxyacetanilide. It joined in the right place because the replacement fragment's *first* atom is the one used for the join.
+
+The second worked too: deleting the carboxylic acid from aspirin leaves phenyl acetate, a real molecule and a useful scaffold.
+
+The third looks just as reasonable and produced `NC(=O)C(F)(F)F.Oc1ccccc1` — two separate pieces, as the dot in the middle tells you. The query had matched four atoms, including the nitrogen that was attached to the ring, and the replacement fragment had no way of knowing which of its own atoms should take over that bond. So it took over none, and the molecule fell apart.
+
+Whenever a replacement spans the point of attachment, either name the joining atom with `replacementConnectionPoint` or build the product with `molzip`. And whatever you do, check the output for a dot.
 
 Combining molecules is the other half, and is how virtual libraries are built (Chapter 7):
 
@@ -183,11 +284,24 @@ for r_smiles in ["C[*:1]", "CC(C)[*:1]", "FC(F)(F)[*:1]"]:
     print(f"{r_smiles:<14} -> {Chem.MolToSmiles(joined)}")
 ```
 
-`molzip` connects atoms carrying the same map number, which keeps the chemistry explicit and avoids the index bookkeeping that makes `RWMol` code fragile.
+`molzip` joins atoms that carry the same map number. The `[*:1]` in each fragment is a labelled socket, and the function plugs together the sockets with matching labels.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.9, 'molzip joins labelled sockets, not numbered atoms')
+cs.molecule(ax, 18, 66, "c1ccc(cc1)C", w=22, h=26, label="core with a socket [*:1]")
+ax.text(32, 66, "+", ha="center", va="center", fontsize=18, color=cs.INK)
+cs.molecule(ax, 46, 66, "CC(C)C", w=18, h=24, label="R-group with [*:1]")
+cs.arrow(ax, (58, 66), (68, 66), label="molzip", label_offset=5)
+cs.molecule(ax, 84, 66, "CC(C)c1ccccc1", w=26, h=28, label="one molecule")
+cs.tip(ax, 50, 26, "No atom indices anywhere, so the code does not break when the input changes.", w=80)
+cs.finish(fig, ax, 'Figure 5.4  The labels do the bookkeeping that RWMol would make you do by hand.')
+```
+
 
 ## Drawing so that the picture says something
 
-A default drawing is fine for checking a structure. A drawing for a reader needs three things: a consistent orientation, a highlight that answers the question being asked, and no clutter.
+A default drawing is fine for checking that you built what you meant to build. A drawing for a reader is a different thing, and it needs three qualities: every molecule in the same orientation, a highlight that answers the question being asked, and nothing else on the page.
 
 ```{code-cell} ipython3
 series = ["CC(=O)Nc1ccc(O)cc1", "CC(=O)Nc1ccc(OC)cc1", "CC(=O)Nc1ccc(Cl)cc1",
@@ -202,7 +316,7 @@ Draw.MolsToGridImage(mols, legends=["4-OH", "4-OMe", "4-Cl", "4-CF3"],
                      highlightAtomLists=[list(m.GetSubstructMatch(core)) for m in mols])
 ```
 
-Aligning every member of a series to the same core is the single biggest improvement you can make to a figure of analogues: the eye then compares the substituents instead of re-reading each skeleton. The highlight marks the shared core, so the difference is what stands out.
+Aligning a series to a common core is the single biggest improvement you can make to a figure of analogues. Drawn any old way, your reader re-reads the skeleton four times before noticing the one group that differs. Aligned, the skeleton registers once and the eye goes straight to the difference. The highlight marks the part they all share, so what stands out is what varies.
 
 ```{code-cell} ipython3
 def annotated(mol, values, legend="", size=(420, 320)):
@@ -223,7 +337,9 @@ charges = [a.GetDoubleProp("_GasteigerCharge") for a in m.GetAtoms()]
 annotated(m, charges, legend="paracetamol: Gasteiger partial charges")
 ```
 
-The two oxygens and the nitrogen carry the negative charge, their neighbouring carbons the compensating positive — which is the pattern that makes the amide a hydrogen-bond acceptor and the phenol a donor. Writing per-atom numbers onto a structure is the clearest way to present any atom-level quantity, and in Chapter 20 the same function will display a model's atom-level attributions.
+Read the numbers around the molecule. The two oxygens and the nitrogen are negative; the carbons next to them are positive, because those atoms pulled electron density away. That pattern is exactly why the amide oxygen accepts a hydrogen bond and the phenol hydrogen donates one.
+
+Writing a number beside each atom is the clearest way to show any atom-level quantity. Keep the function: in Chapter 20 it will show a model's own explanation of its prediction, one atom at a time.
 
 ## Properties: carrying data on a molecule
 
@@ -243,7 +359,9 @@ print("after SMILES round trip:",
       Chem.MolFromSmiles(Chem.MolToSmiles(m)).HasProp("source"))
 ```
 
-Properties survive a copy and die in a round trip through SMILES, which is the single most common way a dataset loses its identifiers halfway through a script. Two defences: carry the identifier in a DataFrame column rather than only on the molecule, and, when you must pickle molecules, tell RDKit to include the properties.
+Read the last two lines together. A copy keeps the properties. A trip out to SMILES and back loses them, because a SMILES string has nowhere to put them. This is the most common way a dataset loses its identifiers halfway through a script, and nothing warns you.
+
+Two defences. Keep the identifier in a DataFrame column, not only on the molecule, as Chapter 8 does throughout. And when you save molecules with pickle, tell RDKit to include the properties.
 
 ```{code-cell} ipython3
 import pickle

@@ -14,9 +14,40 @@ kernelspec:
 Uses Chapters 1–7 and introduces the scikit-learn interface that Module 4 relies on.
 ```
 
-Everything so far has been done to a handful of molecules in a notebook cell. Real work is done to tens of thousands, repeatedly, by more than one person, over months — and the thing that decides whether such a project produces a reproducible result is rarely the model. It is whether the step between structures and numbers can be run again and give the same numbers, whether a molecule that fails featurisation is noticed, and whether you can still say, six months later, which row of the feature matrix was which compound.
+Everything so far has been done to a handful of molecules in a notebook cell. Real work is done to tens of thousands of them, repeatedly, by more than one person, over months.
 
-This chapter builds that step properly. A featuriser becomes a scikit-learn transformer, so it can go inside a pipeline and be fitted and applied with the same discipline as any other preprocessing — which, as Chapter 14 will show, is what keeps information from the test set leaking into the training set. Failures are handled explicitly, identity is carried alongside the features, results are cached, and the whole thing is versioned so that a number can be traced to the code that produced it.
+What decides whether such a project produces a result anyone can reproduce? Rarely the model. Usually three humbler things: whether the step between structures and numbers gives the same numbers when run again, whether a molecule that failed is noticed, and whether you can still say in six months which row of the matrix was which compound.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'The three ways a feature matrix goes wrong')
+for y, picture, head, says, colour in [(80, "clock", "it changes", "run it again next month and the numbers differ", cs.CORAL),
+                                       (50, "warning", "it fails quietly", "a molecule that could not be featurised became a row of zeros", cs.CORAL),
+                                       (20, "person", "it loses its labels", "nobody can say which row was which compound", cs.CORAL)]:
+    cs.icon(ax, 11, y, picture, size=7, colour=colour)
+    cs.box(ax, 38, y, head, w=26, h=14, colour=colour, bold=True, fontsize=11)
+    ax.text(54, y, cs._wrap(says, 36), va="center", fontsize=9.5, color=cs.INK)
+cs.finish(fig, ax, 'Figure 8.1  None of these raises an error. All three invalidate everything downstream.')
+```
+
+This chapter builds the step properly. The featuriser becomes a scikit-learn transformer, so it can sit inside a pipeline and be fitted and applied with the same discipline as any other preprocessing. (Chapter 19 shows why that discipline is what keeps the test set from leaking into the training set.) Failures are handled on purpose, identity travels beside the features, results are cached, and the settings are hashed so that a number can be traced back to the code that produced it.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -40,7 +71,9 @@ rng = np.random.default_rng(20261223)
 
 ## A featuriser that is a transformer
 
-scikit-learn's convention is simple: a class with `fit` and `transform`. Writing a featuriser this way costs a few lines and buys cross-validation, pipelines and grid search for free.
+scikit-learn has one convention, and it is simple: a class with a `fit` method and a `transform` method.
+
+`fit` looks at data and remembers something. `transform` uses what was remembered to convert data. Writing your featuriser this way costs a few extra lines and buys pipelines, cross-validation and grid search for nothing.
 
 ```{code-cell} ipython3
 DESCRIPTORS = ["MolWt", "MolLogP", "TPSA", "NumHDonors", "NumHAcceptors",
@@ -89,7 +122,9 @@ pd.DataFrame(X, columns=feat.get_feature_names_out(),
              index=["aspirin", "paracetamol", "broken", "caffeine"]).round(2)
 ```
 
-The broken row is all `NaN` rather than a crash, which is the right default for a loop over a public file. What you do with it is a decision, not an accident: drop the row, impute, or stop and look. An imputer in the pipeline makes the choice explicit.
+Look at the broken row. It is all `NaN`, not an exception, which is the right default when you are looping over a public file where a few records are always unparseable.
+
+But `NaN` is not an answer; it is a deferred question. You have three choices: drop the row, fill in a value, or stop and look at the molecule. Make the choice in code so that it is visible, which is what putting an imputer in the pipeline does.
 
 ```{code-cell} ipython3
 pipeline = Pipeline([
@@ -102,7 +137,26 @@ print("shape:", Xp.shape, " any NaN left:", bool(np.isnan(Xp).any()))
 print("column means after scaling:", np.round(Xp.mean(axis=0), 3)[:6], "...")
 ```
 
-The important property of this pipeline is not convenience. It is that `fit` and `transform` are separate: the imputer's medians and the scaler's means come from the data you fit on, and are then *applied* to anything you transform later. A script that scales the whole dataset before splitting has already let the test set influence the training set, which is the leakage of Chapter 19 in its most common form.
+The important property of this pipeline is not that it is tidy. It is that `fit` and `transform` are separate.
+
+The imputer's medians and the scaler's means and standard deviations are learned during `fit`, from the training data alone. They are then *applied*, unchanged, to anything you transform later.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Why fit and transform are separate')
+cs.icon(ax, 11, 78, "tick", size=4.4, colour=cs.SAGE)
+cs.box(ax, 36, 78, "fit on the training rows", w=28, h=13, colour=cs.SAGE, bold=True, wrap=28)
+cs.arrow(ax, (50, 78), (60, 78), colour=cs.SAGE, label="learns the means", label_offset=5)
+cs.box(ax, 80, 78, "transform both sets with them", w=28, h=13, colour=cs.SAGE, wrap=28)
+cs.icon(ax, 11, 40, "cross", size=4.4, colour=cs.CORAL)
+cs.box(ax, 36, 40, "scale everything, then split", w=28, h=13, colour=cs.CORAL, bold=True, wrap=28)
+cs.arrow(ax, (50, 40), (60, 40), colour=cs.CORAL, label="the mean knew the test set", label_offset=-6)
+cs.box(ax, 80, 40, "a score that is too good to be true", w=28, h=13, colour=cs.CORAL, wrap=28)
+cs.tip(ax, 50, 14, "This is leakage, and it is the most common form of it. Chapter 19 measures the damage.", w=86)
+cs.finish(fig, ax, 'Figure 8.2  The whole point of a pipeline: nothing learned from data the model should not have seen.')
+```
+
+A script that scales the whole dataset and splits afterwards has already let the test set influence the training set. The score goes up and means less.
 
 ### A fingerprint featuriser
 
@@ -143,7 +197,9 @@ F = fp_feat.transform(smiles)
 print("matrix:", F.shape, " bits set per molecule:", F.sum(axis=1), " valid:", fp_feat.valid_)
 ```
 
-Note that a failed molecule here becomes an all-zero row, not a `NaN` row, because a fingerprint matrix is integer. An all-zero fingerprint is a *valid-looking* row that means nothing, and a model will happily train on it — so the `valid_` flag is not decoration. Carry it and use it.
+Look carefully at the failed molecule. It became a row of zeros, not a row of `NaN`, because a fingerprint matrix holds integers.
+
+That is a far more dangerous kind of failure. A row of `NaN` stops a model from training and demands attention. A row of zeros is a perfectly valid-looking fingerprint that happens to mean nothing, and a model will train on it without complaint, learning that this compound resembles nothing else in the set. So the `valid_` flag is not decoration. Carry it and use it.
 
 ```{admonition} ⚠️ Silent failure has a shape
 :class: warning
@@ -152,7 +208,11 @@ Descriptor failures look like `NaN` and are hard to miss. Fingerprint failures l
 
 ## Keeping identity beside the features
 
-A feature matrix is an anonymous block of numbers. The moment you filter, sort or drop rows, the link to the compounds is at risk, and a model trained on mismatched rows and labels produces a plausible-looking result that is pure noise.
+A feature matrix is an anonymous block of numbers. Nothing in it says which row was which compound.
+
+That is fine until the first time you drop a row. Drop one from the features and not from the labels, and every row below the gap is now paired with the wrong answer. The model trains, the score looks ordinary, and the result is noise. Nothing in the output will tell you.
+
+The cure is to keep the identifiers attached to the matrix, so that pandas lines the rows up for you and refuses when it cannot.
 
 ```{code-cell} ipython3
 # Synthetic data: 12 compounds with one deliberate failure, written for this example.
@@ -180,7 +240,9 @@ print(dropped.to_string(index=False))
 features.head(3).round(2)
 ```
 
-The feature matrix is indexed by compound ID. Every later operation — merging labels, splitting, predicting, plotting an outlier — can be traced back to a compound, and a join on the index will refuse to line up the wrong rows instead of silently doing so. This single habit prevents a whole class of error that is otherwise almost undetectable.
+The matrix is indexed by compound ID, and the dropped record is reported rather than silently missing.
+
+From here on, every operation can be traced back to a compound: merging labels, splitting, predicting, pointing at an outlier in a plot and asking what it is. A join on the index lines rows up by name instead of by position, and fails loudly when it cannot. This one habit prevents a class of error that is otherwise nearly undetectable.
 
 ## Caching, and how long things take
 
@@ -231,7 +293,11 @@ print(f"first pass {1000 * first:.0f} ms ({cached.misses_} computed, {cached.hit
 print(f"second pass {1000 * second:.0f} ms — {first / second:.0f}x faster")
 ```
 
-Two things to notice. The cache key is the *canonical* SMILES, so the two spellings of aspirin and the two of ethanol hit the same entry even on the first pass — the de-duplication of Chapter 1 paying for itself in compute. And the second pass is several times faster. For descriptors, which cost milliseconds, that saving is a convenience; put a conformer generator inside the same wrapper, where one molecule costs seconds, and the same few lines turn a repeated cross-validation from impractical into routine.
+Two things to notice.
+
+The key is the *canonical* SMILES, so the two spellings of aspirin and the two of ethanol landed on the same entry even on the first pass: 13 computed, 17 served from cache. That is Chapter 1's canonicalisation paying for itself in compute time.
+
+And the second pass was five times faster. For descriptors, which cost milliseconds, that is a convenience. Put Chapter 6's conformer generator inside the same wrapper, where cholesterol alone took nearly eight seconds, and the same few lines turn a repeated cross-validation from impractical into routine.
 
 For a real project the cache lives on disk rather than in memory. The pattern is the same: canonical SMILES plus a hash of the featuriser's settings as the key, so that changing the fingerprint radius does not silently return the old numbers.
 
@@ -250,7 +316,9 @@ for f in [DescriptorFeaturiser(), DescriptorFeaturiser(names=("MolWt", "TPSA")),
     print(f"{featuriser_fingerprint(f)}  {f}")
 ```
 
-Five configurations, five different keys. Write that hash into the file name of any cached matrix and into the metadata of any model you train, and the question "which features was this trained on?" has an answer rather than a guess.
+Five configurations, five different keys. Change the fingerprint radius and the key changes, so the cache cannot hand back the old numbers under the new settings.
+
+Write that hash into the file name of any cached matrix, and into the metadata of any model you train. Then the question "which features was this model trained on?" has an answer instead of a guess. Chapter 23 builds this into a full record of a run.
 
 ## Testing a pipeline before you trust it
 

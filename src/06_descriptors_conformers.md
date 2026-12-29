@@ -14,9 +14,45 @@ kernelspec:
 Uses Chapters 1–5. The output of this chapter is the input to every model in the book.
 ```
 
-A model cannot read a molecule; it reads a row of numbers. **Descriptors** are those numbers: quantities computed from a structure that stand in for size, polarity, flexibility, shape or electronic character. Two hundred of them come out of one RDKit call, and that ease is a trap, because descriptors are not interchangeable. Some depend only on the graph and are therefore defined for any structure you can parse. Others describe a three-dimensional shape, which means they are not properties of the molecule at all but of a *conformation* you had to generate, and the number changes if you generate a different one.
+A model cannot read a molecule. It reads a row of numbers. **Descriptors** are those numbers: quantities computed from a structure that stand in for size, polarity, flexibility, shape or electronic character.
 
-This chapter computes descriptors in bulk, draws the line between 2D and 3D clearly, generates conformers properly with RDKit's ETKDG method, refines and ranks them with a force field, and then shows what happens to a 3D descriptor when the conformer changes — and what to do about it. Chapter 9 returns to what each descriptor family measures; the business here is getting the numbers right in the first place.
+One RDKit call produces more than two hundred of them, and that ease is a trap. Descriptors are not all the same kind of thing. The difference that matters is this one.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.8, 'Two kinds of descriptor, and only one is safe to quote')
+cs.molecule(ax, 15, 70, "CC(C)Cc1ccc(cc1)C(C)C(=O)O", w=26, h=26, label="ibuprofen, as a graph")
+cs.arrow(ax, (30, 74), (42, 84), curve=.1, colour=cs.OCEAN)
+cs.arrow(ax, (30, 66), (42, 50), curve=-.1, colour=cs.CORAL)
+cs.box(ax, 62, 84, "2D: computed from the graph alone", w=34, h=15, colour=cs.OCEAN, bold=True, wrap=34)
+cs.detail(ax, 62, 74, "weight, TPSA, rotatable bonds — one molecule, one answer, every time", colour=cs.OCEAN, wrap=44)
+cs.box(ax, 62, 50, "3D: computed from a shape you generated", w=34, h=15, colour=cs.CORAL, bold=True, wrap=34)
+cs.detail(ax, 62, 40, "radius of gyration, asphericity — a different shape gives a different number", colour=cs.CORAL, wrap=44)
+cs.icon(ax, 90, 84, "tick", size=5, colour=cs.SAGE)
+cs.icon(ax, 90, 50, "warning", size=6, colour=cs.CORAL)
+cs.finish(fig, ax, 'Figure 6.1  A 2D descriptor describes the molecule. A 3D descriptor describes one pose of it.')
+```
+
+A 2D descriptor depends only on the graph, so it is defined for anything you can parse and it never changes. A 3D descriptor depends on coordinates, and the molecule did not come with any. Your software had to invent them. Invent a different arrangement and the number moves.
+
+This chapter computes descriptors in bulk, draws that line clearly, generates conformers properly with RDKit's ETKDG method, ranks them by energy with a force field, and then measures how much a 3D descriptor actually moves when the conformer changes. Chapter 9 returns to what each family of descriptors measures; the business here is getting the numbers right in the first place.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -60,9 +96,16 @@ desc[["MolWt", "MolLogP", "TPSA", "NumHDonors", "NumHAcceptors",
       "NumRotatableBonds", "RingCount", "FractionCSP3"]].round(2)
 ```
 
-Eight columns worth reading out of more than two hundred. Molecular weight and the hydrogen-bond counts are self-explanatory. `MolLogP` is a predicted octanol–water partition coefficient — an estimate of how oily a molecule is, computed by summing atom contributions. `TPSA`, the topological polar surface area, adds up the surface contributed by polar atoms. `FractionCSP3` is the share of carbons that are sp³, a crude measure of three-dimensionality. The table already separates the molecules sensibly: cholesterol is heavy, greasy and almost entirely sp³; glucose and metformin are small and extremely polar; caffeine sits in between.
+Two hundred and seventeen columns came back. Eight of them are worth reading now.
 
-Two practical points before you use a matrix like this. Some descriptors fail on some molecules and return `NaN` or an infinity, and a model will not train on those.
+- **MolWt** is the molecular weight, and the hydrogen-bond donor and acceptor counts are what they sound like.
+- **MolLogP** estimates how oily a molecule is: how it would divide itself between octanol and water. It is computed by adding up a contribution from each atom, so it is a prediction, not a measurement.
+- **TPSA**, the topological polar surface area, adds up the surface contributed by the polar atoms, mostly nitrogens and oxygens. It stands in for how hard it is for a molecule to cross a membrane.
+- **FractionCSP3** is the share of carbons that are sp³, a rough measure of how three-dimensional a molecule is. Flat aromatic compounds score near zero.
+
+The eight columns already sort the molecules the way a chemist would. Cholesterol is heavy, greasy and almost all sp³. Glucose and metformin are small and extremely polar. Caffeine sits in between.
+
+Two practical points before you feed a matrix like this to a model. First, some descriptors fail on some molecules and return `NaN` or an infinity, and a model will not train on those.
 
 ```{code-cell} ipython3
 bad_columns = desc.columns[desc.isna().any() | np.isinf(desc.select_dtypes("number")).any()]
@@ -71,11 +114,13 @@ print("constant columns (no information):",
       int((desc.nunique() == 1).sum()), "of", desc.shape[1])
 ```
 
-And some are redundant by construction: RDKit reports several variants of the same idea, so a matrix of 200 descriptors contains far fewer than 200 independent facts. Chapter 9 measures that redundancy and Chapter 14 deals with it.
+Nothing failed here, but 68 of the 217 columns are the same value for all eight molecules. A column that never varies tells a model nothing.
+
+Second, many descriptors are near-copies of each other. RDKit reports several variants of one idea, so a matrix of 217 columns holds far fewer than 217 independent facts. Chapter 9 measures that overlap and Chapter 14 deals with it.
 
 ## The line between 2D and 3D
 
-Everything above was computed from the graph alone. A **3D descriptor** needs coordinates, and asking for one without a conformer is an error rather than a default.
+Everything above came from the graph alone. A **3D descriptor** needs coordinates, and RDKit refuses to invent them quietly: ask for one without a conformer and you get an error. That refusal is a kindness, because the alternative would be a number with nothing behind it.
 
 ```{code-cell} ipython3
 ibuprofen = Chem.MolFromSmiles(probe["ibuprofen"])
@@ -95,7 +140,29 @@ for name, fn in [("NPR1", rdMolDescriptors.CalcNPR1), ("NPR2", rdMolDescriptors.
     print(f"  {name:<22} {fn(mol3d):.3f}")
 ```
 
-The normalised principal moments of inertia, NPR1 and NPR2, are the standard way to describe molecular shape in one picture. Plotted against each other they fill a triangle whose corners are a rod at (0, 1), a flat disc at (0.5, 0.5) and a sphere at (1, 1). The radius of gyration measures spread, asphericity how far the mass distribution departs from a sphere, and the plane-of-best-fit distance (PBF) how flat the molecule is.
+Those five numbers describe a shape, so it helps to know what shapes they describe.
+
+NPR1 and NPR2 are the **normalised principal moments of inertia**. Spin a molecule about each of its three axes: the moments say how hard each spin is, and normalising leaves two numbers that place any shape inside one triangle.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.8, 'The shape triangle: where a molecule sits between rod, disc and sphere')
+import numpy as np
+tri = np.array([[20, 20], [52, 80], [84, 20]])
+ax.fill(tri[:, 0], tri[:, 1], color="#dceaf4", zorder=1)
+ax.plot(list(tri[:, 0]) + [20], list(tri[:, 1]) + [20], color=cs.OCEAN, lw=2, zorder=2)
+for (x, y), (mx, my), name, smiles in [((20, 20), (14, 33), "rod", "C#CC#CC#C"), ((52, 80), (72, 86), "disc", "c1ccc2ccccc2c1"),
+                                       ((84, 20), (90, 33), "sphere", "CC(C)(C)C(C)(C)C")]:
+    cs.molecule(ax, mx, my, smiles, w=17, h=13, labels=False)
+    ax.text(x, y - 6, name, ha="center", fontsize=10.5, color=cs.OCEAN, fontweight="bold", zorder=6)
+    ax.scatter([x], [y], s=70, color=cs.OCEAN, zorder=6)
+ax.scatter([46], [41], s=170, color=cs.CORAL, edgecolors="white", zorder=5)
+ax.text(49, 41, "most drug-sized molecules land in here", va="center", fontsize=9.5, color=cs.CORAL, zorder=6)
+cs.detail(ax, 52, 14, "the corners are ideal shapes; nothing real reaches them", wrap=60, fontsize=9)
+cs.finish(fig, ax, 'Figure 6.2  NPR1 against NPR2. Every molecule falls somewhere in this triangle.')
+```
+
+The other three are simpler. The **radius of gyration** says how far the mass sits from the centre, so it measures spread. **Asphericity** says how far the molecule is from being a ball. The **plane-of-best-fit distance** says how flat it is: fit the best plane through the atoms and measure how far they stray from it.
 
 ```{admonition} ⚠️ A 3D descriptor is a property of a conformer
 :class: warning
@@ -104,7 +171,9 @@ Quote a 3D descriptor and you are quoting a number about one arrangement of atom
 
 ## Generating conformers properly
 
-RDKit's **ETKDG** method generates conformers by distance geometry, corrected with torsion preferences learned from crystal structures {cite:p}`riniker2015`. Three things decide whether you get a usable ensemble: hydrogens, the number of conformers, and the seed.
+How does a program turn a flat graph into a three-dimensional shape? RDKit's **ETKDG** method does it in two moves. First, distance geometry: it works out how far every pair of atoms must be from every other, given the bonds, and finds positions that satisfy those distances. Then it corrects the result using torsion angles measured in real crystal structures, because pure geometry is happy to produce arrangements that chemistry never adopts {cite:p}`riniker2015`.
+
+Three choices decide whether you get a usable set of shapes: hydrogens, how many conformers, and the random seed.
 
 ```{code-cell} ipython3
 def conformers(smiles, n_confs=None, seed=0xC0FFEE, prune=0.5):
@@ -130,9 +199,15 @@ for name in ["aspirin", "ibuprofen", "cholesterol"]:
           f"{int((rel < 3).sum())} within 3 kcal/mol of it")
 ```
 
-Three points of craft are in that function. **Hydrogens must be explicit** before embedding, because the geometry depends on them; a conformer generated without them is wrong, and this is the most common mistake in 3D cheminformatics code. **The number of conformers should scale with flexibility**: a rigid molecule needs a handful, a chain with ten rotatable bonds needs hundreds, and the rule of thumb above is a starting point rather than a law. **The seed makes the result reproducible** — without it, the same script gives different numbers on different days, and the fact that this is rarely noticed says something uncomfortable about how often 3D descriptors are checked.
+Three points of craft are built into that function, and all three are commonly got wrong.
 
-`pruneRmsThresh` throws away conformers that are near-duplicates of ones already found, which is why the counts above are lower than the numbers requested. The MMFF refinement then relaxes each one to a local minimum and returns its energy, so the ensemble can be ranked.
+**Add the hydrogens first.** Geometry depends on them. A conformer generated from the heavy atoms alone is simply wrong, and this is the most frequent mistake in 3D cheminformatics code. The `Chem.AddHs` call is not optional.
+
+**Scale the number of conformers with flexibility.** A rigid molecule has few shapes to find; a chain with ten rotatable bonds has an enormous number. The rule of thumb in the function (50, 200 or 300 by rotatable-bond count) is a starting point, not a law.
+
+**Set the seed.** Without one, the same script gives different numbers on different days. The fact that this is rarely noticed says something uncomfortable about how often 3D descriptors get checked.
+
+Two more settings do quiet work. `pruneRmsThresh` discards a new conformer that is nearly the same shape as one already found, which is why the counts printed above are far below the numbers requested: ibuprofen kept 11 of 50, and aspirin just 2. Then `MMFFOptimizeMoleculeConfs` relaxes each surviving shape downhill to its nearest local minimum and reports its energy, so the set can be ranked from most to least stable.
 
 ```{code-cell} ipython3
 mol, energies, _ = conformers(probe["ibuprofen"])
@@ -159,7 +234,13 @@ print(f"{int(np.searchsorted(np.cumsum(weights), 0.9)) + 1} conformers carry 90%
       f"Boltzmann weight, out of {len(rel)} kept")
 ```
 
-The right-hand curve is the useful one, and for ibuprofen it makes a point that cuts both ways. Its surviving conformers lie within a couple of kcal/mol of each other, so the population is genuinely spread over most of them — no single structure is "the" conformer of ibuprofen at room temperature. For a molecule with a deeper energy landscape the same curve rises almost vertically, and one or two structures carry everything. Either way, averaging a descriptor over every conformer you generated, including any left high in energy, weights nonsense equally with chemistry. Take the lowest-energy conformer, or Boltzmann-weight, or restrict to an energy window — and say which you did.
+The right-hand curve is the one to study. It asks: if you had a flask of this molecule at room temperature, how many of these shapes would actually be occupied?
+
+The answer comes from the Boltzmann factor, `exp(-E / kT)`. At 298 K, `kT` is about 0.6 kcal/mol, so a shape 1 kcal/mol above the best is roughly five times rarer, and one 3 kcal/mol above it is rarer still but not absent.
+
+For ibuprofen, eight of the eleven conformers are needed to account for 90 % of the population. No single structure is "the" conformer of ibuprofen; the molecule is genuinely wandering between many. For a molecule with a deeper energy well the same curve would rise almost vertically, with one or two shapes carrying everything.
+
+Either way, do not average a descriptor over every conformer you happened to generate, because that gives a high-energy shape nobody adopts the same weight as the one everybody does. Take the lowest-energy conformer, or weight by the Boltzmann factor, or keep only an energy window. Any of the three is defensible. Not saying which you did is not.
 
 ## Shape, and how much it moves
 
@@ -186,7 +267,15 @@ summary = shapes.groupby("molecule").agg(
 summary.round(3)
 ```
 
-Read the `Rg_spread` column. For aspirin, a rigid molecule, the radius of gyration barely moves between conformers, so quoting a single value is harmless. For ibuprofen and cholesterol it moves by an amount comparable to the difference *between* molecules — which means a model fed one conformer's value is partly learning which conformer your script happened to generate. That is not a reason to avoid 3D descriptors; it is a reason to generate an ensemble, to choose an aggregation deliberately, and to report it.
+Read the `Rg_spread` column, which is the gap between the largest and smallest radius of gyration among one molecule's own conformers.
+
+Aspirin: 0.001. It is rigid, every conformer is much the same size, and quoting a single value is harmless.
+
+Nicotine: 0.013. Still small.
+
+Ibuprofen: 0.222. Cholesterol: 0.853.
+
+Now compare those last two numbers with the gap *between* molecules: aspirin sits at 2.43 and cholesterol at 4.94. Cholesterol's own conformers vary by nearly a sixth of the distance between two quite different compounds. Feed one conformer's value to a model and part of what the model learns is which shape your script happened to generate that day. That is not a reason to avoid 3D descriptors; it is a reason to generate an ensemble, to choose an aggregation deliberately, and to report it.
 
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(6.2, 5.4))
