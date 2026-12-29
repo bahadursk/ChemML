@@ -14,9 +14,44 @@ kernelspec:
 The chapter that decides whether anyone should believe your model. Longer than the others in this module, deliberately.
 ```
 
-A model produces a number for every molecule you give it, including molecules it has no business being asked about. It cannot refuse, and it does not flinch. Everything in this chapter exists to put that honesty back in by hand: to make the reported error a fair estimate of what will happen next, and to make the model able to say, for a particular compound, "this one is outside what I was taught".
+A model produces a number for every molecule you give it, including molecules it has no business being asked about. Hand a solubility model a protein fragment, an inorganic salt or a dye unlike anything it was trained on, and it will answer with the same four decimal places it uses for aspirin. It cannot refuse, and it does not flinch.
 
-Two ideas do the work. **Validation discipline** is the separation of three jobs — fitting parameters, choosing between models, and estimating performance — so thoroughly that no information leaks from the last into the first two. The **applicability domain** is the region of chemical space where that estimate applies. A model without a stated domain is a model whose error bar is a fiction, and regulators, reviewers and colleagues are all entitled to ask for one {cite:p}`sahigara2012`.
+Everything in this chapter exists to put that honesty back in by hand. Two ideas do the work.
+
+**Validation discipline** is the separation of three jobs — fitting parameters, choosing between models, estimating performance — so thoroughly that nothing leaks from the last into the first two.
+
+**The applicability domain** is the region of chemical space where that estimate applies. A model without a stated domain is a model whose error bar is a fiction, and regulators, reviewers and colleagues are all entitled to ask for one {cite:p}`sahigara2012`.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'The two questions this chapter answers')
+cs.box(ax, 27, 82, "Is the reported error honest?", w=44, h=12, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 82, "Does it apply to THIS compound?", w=44, h=12, colour=cs.CORAL, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 64, "keep fitting, choosing and estimating apart", colour=cs.OCEAN, wrap=34, fontsize=9.5)
+cs.detail(ax, 75, 64, "state where the model was taught, and where it was not", colour=cs.CORAL, wrap=34, fontsize=9.5)
+cs.molecule(ax, 22, 40, "CC(=O)Oc1ccccc1C(=O)O", w=26, h=20, label="inside: many relatives in training")
+cs.molecule(ax, 70, 40, "CCCCCCCCCCCCCCCCCCCC(=O)O", w=34, h=18, label="outside: the model guesses")
+cs.tip(ax, 50, 12, "A model that cannot say \u201cI do not know\u201d will say something wrong instead.", w=90)
+cs.finish(fig, ax, 'Figure 16.1  Validation makes the number honest; the domain says when to use it.')
+```
+
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -71,9 +106,31 @@ print(f"{X.shape[1]} descriptors, train {len(X_train)}, test {len(X_test)}")
 
 ## Train, validation and test are three separate jobs
 
-The training set fits parameters. A validation set — or the inner folds of a cross-validation — chooses between options: which model, which features, which settings, which threshold. The test set does one thing only, once: it estimates how well the chosen model will do on data it has never seen. The moment a test score influences a choice, it has become a validation set, and nothing is left to estimate performance with.
+Three sets, three jobs, and they do not share.
 
-The cost is easy to measure. Below, thirty perfectly reasonable model settings are each scored on the test set, and the best is selected — the procedure everybody knows is wrong and many papers contain.
+1. **Training set** — fits the parameters. Coefficients, splits, leaf values.
+2. **Validation set**, or the inner folds of a cross-validation — chooses between options. Which model, which features, which settings, which threshold.
+3. **Test set** — does one thing, once. It estimates how well the chosen model will do on data nobody has seen.
+
+The moment a test score influences a choice, it has become a validation set, and you are left with nothing to estimate performance with.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Three jobs that must not share data')
+for x, title, body, colour in [(20, "TRAIN", "fit the parameters", cs.OCEAN),
+                               (50, "VALIDATE", "choose between options", cs.SAGE),
+                               (80, "TEST", "estimate performance, once", cs.CORAL)]:
+    cs.box(ax, x, 74, title, w=24, h=12, colour=colour, fontsize=11, bold=True)
+    cs.detail(ax, x, 60, body, colour=colour, wrap=26, fontsize=9.5)
+cs.arrow(ax, (33, 74), (37, 74), colour="#9aa7ad")
+cs.arrow(ax, (63, 74), (67, 74), colour="#9aa7ad")
+cs.arrow(ax, (80, 48), (50, 48), colour=cs.CORAL, dashed=True)
+cs.detail(ax, 65, 40, "any arrow this way turns the test set into a validation set", colour=cs.CORAL, wrap=52, fontsize=9.5)
+cs.tip(ax, 50, 20, "You get one honest number per clean test set. Spend it last.", w=78)
+cs.finish(fig, ax, 'Figure 16.2  Information is allowed to flow one way only.')
+```
+
+The cost is easy to measure. Below, thirty perfectly reasonable settings are each scored on the *test* set and the best is picked — the procedure everybody knows is wrong and many papers contain.
 
 ```{code-cell} ipython3
 settings = [{"learning_rate": lr, "max_depth": d, "min_samples_leaf": leaf}
@@ -98,11 +155,32 @@ print(f"chosen by the test set     : CV {validation_scores[chosen_by_test]:.3f},
 print(f"average test score across all settings: {np.mean(test_scores):.3f}")
 ```
 
-The second line is the honest one: a setting chosen without looking at the test set, and the test score it achieves. The third is what you get by shopping: a number lower than the model deserves, bought by using up the only clean data you had. The gap is small here because the test set is reasonably large and the settings are similar. On a 40-compound test set with a hundred candidate models, the same procedure can manufacture an improvement of half a log unit out of nothing.
+Read the three numbers in order.
+
+The **second line** is the honest one: a setting chosen without looking at the test set, scoring 0.574 on it.
+
+The **third line** is what shopping buys: 0.537, a number lower than the model deserves, paid for with the only clean data you had.
+
+The **fourth** gives the scale — the average over all thirty settings is 0.573, so almost the whole "improvement" is the minimum of a noisy sample, not a better model.
+
+The gap is small here because the test set holds 224 compounds and the settings are similar. On a 40-compound test set with a hundred candidate models, the same procedure can manufacture half a log unit out of nothing.
 
 ## Nested cross-validation
 
-When the dataset is too small to spare a test set, nested cross-validation does both jobs with the same data: an inner loop chooses settings, an outer loop estimates performance on folds that the choosing never saw.
+When the dataset is too small to spare a test set, **nested cross-validation** does both jobs with the same data. An inner loop chooses the settings. An outer loop then scores the result on folds the choosing never saw.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Nested cross-validation in one picture')
+cs.box(ax, 50, 79, "outer fold 1 of 5: these compounds are set aside", w=80, h=12, colour=cs.CORAL, wrap=60, fontsize=10, bold=True)
+cs.box(ax, 50, 61, "everything else goes to the inner loop, which tries every setting and picks a winner", w=78, h=13, colour=cs.OCEAN, wrap=70, fontsize=10)
+cs.arrow(ax, (50, 72.5), (50, 68.5), colour="#9aa7ad")
+cs.arrow(ax, (50, 54), (50, 48), colour="#9aa7ad")
+cs.box(ax, 50, 41, "the winner is scored once on the fold that was set aside", w=78, h=11, colour=cs.SAGE, wrap=70, fontsize=10)
+cs.tip(ax, 50, 18, "Repeat for all five outer folds. The average is an estimate of the whole procedure, tuning included.", w=90, wrap=84)
+cs.finish(fig, ax, 'Figure 16.3  The inner loop chooses; the outer loop measures what choosing costs.')
+```
+
 
 ```{code-cell} ipython3
 grid = {"learning_rate": [0.03, 0.1, 0.3], "max_depth": [3, 5, None]}
@@ -132,7 +210,31 @@ Each outer fold may choose different settings, so there is no single "the model"
 
 Three measures of "is this compound like the training set?" are worth knowing, and they disagree in informative ways.
 
-**Leverage** is the classical QSAR measure: how far a compound's descriptor vector sits from the centre of the training set, in the geometry of the training data itself. **Distance to the training set** uses chemistry instead: the Tanimoto similarity to the nearest training compound. **Ensemble disagreement** is the modern one: fit many models and look at how much they disagree about this compound.
+- **Leverage** is the classical QSAR measure. It asks how far the compound's descriptor vector sits from the centre of the training cloud, measured in the geometry of that cloud.
+- **Nearest-neighbour similarity** asks a chemical question instead: how like the closest training compound is this one, by fingerprint?
+- **Ensemble disagreement** is the modern answer. Fit many models on resampled training sets and see how much they argue about this compound.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'Three ways to ask whether a compound is familiar')
+for x, name, body, colour in [(20, "leverage", "far from the centre of the descriptor cloud?", cs.OCEAN),
+                              (50, "similarity", "unlike every training structure?", cs.SAGE),
+                              (80, "disagreement", "do resampled models argue about it?", cs.CORAL)]:
+    cs.box(ax, x, 86, name, w=26, h=11, colour=colour, fontsize=10.5, bold=True)
+    cs.detail(ax, x, 73, body, colour=colour, wrap=28, fontsize=9.5)
+import numpy as np
+pts = np.array([[16, 52], [22, 56], [19, 46], [25, 50], [13, 48], [21, 61], [26, 44]])
+ax.scatter(pts[:, 0], pts[:, 1], s=26, color=cs.OCEAN, alpha=0.5)
+ax.scatter([31], [38], s=70, color=cs.PLUM, marker="X")
+cs.molecule(ax, 50, 52, "c1ccccc1O", w=18, h=16)
+cs.molecule(ax, 80, 54, "CCCCCCCCCCCC", w=22, h=14)
+cs.detail(ax, 20, 30, "geometric: cheap, and blind to chemistry", colour=cs.OCEAN, wrap=28, fontsize=9)
+cs.detail(ax, 50, 30, "structural: chemical, and useless on a diverse set", colour=cs.SAGE, wrap=28, fontsize=9)
+cs.detail(ax, 80, 30, "model-based: the best of the three here", colour=cs.CORAL, wrap=28, fontsize=9)
+cs.tip(ax, 50, 12, "Compute all three, then check on your own data which one actually ranks the errors.", w=90, wrap=84)
+cs.finish(fig, ax, 'Figure 16.4  Familiarity has a geometric, a chemical and a statistical meaning.')
+```
+
 
 ```{code-cell} ipython3
 keep = ["MolLogP", "MolWt", "TPSA", "NumRotatableBonds", "NumHDonors",
@@ -190,7 +292,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-The correlations are the point, and they are modest. A domain measure is not a prediction of the error for one compound; it is a statement about the average error of a *group* of compounds. The right way to use one is therefore to sort predictions by it and ask how accuracy improves as you keep only the most confident fraction.
+The correlations are the point, and they are modest: 0.24 for ensemble disagreement, 0.16 for leverage, and −0.11 for similarity, which has the wrong sign.
+
+That is not a failure of the measures. It is what they are. A domain measure does not predict the error of one compound; it describes the average error of a *group*.
+
+So use it as a group measure. Sort the predictions by it, keep only the most confident fraction, and ask whether the error actually falls — compared with a random subset of the same size, which is the only fair baseline.
 
 ```{code-cell} ipython3
 coverage_rows = []
@@ -257,7 +363,7 @@ print(assess(queries).round(3).to_string(index=False))
 
 That table is what a model should hand over: a number, and the evidence for whether to use it. The long-chain fatty acid and the steroid-like polycyclic alcohol are flagged OUTSIDE — high leverage, low similarity, and ensemble disagreement three times the median — and a sensible workflow would send them for measurement rather than acting on the −7.3 and −7.4 it printed for them. Aspirin and ibuprofen are ordinary small molecules with many relatives in the training set.
 
-The third row deserves a second look: its nearest-neighbour similarity is exactly 1.00, which means the training set already contains that compound. Phenanthrene is in Delaney's table at −5.26 and the model "predicts" −5.50. That is not a prediction, it is a lookup, and the same check applied to a vendor catalogue is the cheapest leakage detector you will ever write — run it before you report how well your model scored on a new library.
+The third row deserves a second look: its nearest-neighbour similarity is exactly 1.00, which means the training set already contains that compound. Phenanthrene is in Delaney's table at −5.26 and the model "predicts" −5.52. That is not a prediction, it is a lookup, and the same check applied to a vendor catalogue is the cheapest leakage detector you will ever write — run it before you report how well your model scored on a new library.
 
 ## A worked classification model
 
@@ -315,7 +421,24 @@ for threshold in (0.2, 0.3, 0.5, 0.7):
 print(pd.DataFrame(rows).set_index("threshold").round(3).to_string())
 ```
 
-The default threshold of 0.5 is a convention, not a decision. Which row of that table you want depends entirely on what each error costs: missing a poorly soluble compound that then fails in formulation is expensive, while wrongly flagging a soluble one costs an unnecessary measurement. Pick the threshold from the costs, state it, and report the confusion matrix at that threshold rather than a single accuracy figure — which, with 30% positives, a model that says "soluble" to everything would already get 70% right.
+The default threshold of 0.5 is a convention, not a decision.
+
+Which row of that table you want depends on what each error costs. Missing a poorly soluble compound that then fails in formulation is expensive. Wrongly flagging a soluble one costs one unnecessary measurement. At 0.3 the model catches 57 of the 63 risky compounds with 6 false alarms; at 0.7 it catches 54 with 5. Those are different answers to a business question, not different amounts of correctness.
+
+Pick the threshold from the costs, state it, and report the confusion matrix at that threshold rather than a single accuracy figure — which, with 30% positives, a model that says "soluble" to everything would already score 70%.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'The threshold is a business decision')
+cs.box(ax, 50, 79, "the model gives a probability, not a verdict", w=80, h=12, colour=cs.PLUM, wrap=60, fontsize=10.5, bold=True)
+cs.box(ax, 24, 62, "low threshold: flag more", w=38, h=11, colour=cs.CORAL, wrap=34, fontsize=10, bold=True)
+cs.box(ax, 76, 62, "high threshold: flag fewer", w=38, h=11, colour=cs.OCEAN, wrap=34, fontsize=10, bold=True)
+cs.detail(ax, 24, 48, "catches almost every risky compound; pays in wasted measurements", colour=cs.CORAL, wrap=36, fontsize=9.5)
+cs.detail(ax, 76, 48, "wastes almost nothing; lets some risky compounds through", colour=cs.OCEAN, wrap=36, fontsize=9.5)
+cs.tip(ax, 50, 22, "Decide which mistake costs more, then set the number. Never leave it at 0.5 by accident.", w=90, wrap=84)
+cs.finish(fig, ax, 'Figure 16.5  There is no correct threshold, only a threshold matched to the costs.')
+```
+
 
 ```{code-cell} ipython3
 in_domain = (leverage_test < warning_level) & (nearest > 0.3)
