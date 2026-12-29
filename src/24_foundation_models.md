@@ -14,7 +14,41 @@ kernelspec:
 We pretrain a small molecular representation from scratch, with no labels, and then test what it learned — the same experiments the literature runs on models a hundred thousand times larger.
 ```
 
-The idea behind a chemical foundation model is simple enough to state in a sentence: there are hundreds of millions of known molecular structures and only a few thousand measurements of any given property, so learn what a molecule *is* from the structures, then learn what it *does* from the handful of labels. Pretraining is unsupervised and expensive; fine-tuning is supervised and cheap. If the bet pays off, a property model that would have needed ten thousand measurements needs two hundred.
+The idea behind a chemical foundation model fits in one sentence. There are hundreds of millions of known structures and only a few thousand measurements of any given property, so **learn what a molecule *is* from the structures, then learn what it *does* from the handful of labels.**
+
+Pretraining is unsupervised and expensive. Fine-tuning is supervised and cheap. If the bet pays off, a property model that would have needed ten thousand measurements needs two hundred.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'The bet a foundation model makes')
+cs.box(ax, 27, 80, "hundreds of millions of structures", w=44, h=12, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 75, 80, "a few hundred measurements", w=44, h=12, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.detail(ax, 27, 66, "free, and no labels needed", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 66, "expensive, and specific to one endpoint", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.arrow(ax, (27, 58), (40, 50), colour=cs.OCEAN)
+cs.arrow(ax, (75, 58), (62, 50), colour=cs.CORAL)
+cs.box(ax, 51, 42, "pretrain on the structures, then fine-tune on the labels", w=62, h=13, colour=cs.PLUM, wrap=56, fontsize=10, bold=True)
+cs.tip(ax, 50, 16, "Whether the bet pays off in chemistry is genuinely contested. This chapter measures it.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 24.1  Learn the chemistry for free; spend the labels on the property.')
+```
+
 
 Whether the bet pays off in chemistry is genuinely contested, and this chapter is built so that you can see both the mechanism and the evidence. We cannot download a pretrained transformer here — this book's environment has no access to a model hub and no GPU — so instead we pretrain our own representation from scratch, on structures alone, using nothing but sparse linear algebra. It is small enough to run in seconds and complete enough to carry every concept that matters: an objective with no labels, an embedding, probing, few-shot transfer, and the data-leakage trap that makes many published gains hard to interpret.
 
@@ -62,7 +96,24 @@ print(f"{len(compounds)} structures available")
 
 Every self-supervised objective in chemistry has the same shape: hide part of a molecule and ask the model to recover it from the rest. A masked-atom model hides atoms and predicts their element; a chemical language model hides SMILES tokens; a contrastive model asks which two augmented views came from the same molecule. What they share is that the supervision comes from the structure itself, so the corpus can be as large as the structure databases allow — FG-BERT, for instance, was pretrained on about 1.45 million drug-like molecules with a functional-group masking objective {cite:p}`li2023`.
 
-Our objective is the oldest member of the family: **co-occurrence**. Treat each molecule as a document and each Morgan substructure as a word. Substructures that keep appearing in the same molecules are chemically related, and a low-rank factorisation of the molecule-by-substructure matrix turns that statistical fact into a dense vector space. No labels anywhere.
+Our objective is the oldest member of the family: **co-occurrence**.
+
+Treat each molecule as a document and each Morgan substructure as a word. Substructures that keep appearing in the same molecules are chemically related. A low-rank factorisation of the molecule-by-substructure matrix turns that statistical fact into a dense vector space. No labels anywhere.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'A molecule as a document, a substructure as a word')
+cs.molecule(ax, 16, 70, "CC(=O)Nc1ccc(O)cc1", w=26, h=24, label="one molecule")
+cs.arrow(ax, (31, 70), (39, 70), colour="#9aa7ad")
+for k, (name, colour) in enumerate([("aromatic C", cs.OCEAN), ("amide N", cs.SAGE), ("phenol OH", cs.CORAL), ("methyl", cs.PLUM)]):
+    cs.chip(ax, 50 + k * 13, 70, name, colour=colour)
+cs.box(ax, 50, 46, "1,117 molecules \u00d7 4,610 distinct substructures, 0.47 % of it non-zero", w=84, h=13, colour=cs.PLUM, wrap=74, fontsize=10, bold=True)
+cs.arrow(ax, (50, 39), (50, 32), colour="#9aa7ad")
+cs.box(ax, 50, 25, "a low-rank factorisation: 64 dense numbers per molecule", w=70, h=12, colour=cs.OCEAN, wrap=62, fontsize=10, bold=True)
+cs.tip(ax, 50, 8, "Substructures that keep company are chemically related. That is the whole supervision.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 24.2  Co-occurrence turns a sparse count matrix into a dense representation.')
+```
+
 
 ```{code-cell} ipython3
 gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=4096)
@@ -125,7 +176,27 @@ for weighting in ("tf-idf", "raw counts"):
 print(pd.DataFrame(choices).to_string(index=False, float_format="{:.3f}".format))
 ```
 
-Both text-inspired steps hurt, and together they cost a third of the model's accuracy: 1.459 against 0.958 at 800 labels. The reason is chemical rather than statistical. Length normalisation throws away the magnitude of the vector, which is largely a measure of molecular size — and size is one of the two things aqueous solubility depends on. TF-IDF compounds the error by down-weighting exactly the common environments, the methylenes and aromatic carbons, whose *counts* carry that size information. A weighting scheme that is correct for documents is wrong for molecules, because in chemistry the boring, frequent words are the ones that matter.
+Both text-inspired steps hurt, and together they cost a third of the model's accuracy: 1.459 against 0.958 at 800 labels.
+
+The reason is chemical rather than statistical.
+
+**Length normalisation** throws away the magnitude of the vector, which is largely a measure of molecular size — and size is one of the two things aqueous solubility depends on.
+
+**TF-IDF** compounds the error by down-weighting exactly the common environments, the methylenes and aromatic carbons, whose counts carry that size information.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Why a text recipe is the wrong recipe for molecules')
+cs.box(ax, 27, 86, "in a document", w=42, h=11, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 86, "in a molecule", w=42, h=11, colour=cs.CORAL, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 70, "\u201cthe\u201d appears everywhere and means nothing: down-weight it", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 70, "a methylene appears everywhere and counts the size: keep it", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.molecule(ax, 75, 44, "CCCCCCCCCCCC", w=30, h=18, label="twelve of the same \u201cword\u201d, and that is the message")
+cs.box(ax, 27, 44, "normalising the length discards exactly what solubility depends on", w=42, h=16, colour=cs.PLUM, wrap=38, fontsize=9.5, bold=True)
+cs.tip(ax, 50, 18, "In chemistry the boring, frequent words are the ones that matter.", w=90, wrap=82)
+cs.finish(fig, ax, 'Figure 24.3  Preprocessing borrowed from text costs a third of the accuracy here.')
+```
+
 
 This is worth dwelling on, because it is the kind of decision that disappears into a pretraining pipeline and is never revisited. We found it by measuring; nothing in the method announced it.
 
@@ -143,7 +214,25 @@ Sixty-four numbers per molecule, learned from structures alone, carrying 84 % of
 
 ## Probing: what did it actually learn?
 
-A representation is not interpretable by inspection. The standard way to interrogate one is a **probe**: fit the simplest possible model — a linear one — from the frozen embedding to a property you can compute exactly, and see how much of it is recoverable. If a linear probe can read molecular weight off the embedding, then molecular weight is encoded linearly in it. If it cannot, either the information is absent or it is encoded in a way a linear map cannot reach.
+A representation is not interpretable by inspection. Sixty-four numbers mean nothing to a reader.
+
+The standard way to interrogate one is a **probe**. Fit the simplest possible model — a linear one — from the frozen embedding to a property you can compute exactly, and see how much of it comes back.
+
+If a linear probe reads molecular weight off the embedding, molecular weight is encoded linearly in it. If it cannot, either the information is absent, or it is encoded in a way a linear map cannot reach.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'How to interrogate a frozen representation')
+cs.box(ax, 20, 80, "the frozen embedding", w=28, h=12, colour=cs.OCEAN, wrap=26, fontsize=10, bold=True)
+cs.arrow(ax, (34, 80), (40, 80), colour="#9aa7ad")
+cs.box(ax, 52, 80, "a linear probe, nothing more", w=28, h=12, colour=cs.SAGE, wrap=26, fontsize=10, bold=True)
+cs.arrow(ax, (66, 80), (72, 80), colour="#9aa7ad")
+cs.box(ax, 84, 80, "a property you can compute exactly", w=28, h=12, colour=cs.CORAL, wrap=26, fontsize=10, bold=True)
+cs.box(ax, 50, 52, "64 learned dimensions read logP at R\u00b2 0.968; 4,096 fingerprint bits manage 0.703", w=84, h=14, colour=cs.PLUM, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 24, "Pretraining adds no information. It rearranges it so a small model can use it.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 24.4  A probe asks what the representation knows, not how well it predicts.')
+```
+
 
 Crucially, the probe targets here are *computed*, not measured. We are asking what the representation knows about chemistry, not how well it predicts an endpoint.
 
@@ -344,7 +433,22 @@ fig.tight_layout()
 
 ## Pretraining on your own test set
 
-There is one failure mode specific to foundation models, and it is subtle enough that it reaches print regularly. Pretraining corpora are assembled from public structure databases. Benchmark datasets are drawn from the same databases. So the molecules a model is evaluated on have very often been *in its pretraining corpus* — not with their labels, but with their structures.
+There is one failure mode specific to foundation models, and it is subtle enough that it reaches print regularly.
+
+Pretraining corpora are assembled from public structure databases. Benchmark datasets are drawn from the same databases. So the molecules a model is evaluated on have very often been **in its pretraining corpus** — not with their labels, but with their structures.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The overlap almost no paper states')
+cs.box(ax, 26, 84, "pretraining corpus: millions of public structures", w=44, h=14, colour=cs.OCEAN, wrap=40, fontsize=10, bold=True)
+cs.box(ax, 76, 84, "benchmark set: drawn from the same databases", w=44, h=14, colour=cs.CORAL, wrap=40, fontsize=10, bold=True)
+cs.arrow(ax, (26, 75), (44, 60), colour=cs.OCEAN)
+cs.arrow(ax, (76, 75), (58, 60), colour=cs.CORAL)
+cs.box(ax, 51, 52, "the test molecules were already seen \u2014 their structures, not their labels", w=72, h=14, colour=cs.PLUM, wrap=64, fontsize=10, bold=True)
+cs.tip(ax, 50, 26, "Whether that is leakage is arguable. One extra pretraining run turns the argument into a measurement.", w=92, wrap=88)
+cs.finish(fig, ax, 'Figure 24.5  State whether your benchmark molecules were in your corpus, and show the ablation.')
+```
+
 
 Is that leakage? The answer is not obvious, which is exactly why it needs measuring rather than arguing about. Here the question is clean, because we control the corpus: pretrain once with the test molecules included and once with them removed, and compare downstream performance. The function below also folds in what the last two sections taught — raw counts, no normalisation, 32 components — and handles the one practical wrinkle, which is that a molecule encoded against a corpus it was not part of will contain substructures the vocabulary has never seen.
 
