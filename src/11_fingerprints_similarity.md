@@ -14,9 +14,48 @@ kernelspec:
 Uses Chapters 1–8. The most-used representation in cheminformatics, and the most misread number in it.
 ```
 
-Ask a chemist whether two molecules are similar and you get a considered answer about scaffolds, functional groups and what the compound is for. Ask a computer and you get a number between 0 and 1, computed from two bit vectors by a formula from 1912. That number drives an enormous amount of practice: it finds analogues of a hit, selects a diverse subset of a library, clusters a screening deck, defines the applicability domain of a model, and decides whether a generated molecule is "novel". It is also routinely over-interpreted, because a Tanimoto coefficient has no absolute meaning — 0.4 is high for one fingerprint and unremarkable for another, and neither tells you the compounds do the same thing.
+Ask a chemist whether two molecules are similar and you get a considered answer about scaffolds, functional groups and what each compound is for.
 
-This chapter builds a fingerprint from the molecule up, so that the bits stop being magic; compares the main families; shows what a similarity score does and does not mean by measuring its distribution; and ends with activity cliffs, the cases where the whole idea quietly fails.
+Ask a computer and you get a number between 0 and 1, worked out from two rows of bits.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'How a molecule becomes a row of bits')
+cs.molecule(ax, 12, 62, "CC(=O)Oc1ccccc1C(=O)O", w=22, h=26, label="one molecule")
+cs.arrow(ax, (25, 62), (34, 62), label="look around\neach atom", label_offset=7)
+for k, (r, text) in enumerate([(0, "the atom itself"), (1, "it and its neighbours"), (2, "one shell further out")]):
+    cs.box(ax, 50, 82 - 16 * k, f"radius {r}: {text}", w=28, h=12, colour=[cs.OCEAN, cs.SAGE, cs.PLUM][k], wrap=28, fontsize=9)
+cs.arrow(ax, (65, 62), (74, 62), label="hash", label_offset=5)
+for k in range(14):
+    on = k in (1, 4, 5, 9, 12)
+    cs.box(ax, 80 + k * 1.6, 62, "", w=1.5, h=9, colour=cs.CORAL if on else "#c9d4da",
+           fill=cs.CORAL if on else "white", radius=0.3)
+cs.detail(ax, 90, 54, "2048 bits; a set bit means some environment landed here", colour=cs.CORAL, wrap=34)
+cs.finish(fig, ax, 'Figure 11.1  A fingerprint is a record of which neighbourhoods a molecule contains.')
+```
+
+That number drives an enormous amount of practice. It finds analogues of a hit, picks a diverse subset of a library, clusters a screening deck, defines where a model can be trusted, and decides whether a generated molecule counts as novel.
+
+It is also routinely over-read, because a similarity score has no absolute meaning. A value of 0.4 is high for one fingerprint and unremarkable for another, and neither value tells you the two compounds do the same thing.
+
+So this chapter builds a fingerprint from the molecule up, until the bits stop being magic. Then it compares the main families, measures what a similarity score is worth by looking at its whole distribution, and ends with activity cliffs: the cases where the idea quietly fails.
 
 ```{code-cell} ipython3
 from rdkit import Chem, DataStructs
@@ -35,7 +74,11 @@ rng = np.random.default_rng(1111)
 
 ## What a circular fingerprint actually contains
 
-A Morgan or **ECFP** fingerprint describes a molecule by its atoms' neighbourhoods {cite:p}`rogers2010`. For each atom, the algorithm writes down an identifier for the atom itself (radius 0), then one for the atom plus its immediate neighbours (radius 1), then one for that plus the next shell (radius 2), and so on. Each of those circular environments is hashed to an integer, and the integers are folded into a bit vector of fixed length. A set bit therefore means "this molecule contains *some* environment that hashed to here".
+A Morgan fingerprint, also called **ECFP**, describes a molecule by what each of its atoms can see around itself {cite:p}`rogers2010`.
+
+Stand on one atom. At **radius 0** you note what the atom is. At **radius 1** you note the atom together with everything directly bonded to it. At **radius 2** you take in one more shell. Each of those little circular views gets converted to a number by a hash function, and each number decides which bit to switch on in a vector of fixed length.
+
+So a set bit means: *this molecule contains some environment that hashed to here*. Note the "some". The bit does not name the environment, and more than one environment can land on the same bit.
 
 ```{code-cell} ipython3
 generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
@@ -52,7 +95,9 @@ counts = pd.Series([radius for hits in info.values() for _, radius in hits]).val
 print("environments by radius:", counts.sort_index().to_dict())
 ```
 
-Thirteen heavy atoms produce a few dozen environments across three radii, and each lands in one of 2048 slots. Because the bits are hashed, you cannot read a bit directly — but RDKit records which environment set which bit, so you can draw them.
+Thirteen heavy atoms produced 35 environments: 13 at radius 0, one per atom; 13 more at radius 1; and 9 at radius 2, fewer because environments at the larger radius start to repeat. They set 24 of the 2048 bits, just over one per cent.
+
+You cannot read a bit directly, because the hash runs one way only. But RDKit keeps a record of which environment set which bit, so the bits can be drawn.
 
 ```{code-cell} ipython3
 chosen = sorted(info.items(), key=lambda kv: -max(r for _, r in kv[1]))[:6]
@@ -61,11 +106,15 @@ Draw.DrawMorganBits([(aspirin, bit, info) for bit, _ in chosen],
                     subImgSize=(200, 170))
 ```
 
-Each picture is a substructure the molecule contains: the central atom in blue, the environment around it highlighted. This is the whole of what a circular fingerprint knows. It has no notion of a functional group's name, no 3D shape, no physics — only "these neighbourhoods are present". That is why it works so well for finding analogues and so poorly for predicting a property that depends on something else.
+Each picture is a piece of the molecule: the central atom in blue, its environment highlighted around it.
+
+That is the whole of what a circular fingerprint knows. There is no name for a functional group in there, no three-dimensional shape, no physics. Only a list of neighbourhoods that are present.
+
+Which explains both its successes and its failures. Two analogues share most of their neighbourhoods, so the fingerprint finds them easily. A property that depends on shape, on charge or on a specific interaction is not in the input at all, so no amount of modelling will recover it from these bits alone.
 
 ### Collisions
 
-Folding an unbounded space of environments into a fixed number of bits means different environments can land on the same bit.
+There are more possible atom environments than any fixed number of bits can hold, so sooner or later two different environments land on the same bit. That is a **collision**, and the molecule then looks as though it contains something it does not.
 
 ```{code-cell} ipython3
 def collision_rate(mols, n_bits):
@@ -87,7 +136,23 @@ for n_bits in [64, 256, 1024, 4096]:
           f"({1 - n_bits_used / n_env:.1%} lost to collisions)")
 ```
 
-At 64 bits more than half the environments share a slot with something else, so two unrelated molecules can look similar for no reason at all. The loss falls to about a tenth at 1024 bits and to a couple of per cent at 4096. For a set of seven small molecules that is already the shape of the curve; a library of a hundred thousand compounds has many more distinct environments and needs the larger vectors. 2048 bits is the usual compromise between memory and fidelity, and the first setting to increase when a similarity result looks wrong.
+Read the numbers down the page. These seven small molecules contain 125 distinct environments between them.
+
+At 64 bits those 125 environments crowd into 55 slots: 56 % of the distinctions are gone, and two unrelated molecules can look similar for no reason at all. At 1024 bits the loss is down to 9 %, and at 4096 bits to under 2 %.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'Why fingerprint length matters')
+for k, (bits, lost, colour) in enumerate([(64, "56% of environments share a bit", cs.CORAL), (256, "23%", cs.CORAL),
+                                          (1024, "9%", cs.SAGE), (4096, "under 2%", cs.SAGE)]):
+    x = 15 + 24 * k
+    cs.box(ax, x, 72, f"{bits} bits", w=18, h=12, colour=colour, bold=True, fontsize=11)
+    cs.detail(ax, x, 62, lost, colour=colour, wrap=20)
+cs.tip(ax, 50, 32, "2048 is the usual compromise, and the first thing to raise when a similarity result looks wrong.", w=88)
+cs.finish(fig, ax, 'Figure 11.2  Collisions make unrelated molecules look alike. Longer vectors make them rarer.')
+```
+
+Seven molecules already show the shape of the curve. A library of a hundred thousand compounds contains far more distinct environments and needs the longer vectors. 2048 bits is the usual compromise between memory and fidelity.
 
 ## The main fingerprint families
 
@@ -119,11 +184,49 @@ rows.append({"fingerprint": "MACCS keys (167)", "bits set (mean)": np.mean(maccs
 pd.DataFrame(rows).set_index("fingerprint").round(3)
 ```
 
-**Morgan/ECFP** encodes circular environments, and the radius sets how large a neighbourhood each bit represents. **RDKit path** fingerprints enumerate linear paths through the graph instead, so they set far more bits. **Atom pairs** encode pairs of atoms with the topological distance between them, and **topological torsions** encode four-atom paths — both capture longer-range arrangement than a small-radius circular fingerprint. **MACCS keys** are completely different in kind: 166 hand-written substructure questions ("is there a sulfur?", "are there two nitrogens three bonds apart?"), so every bit has a meaning you can look up, at the price of being far coarser.
+Each family looks at the graph in a different way.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'Four ways of looking at the same molecule')
+for k, (name, says, smarts, colour) in enumerate([("Morgan / ECFP", "circles around each atom", "CC(=O)N", cs.OCEAN),
+                                                  ("RDKit path", "every linear path through the graph", "CC(=O)Nc", cs.SAGE),
+                                                  ("atom pairs", "two atoms and the distance between them", "[OX1]~*~*~[NX3]", cs.PLUM),
+                                                  ("MACCS keys", "166 hand-written yes/no questions", "[OX2H]", cs.CORAL)]):
+    x = 14 + 24 * k
+    cs.molecule(ax, x, 68, "CC(=O)Nc1ccc(O)cc1", w=20, h=22, highlight=smarts, highlight_colour=colour, labels=False)
+    cs.box(ax, x, 46, name, w=21, h=12, colour=colour, bold=True, fontsize=9.5, wrap=20)
+    cs.detail(ax, x, 36, says, colour=colour, wrap=24, fontsize=9)
+cs.finish(fig, ax, 'Figure 11.3  Paracetamol, seen by four fingerprint families.')
+```
+
+**Morgan/ECFP** encodes the circular environments just described; the radius sets how big a neighbourhood each bit stands for.
+
+**RDKit path** fingerprints enumerate linear paths through the graph instead, which is why they set 328 bits where Morgan sets 23. More bits is not more information; it is the same molecule described more verbosely.
+
+**Atom pairs** record two atoms and how many bonds apart they are, and **topological torsions** record four-atom paths. Both capture longer-range arrangement than a small circular fingerprint does.
+
+**MACCS keys** are different in kind. They are 166 hand-written questions: is there a sulfur? are there two nitrogens three bonds apart? Every bit has a meaning you can look up, which is a real advantage, at the price of being much coarser.
 
 ## Tanimoto, and what a similarity score is worth
 
-The Tanimoto coefficient is the number of bits two fingerprints share divided by the number set in either: an intersection over a union. Dice weights the intersection more heavily. Both run from 0 to 1 and neither has an absolute interpretation.
+The **Tanimoto coefficient** is the count of bits that both fingerprints have switched on, divided by the count that either has switched on. Shared bits over total bits; an intersection over a union.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'Tanimoto: shared bits over total bits')
+from matplotlib import patches as mp
+for cx, colour, name in [(40, cs.OCEAN, "molecule A"), (60, cs.CORAL, "molecule B")]:
+    ax.add_patch(mp.Ellipse((cx, 62), 42, 42, facecolor=cs.TINT[colour], edgecolor=colour, lw=2, alpha=.75, zorder=2))
+    ax.text(cx + (-16 if cx == 40 else 16), 62, "9", ha="center", va="center", fontsize=13, color=colour, fontweight="bold", zorder=5)
+    ax.text(cx + (-18 if cx == 40 else 18), 42, name, ha="center", fontsize=9.5, color=colour, zorder=5)
+ax.text(50, 62, "6", ha="center", va="center", fontsize=15, color=cs.INK, fontweight="bold", zorder=5)
+ax.text(50, 30, "shared 6  /  total 24  =  0.25", ha="center", fontsize=11, color=cs.INK, fontweight="bold")
+cs._used(ax, 30, 86)
+cs.finish(fig, ax, 'Figure 11.4  Bits in both, over bits in either. Nothing more complicated than that.')
+```
+
+Dice is the same idea with the shared bits counted twice. Both run from 0 to 1, and neither has an absolute interpretation.
 
 ```{code-cell} ipython3
 def similarity_matrix(generator, molecules, metric=DataStructs.TanimotoSimilarity):
@@ -152,7 +255,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-The pairs a chemist would call related do stand out: aspirin with salicylic acid, paracetamol with phenacetin, caffeine with theophylline, ibuprofen with naproxen. But look at the actual numbers. Caffeine and theophylline differ by a single methyl group and score well under 1; paracetamol and phenacetin, which differ by an ethyl, score lower still. A Tanimoto of 0.5 on ECFP4 is a *strong* similarity, not a middling one.
+The pairs a chemist would call related do stand out: aspirin with salicylic acid, paracetamol with phenacetin, caffeine with theophylline, ibuprofen with naproxen.
+
+But look at the actual numbers, because they are lower than intuition expects. Caffeine and theophylline differ by a single methyl group and score **0.46**. Paracetamol and phenacetin differ by an ethyl and score 0.53.
+
+If one methyl group costs you half the score, then 0.5 on ECFP4 is a *strong* similarity, not a middling one. The reason is arithmetic: adding one methyl creates several new environments and destroys several old ones, and with only two dozen bits set to begin with, a handful of changes moves the fraction a long way.
 
 ```{code-cell} ipython3
 same_pairs = [("caffeine", "theophylline"), ("paracetamol", "phenacetin"),
@@ -169,7 +276,11 @@ for a, b in same_pairs:
 pd.DataFrame(rows).set_index("pair").round(2)
 ```
 
-The same four pairs, six fingerprints, and the numbers range from about 0.3 to about 0.9 for the *same chemistry*. MACCS gives the highest scores because it asks coarse questions that similar molecules both answer yes to; a larger Morgan radius gives the lowest because it demands that larger neighbourhoods match exactly. A threshold such as "0.7 means similar", repeated in a hundred papers, is meaningless unless the fingerprint and the metric are stated with it.
+Follow the caffeine and theophylline row across: 0.46 on ECFP4, 0.33 on ECFP6, 0.91 on RDKit paths, 0.96 on MACCS. The same two molecules, the same chemistry, and the number almost triples depending on which fingerprint you chose.
+
+MACCS scores highest because it asks coarse questions that both molecules answer yes to. ECFP6 scores lowest because it demands that larger neighbourhoods match exactly, and a methyl group spoils several of them.
+
+So a threshold like "0.7 means similar", repeated in a hundred papers, means nothing unless the fingerprint and the metric are stated beside it.
 
 ```{admonition} ⚠️ Calibrate your threshold, don't inherit it
 :class: warning
@@ -216,11 +327,47 @@ for k, (median, p99) in cutoffs.items():
     print(f"  {k:<18} {median:>7.2f} {p99:>9.2f}")
 ```
 
-Four distributions, four different answers to "what counts as similar here". A typical unrelated pair in this library scores 0.44 on MACCS and 0.16 on Morgan r3 — so the much-quoted threshold of 0.5 would select a large slice of the library under MACCS and almost nothing under ECFP6. The 99th percentile of the random-pair distribution is a principled place to start instead, and it lands between 0.60 and 0.89 depending on which fingerprint you chose.
+Four distributions, four different answers to the question "what counts as similar in this library?"
+
+A typical unrelated pair here scores 0.21 on ECFP4 and 0.16 on ECFP6, but much higher on MACCS. So the familiar threshold of 0.5 would select a large slice of this library under MACCS and almost nothing under ECFP6. Same compounds, same question, opposite outcome.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'Calibrate the threshold on your own library')
+import numpy as np
+xs = np.linspace(0, 100, 220)
+for shift, colour, name in [(26, cs.OCEAN, "ECFP4"), (52, cs.CORAL, "MACCS")]:
+    ys = 34 * np.exp(-0.5 * ((xs - shift) / 11) ** 2)
+    ax.fill_between(xs, 32, 32 + ys, color=cs.TINT[colour], zorder=2)
+    ax.plot(xs, 32 + ys, color=colour, lw=2, zorder=3)
+    ax.plot([shift + 24] * 2, [32, 74], color=colour, ls="--", lw=1.6, zorder=4)
+    ax.text(shift + 24, 77, f"{name}: 99th percentile", ha="center", fontsize=9, color=colour)
+ax.plot([0, 100], [32, 32], color="#b7c0c5", lw=1.5)
+cs.detail(ax, 50, 28, "similarity between random pairs of your own compounds", wrap=60, fontsize=9.5)
+cs._used(ax, 24, 84)
+cs.finish(fig, ax, "Figure 11.5  A defensible cut-off sits far out in the tail of your own library's distribution.")
+```
+
+The 99th percentile of the random-pair distribution is a principled place to start, and here it lands between 0.60 and 0.89 depending on which fingerprint you chose. Pick a cut-off that your own library says is unusual, not one from somebody else's paper.
 
 ## The similar-property principle, and where it fails
 
-Similarity is useful because of an empirical regularity: molecules with similar structures tend to have similar properties. "Tend to" is doing a lot of work. The exceptions — pairs that are structurally nearly identical and differ sharply in activity — are called **activity cliffs**, and they are both the hardest cases for a model and the most informative for a chemist {cite:p}`maggiora2006`.
+Everything in this chapter rests on one empirical observation: molecules with similar structures tend to have similar properties.
+
+"Tend to" is doing a great deal of work in that sentence. The exceptions are pairs that look nearly identical and behave completely differently, and they have a name: **activity cliffs** {cite:p}`maggiora2006`.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'An activity cliff')
+cs.molecule(ax, 20, 64, "O=C(NCc1ccccc1)c1ccccc1", w=26, h=26, label="potent")
+cs.molecule(ax, 60, 64, "O=C(NCc1ccccc1)c1ccc(F)cc1", w=26, h=26, highlight="[F]", label="ten times weaker")
+ax.text(40, 64, "≈", ha="center", va="center", fontsize=20, color=cs.INK)
+cs.detail(ax, 40, 48, "Tanimoto 0.74", colour=cs.INK, wrap=20, fontsize=10)
+cs.icon(ax, 88, 64, "warning", size=7, colour=cs.CORAL, label="the model will get this pair wrong")
+cs.finish(fig, ax, 'Figure 11.6  One atom apart by fingerprint, far apart in the assay.')
+```
+
+They are the hardest cases for a model and the most informative ones for a chemist, which is an awkward combination.
 
 ```{code-cell} ipython3
 # Synthetic SAR: activity generated from a rule this notebook defines, plus a planted cliff.
@@ -263,7 +410,9 @@ print(f"correlation between similarity and activity difference: "
       f"{pairs.similarity.corr(pairs.delta_activity):.2f}")
 ```
 
-The cloud slopes the right way, but only just: the correlation between similarity and activity difference is about −0.15 here, which is the similar-property principle at its honest strength — a tendency, not a rule. And the top-right corner is populated, which is the real problem. A model learns the trend; the cliffs are what it gets wrong, and they are frequently the pairs a project most needs to understand.
+The cloud slopes the right way, but only just. The correlation between similarity and activity difference is about −0.15, which is the similar-property principle at its honest strength: a tendency, not a rule.
+
+The top-right corner is the problem. Those points are pairs that are structurally close and far apart in activity, and no model trained on the trend will predict them. They are also, frequently, exactly the pairs a project most needs to understand, because a cliff marks the place where structure starts to matter.
 
 ```{code-cell} ipython3
 top = pairs.sort_values("SALI", ascending=False).head(2)

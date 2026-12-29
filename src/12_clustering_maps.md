@@ -14,9 +14,44 @@ kernelspec:
 Uses Chapters 9 and 11. The pictures in this chapter are the ones most often over-read.
 ```
 
-A library is a list; chemical space is a metaphor. Turning the first into something resembling the second — a map you can point at, a set of clusters you can name, a diverse subset you can afford to test — is one of the most useful things cheminformatics does, and one of the easiest to do badly. Every step involves a choice that changes the answer: which fingerprint, which distance, which cut-off, which projection. A map drawn with different choices looks different, and neither map is the truth.
+A library is a list. "Chemical space" is a metaphor.
 
-This chapter clusters a library three ways, picks a diverse subset and shows what that buys, then projects the same data with PCA, t-SNE and UMAP side by side so that you can see exactly what each one preserves and what it invents. It ends with an interactive map, which is the form in which these results are actually used.
+Turning the first into something like the second — a map you can point at, clusters you can name, a diverse subset you can afford to test — is one of the most useful things cheminformatics does. It is also one of the easiest to do badly, because every step involves a choice, and every choice changes the answer.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Four choices, and each one changes the picture')
+for k, (name, options, colour) in enumerate([("fingerprint", "ECFP4? MACCS? paths?", cs.OCEAN),
+                                             ("distance", "Tanimoto? Euclidean?", cs.SAGE),
+                                             ("cut-off", "0.35? 0.5? 0.65?", cs.PLUM),
+                                             ("projection", "PCA? t-SNE? UMAP?", cs.CORAL)]):
+    x = 14 + 24 * k
+    cs.box(ax, x, 74, name, w=20, h=13, colour=colour, bold=True, fontsize=10.5)
+    cs.detail(ax, x, 64, options, colour=colour, wrap=22, fontsize=9)
+    if k < 3:
+        cs.arrow(ax, (x + 10, 74), (x + 14, 74), width=1.6)
+cs.tip(ax, 50, 34, "A map drawn with different choices looks different, and neither map is the truth.", w=84)
+cs.finish(fig, ax, 'Figure 12.1  There is no single map of chemical space, only maps made with stated choices.')
+```
+
+This chapter clusters one library three ways, picks a diverse subset and measures what that buys, then projects the same data with PCA, t-SNE and UMAP side by side, so you can see what each preserves and what each invents. It ends with an interactive map, which is how these results are actually used.
 
 ```{code-cell} ipython3
 from rdkit import Chem, DataStructs
@@ -48,7 +83,9 @@ rng = np.random.default_rng(7)
 
 ## A library with structure in it
 
-To see whether a clustering method works you need data whose groups you already know. The library below is enumerated from four deliberately different chemical series, so there is a right answer to compare against — and, as always, it is synthetic.
+To find out whether a clustering method works, you need data whose groups you already know. Real screening data never comes with that, so we build it.
+
+The library below is enumerated from four deliberately different chemical series, each made by coupling one core to the same eighteen amines. We know which series every compound belongs to, so there is a right answer to compare against. As always, the data are synthetic.
 
 ```{code-cell} ipython3
 # Synthetic library: four series enumerated from building blocks, written for this example.
@@ -104,7 +141,9 @@ print("mean Tanimoto similarity over all pairs:",
 
 ## Three ways to cluster the same compounds
 
-**Butina clustering** works directly on fingerprint distances: it finds the compound with the most neighbours within a cut-off, makes that a cluster, removes its members, and repeats — the Taylor–Butina algorithm, still the workhorse of library analysis {cite:p}`lopezperez2025`. It needs no number of clusters, only a distance threshold — which, as Chapter 11 argued, should come from the library's own similarity distribution.
+**Butina clustering** works straight from fingerprint distances. Find the compound with the most neighbours within a cut-off distance; call that compound and its neighbours a cluster; remove them; repeat with what is left. This is the Taylor–Butina algorithm, still the workhorse of library analysis {cite:p}`lopezperez2025`.
+
+Its appeal is that you do not have to say how many clusters you want. Its catch is that you have to say how close is close, and as Chapter 11 argued, that number should come from your own library's similarity distribution.
 
 ```{code-cell} ipython3
 def butina_clusters(fps, cutoff):
@@ -125,7 +164,13 @@ for cutoff in [0.2, 0.35, 0.5, 0.65]:
           f"agreement with the true series (ARI) {adjusted_rand_score(lib.series, labels):.2f}")
 ```
 
-The cut-off is the whole method. At 0.20 almost every compound is its own cluster; at 0.65 half the library has merged into one group of thirty. The **adjusted Rand index** compares a clustering with the known grouping, scoring 1 for a perfect match and 0 for chance, and here it peaks at a cut-off of 0.50 — which is also the value the library's own similarity distribution suggests, since a mean pairwise Tanimoto of 0.25 puts related pairs above roughly 0.5. The peak is 0.53, not 0.9, because each of our series contains eighteen very different amines, so a series is genuinely several clusters. In real work you have no answer key at all, which is exactly why the cut-off deserves to be chosen from the similarity distribution rather than from habit.
+The cut-off is the whole method. At 0.20 almost every compound is alone in its own cluster: 71 clusters for 72 compounds. At 0.65 half the library has fused into a single group of thirty.
+
+The **adjusted Rand index** in that last column compares a clustering with the grouping we know is true. It scores 1 for a perfect match and 0 for a result no better than shuffling labels at random. Here it peaks at a cut-off of 0.50, which is also what the library's own similarity distribution suggests: with a mean pairwise Tanimoto of 0.25, related pairs sit above about 0.5.
+
+The peak is 0.53, not 0.9, and that is honest rather than disappointing. Each series contains eighteen very different amines, so one series genuinely is several clusters, and no method should merge them.
+
+In real work there is no answer key. That is exactly why the cut-off deserves to come from the similarity distribution rather than from habit.
 
 ```{code-cell} ipython3
 k = lib.series.nunique()
@@ -148,7 +193,24 @@ comparison = pd.DataFrame({
 comparison.set_index("method").round(2)
 ```
 
-Three methods, three different partitions of the same molecules — and none of them is wrong, because each answers a different question. Butina on fingerprints groups by shared substructure and recovers the synthetic series far better than anything else here (ARI 0.53). k-means on descriptors groups by physical properties, and scores almost nothing against the series (0.05) because it will happily put a benzamide and a sulfonamide together when they are the same size and polarity. Hierarchical clustering on the same descriptors does no better than chance against the series (−0.03). Scaffolds group by ring system alone, and because our amines bring rings of their own there are 43 scaffolds for 72 compounds. Choose the method that matches the decision you are about to make: analogue series for medicinal chemistry, property clusters for formulation or ADMET, scaffolds for novelty claims.
+Three methods, three different partitions of the same seventy-two molecules. None of them is wrong, because each answers a different question.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, "The method decides what 'similar' means")
+for k, (name, basis, uses, ari, colour) in enumerate([("Butina on fingerprints", "shared substructure", "analogue series for medicinal chemistry", "0.53", cs.OCEAN),
+                                                      ("k-means on descriptors", "size and polarity", "formulation, ADMET grouping", "0.05", cs.SAGE),
+                                                      ("scaffolds", "ring system only", "novelty claims, split design", "0.16", cs.PLUM)]):
+    y = 80 - 26 * k
+    cs.box(ax, 20, y, name, w=32, h=15, colour=colour, bold=True, wrap=30, fontsize=10)
+    ax.text(39, y + 3, f"groups by {basis}", va="center", fontsize=9.5, color=colour)
+    ax.text(39, y - 3.5, f"use it for: {uses}", va="center", fontsize=9.5, color=cs.INK)
+    ax.text(94, y, ari, ha="right", va="center", fontsize=12, color=colour, fontweight="bold")
+ax.text(94, 92, "agreement with\nthe known series", ha="right", fontsize=8.5, color="#7b8a94")
+cs.finish(fig, ax, 'Figure 12.2  Pick the clustering that matches the decision you are about to make.')
+```
+
+Butina on fingerprints groups by shared substructure, and recovers the synthetic series far better than anything else here. k-means on descriptors groups by physical properties, and scores almost nothing against the series, because it will happily put a benzamide and a sulfonamide in one cluster when they are the same size and polarity. Hierarchical clustering on those same descriptors does no better than chance. Scaffolds group by ring system alone, and because our amines bring rings of their own, 72 compounds yield 43 scaffolds.
 
 ```{admonition} ⚠️ Silhouette scores do not validate chemistry
 :class: warning
@@ -157,7 +219,26 @@ Look at the last column. The Butina partition — the one that actually recovers
 
 ## Picking a diverse subset
 
-Suppose you can test twelve compounds. Picking at random gives a sample of the library's bulk; **MaxMin** picking instead chooses compounds that are as far as possible from the ones already chosen, which covers the edges {cite:p}`schmuker2004`.
+Suppose you can test twelve compounds out of seventy-two.
+
+Picking at random gives you a fair sample of the library's bulk, which means you mostly get compounds from wherever the library is crowded. **MaxMin** picking does the opposite: it repeatedly chooses the compound that is furthest from everything already chosen, so it reaches the edges {cite:p}`schmuker2004`.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Random picks the crowd; MaxMin picks the edges')
+import numpy as np
+rngx = np.random.default_rng(4)
+pts = np.vstack([rngx.normal([30, 60], 9, (26, 2)), rngx.normal([58, 72], 6, (12, 2)), rngx.normal([50, 42], 7, (12, 2))])
+for ax_x, title, chosen in [(0, "random", [2, 5, 9, 14, 20, 31]), (48, "MaxMin", [int(np.argmax(pts[:, 0])), int(np.argmin(pts[:, 0])), int(np.argmax(pts[:, 1])), int(np.argmin(pts[:, 1])), 44, 38])]:
+    ax.scatter(pts[:, 0] * .42 + ax_x + 8, pts[:, 1] * .55 + 22, s=26, color="#c9d4da", zorder=2)
+    ax.scatter(pts[chosen, 0] * .42 + ax_x + 8, pts[chosen, 1] * .55 + 22, s=80,
+               color=cs.OCEAN if ax_x == 0 else cs.CORAL, edgecolors="white", zorder=4)
+    ax.text(ax_x + 22, 84, title, ha="center", fontsize=11, color=cs.OCEAN if ax_x == 0 else cs.CORAL, fontweight="bold")
+cs._used(ax, 18, 88)
+cs.finish(fig, ax, 'Figure 12.3  Twelve picks from the same library, two strategies.')
+```
+
+Which is better depends on what you are buying: a sense of the typical compound, or coverage of everything the library contains.
 
 ```{code-cell} ipython3
 n_pick = 12
@@ -184,7 +265,13 @@ rows.append({"selection": "200 random draws (mean)", **repeats.to_dict()})
 pd.DataFrame(rows).set_index("selection").round(3)
 ```
 
-The gain is real but modest, and it shows up where it matters. Averaged over 200 draws, random selection leaves some compound 0.70 in Tanimoto distance from everything picked; MaxMin brings that worst case down to 0.58, and its twelve compounds are slightly less similar to each other (0.22 against 0.25). Mean coverage barely moves, 0.367 against 0.395 — so if you quote only the mean, MaxMin looks like it does nothing. The worst case is the number to report, because it is the compound your screen will know least about. Random selection is not useless either, and it has one advantage worth remembering: a MaxMin set is biased towards the odd corners of a library, which are sometimes odd for good reasons.
+The gain is real but modest, and it appears in one column rather than all of them.
+
+The **mean** distance to the nearest pick barely moves: 0.367 for MaxMin against 0.395 for random. Quote only that and MaxMin looks pointless.
+
+The **worst case** is where it shows. Averaged over 200 draws, random selection leaves some compound 0.70 away in Tanimoto distance from everything you picked — a compound your screen will tell you nothing about. MaxMin brings that down to 0.58.
+
+So report the worst case, not the mean. And keep one caution in mind: a MaxMin set leans towards the odd corners of a library, and compounds are sometimes odd for good reasons.
 
 ```{code-cell} ipython3
 fig, axes = plt.subplots(1, 2, figsize=(10, 3.4), sharex=True, sharey=True)
@@ -201,7 +288,24 @@ plt.show()
 
 ## Three projections, one dataset
 
-A map takes points in a 2048-dimensional fingerprint space, or an 8-dimensional descriptor space, and draws them on a page. Something must be lost. What differs between the methods is *what*.
+A map takes points living in 2048 dimensions and draws them on a flat page. Something must be lost; the only question is what.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three projections keep three different things')
+for k, (name, keeps, loses, colour) in enumerate([("PCA", "distances, as well as two axes can", "detail in every other direction", cs.OCEAN),
+                                                  ("t-SNE", "who is near whom", "how far apart the groups are", cs.PLUM),
+                                                  ("UMAP", "neighbourhoods, some global shape", "exact distances either way", cs.SAGE)]):
+    y = 80 - 26 * k
+    cs.box(ax, 15, y, name, w=20, h=15, colour=colour, bold=True, fontsize=11)
+    cs.icon(ax, 32, y, "tick", size=3.4, colour=cs.SAGE)
+    ax.text(36, y, keeps, va="center", fontsize=9.5, color=cs.INK)
+    cs.icon(ax, 70, y, "cross", size=3.4, colour=cs.CORAL)
+    ax.text(74, y, loses, va="center", fontsize=9.5, color=cs.INK)
+cs.finish(fig, ax, 'Figure 12.4  Read a map for what its method preserves, and nothing else.')
+```
+
+The three panels below are the same seventy-two compounds every time.
 
 ```{code-cell} ipython3
 fp_matrix = np.array([np.array(fp) for fp in fps], dtype=float)
@@ -253,7 +357,11 @@ for name, coords in [("PCA", coords_pca), ("t-SNE", coords_tsne), ("UMAP", coord
 pd.DataFrame(rows).set_index("projection").round(2)
 ```
 
-There is the number that should accompany every chemical-space map and never does: how well the distances on the page track the distances in the real space. PCA, which optimises exactly this, scores highest at 0.85; t-SNE reaches 0.76 and UMAP 0.63, because neither was trying to preserve distance in the first place. A beautiful t-SNE plot with well-separated islands is a picture of local neighbourhoods, and reading "these two groups are far apart, so they are very different" off it is a mistake.
+There is the number that should accompany every chemical-space map and almost never does: how well distance on the page tracks distance in the real space.
+
+PCA scores 0.85, because preserving distance is exactly what it optimises. t-SNE reaches 0.76 and UMAP 0.63, because neither was trying to preserve distance at all.
+
+So a beautiful t-SNE plot with well-separated islands is a picture of *local neighbourhoods*. Reading "these two groups are far apart on the page, so they must be very different" off it is a mistake, and a common one.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
