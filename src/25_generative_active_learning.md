@@ -14,7 +14,44 @@ kernelspec:
 Two generators built from scratch, a demonstration of what happens when you optimise a model instead of a molecule, and a retrospective active-learning campaign on real measurements.
 ```
 
-Prediction answers "how good is this molecule?". Generation asks the harder question — "which molecule should I make?" — and the difference is not one of degree. A predictive model is handed a finite list; a generator faces a space estimated at 10⁶⁰ drug-like structures, of which perhaps 10⁸ have ever been synthesised. The interesting part of the problem is not producing novel structures, which is easy, but producing ones worth the three weeks of a chemist's time that making them costs.
+Prediction answers "how good is this molecule?". Generation asks the harder question — "which molecule should I make?" — and the difference is not one of degree.
+
+A predictive model is handed a finite list. A generator faces a space estimated at 10⁶⁰ drug-like structures, of which perhaps 10⁸ have ever been synthesised.
+
+The interesting part of the problem is not producing novel structures. That is easy. It is producing ones worth the three weeks of a chemist's time that making them costs.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two kinds of question')
+cs.box(ax, 27, 80, "prediction", w=42, h=11, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 80, "generation", w=42, h=11, colour=cs.CORAL, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 64, "score the molecules on this list", colour=cs.OCEAN, wrap=38, fontsize=9.5)
+cs.detail(ax, 75, 64, "propose a molecule from 10\u2076\u2070 possibilities", colour=cs.CORAL, wrap=38, fontsize=9.5)
+cs.molecule(ax, 16, 40, "CC(=O)Oc1ccccc1C(=O)O", w=24, h=20)
+cs.molecule(ax, 40, 40, "CC(C)Cc1ccc(cc1)C(C)C(=O)O", w=26, h=20)
+cs.icon(ax, 68, 40, "target", size=9, colour=cs.CORAL, label="a space nobody has enumerated")
+cs.icon(ax, 90, 40, "person", size=9, colour=cs.CORAL, label="three weeks per molecule made")
+cs.tip(ax, 50, 14, "Novelty is free. Worth making is the whole difficulty.", w=90, wrap=80)
+cs.finish(fig, ax, "Figure 25.1  A generator is a search, and the budget is a chemist's time.")
+```
+
 
 This chapter builds two generators that run in seconds, then spends most of its length on what comes after generation: constraining the output, choosing what to measure next, and evaluating a set of molecules that nobody has made. The last of these is where most of the field's difficulty actually lives.
 
@@ -119,7 +156,25 @@ Draw.MolsToGridImage(show, molsPerRow=4, subImgSize=(230, 190),
                               f"SA {sascorer.calculateScore(m):.1f}" for m in show])
 ```
 
-The valid novel structures are chemically unremarkable in a revealing way: they are recombinations of common fragments, because that is all a character model of this size can represent. This is the trade-off the whole field negotiates. Larger models produce more valid, more diverse and more interesting output; they also require corpora and compute that put them out of reach of a chapter like this one, and — as Chapter 24 argued — their advantages need measuring rather than assuming.
+The valid novel structures are chemically unremarkable in a revealing way. They are recombinations of common fragments, because that is all a character model of this size can represent.
+
+This is the trade-off the whole field negotiates. Larger models produce more valid, more diverse and more interesting output. They also need corpora and compute that put them out of reach of a chapter like this one, and — as Chapter 24 argued — their advantages need measuring rather than assuming.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two ways to build a molecule generator')
+cs.box(ax, 27, 80, "as a string", w=42, h=11, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 80, "as a graph", w=42, h=11, colour=cs.SAGE, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 64, "learn SMILES character by character, then sample", colour=cs.OCEAN, wrap=38, fontsize=9.5)
+cs.detail(ax, 75, 64, "cut known molecules at sensible bonds, then reassemble", colour=cs.SAGE, wrap=38, fontsize=9.5)
+cs.chip(ax, 16, 44, "37 % valid", colour=cs.CORAL)
+cs.chip(ax, 38, 44, "unclosed rings, bad valences", colour=cs.CORAL)
+cs.chip(ax, 64, 44, "100 % valid", colour=cs.SAGE)
+cs.chip(ax, 88, 44, "but built from the same 518 pieces", colour=cs.SAGE)
+cs.box(ax, 50, 24, "one method can say anything and much of it is nonsense; the other can only say what its fragments allow", w=86, h=14, colour=cs.PLUM, wrap=78, fontsize=10, bold=True)
+cs.finish(fig, ax, 'Figure 25.2  Validity by learning, or validity by construction.')
+```
+
 
 ## Generating molecules as graphs
 
@@ -236,7 +291,24 @@ The library's median molecule weighs 610 daltons. Every one of the model's eight
 
 The second is **mode collapse**. Those eight molecules sit on three scaffolds and the top fifty on fifteen, out of 1,200 scaffolds in the library, and the first seven are all substituted pteridines. Maximising a smooth function over a discrete space finds the single best region and then reports every molecule in it, so a project handed this list pays for eight compounds and learns about three.
 
-The model is not wrong in either case. It was asked which molecules it scores highest and it answered. The error is in treating a model's extremum as a design goal, when the model's accuracy was only ever established near its training data.
+The model is not wrong in either case. It was asked which molecules it scores highest, and it answered.
+
+The error is in treating a model's extremum as a design goal, when the model's accuracy was only ever established near its training data.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What optimising a model gets you')
+cs.box(ax, 50, 80, "ask a model for its favourite molecules", w=68, h=11, colour=cs.PLUM, wrap=56, fontsize=10.5, bold=True)
+cs.box(ax, 26, 62, "reward hacking", w=42, h=11, colour=cs.CORAL, wrap=38, fontsize=10, bold=True)
+cs.box(ax, 76, 62, "mode collapse", w=42, h=11, colour=cs.OCEAN, wrap=38, fontsize=10, bold=True)
+cs.detail(ax, 26, 48, "a library with a median weight of 610 daltons, and every favourite between 160 and 266", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.detail(ax, 76, 48, "eight favourites on three scaffolds, out of 1,200 in the library", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.molecule(ax, 26, 26, "CCO", w=18, h=16, label="the edge of the space")
+cs.molecule(ax, 70, 26, "Nc1ncnc2nc[nH]c12", w=24, h=18, label="the same scaffold, seven times")
+cs.tip(ax, 50, 6, "You pay for eight compounds and learn about three.", w=90, wrap=80)
+cs.finish(fig, ax, "Figure 25.3  A model's extremum is a statement about the model, not about chemistry.")
+```
+
 
 ```{code-cell} ipython3
 fig, ax = plt.subplots(figsize=(7.5, 4.4))
@@ -367,7 +439,24 @@ fig.tight_layout()
 
 Two lessons sit in that pair of panels, and the second one is the useful one.
 
-The size of the effect is the first lesson. After 225 measurements — a fifth of the library — greedy selection has found 43.6 of the 50 best compounds and random selection has found 11.8. The model is worth roughly four times the budget.
+The size of the effect is the first lesson. After 225 measurements — a fifth of the library — greedy selection has found 43.6 of the 50 best compounds, and random selection has found 11.8.
+
+The model is worth roughly four times the budget.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The same budget, spent three ways')
+for x, name, score, body, colour in [(20, "random", "11.8 / 50", "the baseline every claim must beat", "#7b8a94"),
+                                     (50, "greedy", "43.6 / 50", "test what the model likes most", cs.SAGE),
+                                     (80, "uncertainty", "10.0 / 50", "test what the model understands least", cs.CORAL)]:
+    cs.box(ax, x, 80, name, w=26, h=11, colour=colour, fontsize=10.5, bold=True)
+    cs.chip(ax, x, 62, score, colour=colour)
+    cs.detail(ax, x, 48, body, colour=colour, wrap=28, fontsize=9)
+cs.box(ax, 50, 28, "uncertainty sampling builds a model that is accurate everywhere. That is a different goal.", w=84, h=13, colour=cs.PLUM, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 10, "After 225 of 1,100 measurements, with the same assay and the same compounds.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 25.4  Choosing what to measure next is worth more than any modelling choice here.')
+```
+
 
 The second lesson is in the ordering. Pure uncertainty sampling finishes at 10.0, *worse than random*, because it spends every measurement on the compounds the model understands least, and those are rarely the compounds a project wants. Uncertainty sampling is the correct strategy for a different objective — building a model that is accurate everywhere — and conflating the two objectives is a common and expensive mistake.
 
@@ -435,7 +524,24 @@ The n-gram model fails on validity (0.391) and on uniqueness (0.680), which is w
 
 The fragment model is perfect on the first three rows and poor underneath. Its internal diversity is 0.631 against the training set's 0.922, because every product is built from the same 518 pieces; its median SA score is 4.0 against 2.3, because assembled molecules are harder to make than designed ones; and its 33.9 scaffolds per hundred molecules *exceeds* the training set's 24.1, which sounds like a win and is not — it is the signature of recombining ring systems into pairings no chemist chose.
 
-That third column is the control generative papers almost never include. Measuring the training set against itself gives the values a generator that had learned the distribution exactly would produce, and any metric where a generator beats it deserves suspicion rather than a bold font.
+That third column is the control that generative papers almost never include.
+
+Measuring the training set against itself gives the values a generator that had learned the distribution *exactly* would produce. Any metric where a generator beats that reference deserves suspicion rather than a bold font.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'The reference column, and why it belongs in the table')
+cs.box(ax, 20, 80, "the string model", w=26, h=11, colour=cs.OCEAN, fontsize=10, bold=True)
+cs.box(ax, 50, 80, "the fragment model", w=26, h=11, colour=cs.SAGE, wrap=24, fontsize=10, bold=True)
+cs.box(ax, 80, 80, "the training set, against itself", w=26, h=11, colour=cs.PLUM, wrap=24, fontsize=10, bold=True)
+cs.detail(ax, 20, 64, "diversity 0.919 \u2014 by copying a diverse training set", colour=cs.OCEAN, wrap=28, fontsize=9)
+cs.detail(ax, 50, 64, "33.9 scaffolds per hundred \u2014 more than the reference", colour=cs.SAGE, wrap=28, fontsize=9)
+cs.detail(ax, 80, 64, "24.1 scaffolds per hundred, chosen by chemists", colour=cs.PLUM, wrap=28, fontsize=9)
+cs.box(ax, 50, 38, "beating the reference on diversity is the signature of recombining ring systems nobody chose", w=84, h=14, colour=cs.CORAL, wrap=76, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "Every generative metric needs the number a perfect generator would score.", w=90, wrap=82)
+cs.finish(fig, ax, 'Figure 25.5  Without the control column, a worse generator looks like a better one.')
+```
+
 
 ```{admonition} ⚠️ The metric that is missing
 :class: warning
