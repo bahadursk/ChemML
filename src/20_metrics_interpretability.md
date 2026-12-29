@@ -14,7 +14,43 @@ kernelspec:
 The last chapter of Module 5, and the one that decides whether anyone acts on your model.
 ```
 
-A model's output reaches a person as two things: a number, and a reason to believe it. This chapter is about both. The first half takes the standard metrics apart and shows what each one conceals — a model can have an excellent R² and be useless for ranking, or a flawless accuracy and never find the compounds you care about. The second half is interpretability: permutation importance, SHAP values, and the plain explanation a chemist can act on, which usually turns out to be a list of similar compounds with their measured values.
+A model's output reaches a person as two things: a number, and a reason to believe it. This chapter is about both.
+
+The first half takes the standard metrics apart and shows what each one conceals. A model can have an excellent R² and be useless for ranking, or a flawless accuracy and never find the compounds you care about.
+
+The second half is interpretability: permutation importance, SHAP values, and the plain explanation a chemist can act on — which usually turns out to be a list of similar compounds with their measured values.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'What has to reach the person who acts')
+cs.box(ax, 50, 80, "a prediction nobody acts on was not worth making", w=70, h=11, colour=cs.PLUM, wrap=64, fontsize=10.5, bold=True)
+cs.box(ax, 27, 64, "the number", w=40, h=12, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 64, "the reason to believe it", w=40, h=12, colour=cs.CORAL, wrap=36, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 46, "chosen metric, honest split, stated error", colour=cs.OCEAN, wrap=38, fontsize=9.5)
+cs.detail(ax, 75, 46, "what moved it, and which measured compounds look like this one", colour=cs.CORAL, wrap=38, fontsize=9.5)
+cs.icon(ax, 27, 28, "chart", size=8, colour=cs.OCEAN)
+cs.icon(ax, 75, 28, "person", size=8, colour=cs.CORAL)
+cs.tip(ax, 50, 12, "A chemist decides with both. Give them one and they fall back on their own judgement.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 20.1  Two halves of a usable prediction.')
+```
+
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -92,9 +128,32 @@ variants["one bad outlier"][0] -= 6.0
 print(pd.DataFrame({k: metrics(y_test, v) for k, v in variants.items()}).T.round(3).to_string())
 ```
 
-Four models that differ in ways a chemist would describe completely differently, and the metrics respond selectively. A constant bias of 0.8 log units leaves the rank correlations untouched — the compounds are still ordered correctly — while RMSE, MAE and R² all deteriorate. Stretching the predictions does the same. And a single badly wrong compound moves RMSE much more than MAE, because RMSE squares its errors before averaging.
+Four sets of predictions that differ in ways a chemist would describe completely differently, and the metrics respond selectively.
 
-That selectivity is the reason to report several. Which one *decides* depends on the use:
+**A constant bias of 0.8 log units** leaves the rank correlations untouched at 0.961 — the compounds are still in the right order — while RMSE goes from 0.543 to 0.954 and R² from 0.938 to 0.808.
+
+**Stretching the predictions** by 1.3 does the same thing: ranks unchanged, errors worse.
+
+**One badly wrong compound** moves RMSE from 0.543 to 0.671 while MAE barely shifts, 0.400 to 0.426, because RMSE squares errors before averaging.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three failures, and which metric notices')
+cs.box(ax, 20, 86, "a constant bias", w=28, h=11, colour=cs.OCEAN, wrap=26, fontsize=10, bold=True)
+cs.box(ax, 50, 86, "a stretched scale", w=28, h=11, colour=cs.SAGE, wrap=26, fontsize=10, bold=True)
+cs.box(ax, 80, 86, "one bad outlier", w=28, h=11, colour=cs.CORAL, wrap=26, fontsize=10, bold=True)
+cs.detail(ax, 20, 70, "every prediction 0.8 too low", colour=cs.OCEAN, wrap=28, fontsize=9.5)
+cs.detail(ax, 50, 70, "the spread exaggerated", colour=cs.SAGE, wrap=28, fontsize=9.5)
+cs.detail(ax, 80, 70, "one compound out by six", colour=cs.CORAL, wrap=28, fontsize=9.5)
+cs.chip(ax, 20, 54, "ranks unharmed", colour=cs.OCEAN)
+cs.chip(ax, 50, 54, "ranks unharmed", colour=cs.SAGE)
+cs.chip(ax, 80, 54, "RMSE punishes it", colour=cs.CORAL)
+cs.box(ax, 50, 34, "a model can be perfect for ranking and wrong for every absolute number", w=80, h=12, colour=cs.PLUM, wrap=72, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "Report several metrics; let the use decide which one is allowed to make the decision.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 20.2  No single number describes how a model is wrong.')
+```
+
+Which metric *decides* depends on the use:
 
 - **Ranking a library for synthesis**: Spearman or Kendall. The absolute values are irrelevant; the order is everything.
 - **Deciding whether a compound passes a threshold**: accuracy near the threshold, not overall error.
@@ -157,7 +216,23 @@ Enrichment answers the question a screening chemist asks: if I test the top 5% t
 
 ## Calibration: probabilities that mean something
 
-A probability of 0.8 should mean that about 80% of such compounds are positive. Models are not calibrated by default, and an uncalibrated probability cannot be used in any cost calculation.
+A probability of 0.8 should mean that about 80% of compounds given 0.8 turn out positive. That is the whole definition, and it is not what a model gives you by default.
+
+An uncalibrated probability can still rank compounds correctly. It just cannot be put into a cost calculation, because the number is not a frequency.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.2, 'Two different things a model can get right')
+cs.box(ax, 27, 86, "discrimination", w=42, h=11, colour=cs.OCEAN, fontsize=10.5, bold=True)
+cs.box(ax, 75, 86, "calibration", w=42, h=11, colour=cs.CORAL, fontsize=10.5, bold=True)
+cs.detail(ax, 27, 70, "does it put positives above negatives? measured by ROC AUC", colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.detail(ax, 75, 70, "does 0.8 mean 80%? measured by the Brier score and the calibration curve", colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.box(ax, 50, 46, "a model can rank perfectly and still claim 0.9 for compounds that are positive half the time", w=82, h=14, colour=cs.PLUM, wrap=74, fontsize=10, bold=True)
+cs.detail(ax, 27, 28, "good enough for triage", colour=cs.OCEAN, wrap=38, fontsize=9.5)
+cs.detail(ax, 75, 28, "required for any decision about costs", colour=cs.CORAL, wrap=38, fontsize=9.5)
+cs.finish(fig, ax, 'Figure 20.3  Ranking well and being honest are separate achievements.')
+```
+
 
 ```{code-cell} ipython3
 # Calibration needs enough positives to fill the bins, so use the commoner class of
@@ -220,7 +295,22 @@ top = pd.DataFrame({"descriptor": X.columns,
 print(top.round(3).to_string(index=False))
 ```
 
-Permutation importance shuffles one descriptor and measures how much worse the model gets. It is honest about the model as fitted — but with correlated descriptors it *understates* importance, because shuffling `MolWt` leaves `HeavyAtomMolWt` intact and the model simply uses the other one. Read it alongside the correlation structure from Chapter 14, never on its own.
+Permutation importance shuffles one descriptor and measures how much worse the model gets. `MolLogP` costs 1.70 log units of RMSE when scrambled; the next descriptor costs 0.125.
+
+It is honest about the model as fitted, with one large caveat. With correlated descriptors it **understates** importance: shuffling `MolWt` leaves `HeavyAtomMolWt` intact, the model quietly uses the other one, and both look unimportant.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.0, 'Why two useful descriptors can both look useless')
+cs.box(ax, 50, 79, "shuffle MolWt alone", w=56, h=11, colour=cs.OCEAN, wrap=52, fontsize=10.5, bold=True)
+cs.arrow(ax, (50, 73), (50, 70), colour="#9aa7ad")
+cs.box(ax, 26, 62, "the model switches to HeavyAtomMolWt", w=42, h=13, colour=cs.SAGE, wrap=38, fontsize=10, bold=True)
+cs.box(ax, 74, 62, "the score barely moves", w=42, h=13, colour=cs.CORAL, wrap=38, fontsize=10, bold=True)
+cs.box(ax, 50, 38, "conclusion drawn: \u201cmolecular weight does not matter\u201d \u2014 which is false", w=80, h=13, colour=cs.PLUM, wrap=72, fontsize=10, bold=True)
+cs.tip(ax, 50, 14, "Shuffle correlated descriptors as a group, or read the importance beside the correlation map of Chapter 14.", w=92, wrap=88)
+cs.finish(fig, ax, 'Figure 20.4  Permutation importance measures the model, not the chemistry.')
+```
+
 
 ```{code-cell} ipython3
 explainer = shap.TreeExplainer(model)
@@ -295,7 +385,24 @@ print(text)
 Draw.MolsToGridImage(mols, legends=legends, molsPerRow=4, subImgSize=(230, 190))
 ```
 
-Put that in front of a chemist and the conversation becomes productive immediately: they can see whether the analogues really are analogues, whether the measured values make sense, and whether the compound sits in familiar territory. The SHAP line adds the model's own reasoning; the neighbour table adds the evidence. A model that cannot produce the second is hard to trust, however elegant its attributions.
+Put that in front of a chemist and the conversation becomes productive immediately. They can see whether the analogues really are analogues, whether the measured values make sense, and whether the compound sits in familiar territory.
+
+The SHAP line adds the model's own reasoning. The neighbour table adds the evidence. A model that cannot produce the second is hard to trust, however elegant its attributions.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'What to put in front of a chemist')
+cs.box(ax, 50, 80, "predicted log S \u22123.24 for this compound", w=68, h=11, colour=cs.PLUM, wrap=62, fontsize=10.5, bold=True)
+cs.molecule(ax, 16, 62, "CCN(CC)C(=S)SCC(Cl)=C", w=26, h=22, label="the query")
+cs.arrow(ax, (31, 62), (39, 62), colour="#9aa7ad")
+cs.molecule(ax, 50, 62, "CCN(CC)C(=S)SSC(=S)N(CC)CC", w=28, h=22, label="Tanimoto 0.48, measured \u22124.86")
+cs.molecule(ax, 84, 62, "CCCN(CCC)C(=O)SCC", w=26, h=22, label="Tanimoto 0.26, measured \u22123.53")
+cs.box(ax, 27, 30, "the model's reasoning: MolLogP \u22120.42, BertzCT +0.11", w=44, h=12, colour=cs.OCEAN, wrap=40, fontsize=9.5)
+cs.box(ax, 75, 30, "the evidence: measured relatives and how close they are", w=44, h=12, colour=cs.CORAL, wrap=40, fontsize=9.5)
+cs.tip(ax, 50, 12, "An attribution explains the model. Neighbours with measured values explain the chemistry.", w=92, wrap=84)
+cs.finish(fig, ax, 'Figure 20.5  The most persuasive explanation is usually a table of measured analogues.')
+```
+
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
