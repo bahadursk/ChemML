@@ -14,11 +14,39 @@ kernelspec:
 You need only lists, dictionaries, loops and functions. Everything about chemistry in code starts here.
 ```
 
-A chemist draws a molecule; a computer stores a graph. Between those two pictures sits a line of text. **SMILES** — the Simplified Molecular Input Line Entry System — writes a structure as a short string such as `CC(=O)Oc1ccccc1C(=O)O`, and that string is what travels through databases, spreadsheets, web forms and machine-learning pipelines {cite:p}`weininger1988`. Almost every workflow in this book begins by turning text into a molecule object and ends by turning a molecule object back into text, so the fidelity of that round trip decides whether the rest of the analysis means anything. A duplicated compound that two suppliers spelled differently will inflate a similarity score; a lost stereocentre will make two mirror-image drugs look like one; a silently rejected string will quietly shrink a dataset by five per cent and nobody will notice.
+A chemist draws a molecule. A computer stores a graph. Between those two pictures sits a line of text, and this chapter is about that line. **SMILES** — the Simplified Molecular Input Line Entry System — writes a structure as a short string such as `CC(=O)Oc1ccccc1C(=O)O`, and that string is what travels through databases, spreadsheets, web forms and machine-learning pipelines {cite:p}`weininger1988`. Almost every workflow in this book begins by turning text into a molecule object and ends by turning a molecule object back into text, so the fidelity of that round trip decides whether the rest of the analysis means anything. A duplicated compound that two suppliers spelled differently will inflate a similarity score; a lost stereocentre will make two mirror-image drugs look like one; a silently rejected string will quietly shrink a dataset by five per cent and nobody will notice.
 
-This chapter takes SMILES apart. You will read the grammar well enough to write strings by hand and to recognise what an unfamiliar one means, convert text into RDKit molecules and back, see why a *canonical* form is the only safe way to compare structures as strings, handle stereochemistry without losing it, and look at the graph that lives underneath — the atoms, the bonds and the adjacency matrix that every descriptor and every graph neural network in later chapters is computed from. We finish with the unglamorous but essential work of validating a column of strings that arrived from somewhere else, which is how most real projects actually begin.
+This chapter takes SMILES apart, one piece at a time. You will learn to read the grammar well enough to write strings by hand and to work out what an unfamiliar one means. You will turn text into RDKit molecules and back again. You will see why a *canonical* form is the only safe way to compare structures as strings, and how to keep stereochemistry instead of losing it. Then you will look underneath the text, at the graph itself: the atoms, the bonds and the adjacency matrix that every descriptor and every graph neural network in later chapters is computed from. The chapter ends with the unglamorous but essential job of checking a column of strings that arrived from somewhere else, which is how most real projects actually begin.
 
-The imports below are the working set for the whole chapter: RDKit's core `Chem` module, its drawing tools, NumPy and pandas for tables, and Matplotlib for figures. Setting `ipython_useSVG` makes structures render as sharp vector drawings rather than bitmaps.
+The picture below is the whole chapter in one view. Read it left to right: text comes in, a toolkit turns it into an object, and that object is really two tables of numbers. Everything else in this book sits to the right of that last arrow.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+import sys
+from pathlib import Path
+sys.path.insert(0, str(next(base for base in [Path.cwd(), *Path.cwd().parents]
+                            if (base / "chemml_schemes.py").exists())))
+from chemml_schemes import (scheme, box, arrow, note, detail, finish, bracket,
+                            OCEAN, CORAL, SAGE, PLUM, INK)
+
+fig, ax = scheme(9.6, 3.9, "From a line of text to something a model can read")
+box(ax, 12, 60, "CC(=O)Oc1ccccc1C(=O)O", w=19, h=18, colour=OCEAN, fontsize=8,
+    wrap=11, bold=True)
+box(ax, 37, 60, "a molecule object: atoms, bonds, rings", w=19, h=18, colour=SAGE,
+    wrap=15)
+box(ax, 62, 60, "an atom table and a bond table", w=19, h=18, colour=PLUM, wrap=15)
+box(ax, 87, 60, "numbers: descriptors, fingerprints, graphs", w=19, h=18,
+    colour=CORAL, wrap=15)
+for x0, x1, label in [(22, 27, "parse"), (47, 52, "read off"), (72, 77, "compute")]:
+    arrow(ax, (x0, 60), (x1, 60), label=label, label_offset=4.5)
+note(ax, "this is the step that quietly fails: a bad string returns None",
+     (16, 51), (14, 28), colour=CORAL, wrap=24, align="center")
+note(ax, "Chapters 6 to 12 live here", (87, 51), (84, 30), colour=PLUM, wrap=24,
+     align="center")
+finish(fig, ax, "Figure 1.1  The pipeline every chapter of this book sits inside.")
+```
+
+The imports below are the working set for the whole chapter: RDKit's core `Chem` module, its drawing tools, NumPy and pandas for tables, and Matplotlib for figures. Setting `ipython_useSVG` makes structures render as sharp vector drawings rather than bitmaps. The last two imports load this book's own drawing helpers, which produce the schemes and the soft "cartoon" structures you will see throughout.
 
 ```{code-cell} ipython3
 from rdkit import Chem
@@ -29,6 +57,16 @@ from IPython.display import SVG
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+import sys
+from pathlib import Path
+
+# The book's own drawing helpers (book/chemml_schemes.py): schemes and cartoon
+# structures. Everything they draw is original, built with Matplotlib and RDKit.
+sys.path.insert(0, str(next(base for base in [Path.cwd(), *Path.cwd().parents]
+                            if (base / "chemml_schemes.py").exists())))
+from chemml_schemes import (OCEAN, CORAL, SAGE, PLUM, INK, scheme, box, arrow,
+                            note, chip, bracket, band, detail, finish, cartoon,
+                            cartoon_row)
 
 IPythonConsole.ipython_useSVG = True
 IPythonConsole.molSize = (340, 250)
@@ -37,9 +75,39 @@ print("RDKit", Chem.rdBase.rdkitVersion)
 
 ## How a SMILES string encodes a graph
 
-A SMILES string is a depth-first walk along the molecular graph, written down as you go. Four rules carry most of the weight. **Atoms** are their element symbols: `C`, `N`, `O`, `Cl`. A capital letter means an aliphatic atom, a lower-case letter an aromatic one, so `C` is an sp³ carbon and `c` a carbon in an aromatic ring. Hydrogens are not written at all for the common elements; they are inferred from the standard valence, which is why `C` on its own means methane. **Bonds** between consecutive atoms are single by default, so `CC` is ethane; `=` and `#` mark double and triple bonds, giving `C=C` for ethene and `C#N` for hydrogen cyanide. **Branches** are parenthesised: `CC(C)C` is isobutane, where the walk steps out to a methyl group and comes back. **Rings** are closed by a pair of matching digits: in `C1CCCCC1` the first and last carbons both carry the label `1`, which tells the reader to bond them together.
+Imagine walking around a molecule with a pencil, writing down each atom as you reach it. You never lift the pencil, and when you reach a dead end you go back to the last junction and set off again. That walk, written down, is a SMILES string. Nothing more complicated is going on.
 
-Four strings are enough to show all four rules at once.
+Four rules carry almost all the weight.
+
+**Atoms are written as their element symbols**: `C`, `N`, `O`, `Cl`. A capital letter means an ordinary, non-aromatic atom; a lower-case letter means an atom in an aromatic ring. So `C` is an sp³ carbon and `c` is a carbon inside a benzene-like ring. Hydrogens are usually not written at all. The toolkit works out how many each atom needs from its normal valence, which is why the single letter `C` means methane: carbon makes four bonds, no neighbours are written, so four hydrogens are implied.
+
+**Bonds between neighbouring atoms are single unless you say otherwise.** `CC` is therefore ethane — two carbons joined by a single bond, with the hydrogens implied. Write `=` for a double bond and `#` for a triple one, giving `C=C` for ethene and `C#N` for hydrogen cyanide.
+
+**Branches go in parentheses.** `CC(C)C` is isobutane: walk to a carbon, step aside into a methyl group, come back, carry on. Whatever is inside the brackets hangs off the atom written just before them.
+
+**Rings are closed with matching digits.** In `C1CCCCC1` the first carbon is tagged `1` and so is the last, which tells the reader to join those two atoms. The digit is a label, not a count: it is reused as soon as its ring is closed, so a molecule with ten rings rarely needs a digit above `3`.
+
+The scheme below shows all four rules at work on one real molecule, and the four strings after it show them one at a time.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = scheme(9.6, 4.4, "Reading CC(=O)Oc1ccccc1C(=O)O one piece at a time")
+pieces = [("CC", "two carbons,\nsingle bond", OCEAN, 12),
+          ("(=O)", "a branch holding a\ndouble-bonded oxygen", CORAL, 30),
+          ("O", "back on the main walk:\nan ester oxygen", SAGE, 47),
+          ("c1ccccc1", "six aromatic carbons;\nthe two 1s close the ring", PLUM, 66),
+          ("C(=O)O", "a carboxylic acid\nhanging off the ring", CORAL, 87)]
+for text, meaning, colour, x in pieces:
+    box(ax, x, 66, text, w=15, h=12, colour=colour, fontsize=10, bold=True, wrap=12)
+    detail(ax, x, 50, meaning, colour=colour, wrap=22)
+for x0, x1 in [(19.5, 22.5), (37.5, 39.5), (54.5, 58), (73.5, 79.5)]:
+    arrow(ax, (x0, 66), (x1, 66), width=1.6)
+ax.text(50, 88, "the walk runs left to right, exactly as you would read it aloud",
+        ha="center", fontsize=9, color=INK, style="italic")
+ax.text(50, 20, "put the five pieces together and you have aspirin",
+        ha="center", fontsize=9.5, color=INK, fontweight="bold")
+finish(fig, ax, "Figure 1.2  A SMILES string is read in order, like a sentence.")
+```
 
 ```{code-cell} ipython3
 basics = {
@@ -52,9 +120,9 @@ mols = [Chem.MolFromSmiles(s) for s in basics.values()]
 Draw.MolsToGridImage(mols, legends=list(basics), molsPerRow=4, subImgSize=(200, 170))
 ```
 
-Each drawing is RDKit's own layout, not part of the string: SMILES records *what is bonded to what*, never where the atoms sit on a page. Two chemists who draw aspirin differently still write the same SMILES, and that is the point.
+Each drawing is RDKit's own layout, not part of the string. This is worth pausing on, because it surprises people: SMILES records *what is bonded to what* and nothing about where the atoms sit on a page. Two chemists who draw aspirin at different angles, or flipped left to right, still write the same SMILES. The picture is generated fresh every time, by whichever program is doing the drawing.
 
-Reading a longer string is a matter of walking it slowly. The function below annotates a SMILES character by character, which is a useful habit when an unfamiliar string arrives and you want to know what it claims to be.
+Reading a longer string is just a matter of walking it slowly. The function below annotates a SMILES character by character, which is a useful habit when an unfamiliar string arrives and you want to know what it claims to be.
 
 ```{code-cell} ipython3
 def explain(smiles):
@@ -77,6 +145,14 @@ explain("CC(=O)Oc1ccccc1")   # the acetyl ester part of aspirin
 
 The output reads as a sentence: a methyl carbon, bonded to a carbon that carries a double-bonded oxygen in a branch, then a single-bonded oxygen, then six aromatic carbons closing a ring. That is an acetate ester on a benzene ring — the left-hand half of aspirin.
 
+Here is the same molecule drawn in this book's cartoon style, with that acetyl ester washed in colour so you can see which characters of the string became which atoms. Every figure of this kind in the book is made the same way: the pattern is given as SMARTS (Chapter 2 explains the notation), and whatever it matches is tinted.
+
+```{code-cell} ipython3
+SVG(cartoon("CC(=O)Oc1ccccc1C(=O)O", highlight="CC(=O)O[c]", size=(430, 300)))
+```
+
+The tinted region is `CC(=O)O` — the first six characters of the string. The untinted part is everything the walk met afterwards. A string and a structure are the same object seen two ways, and being able to move between the two views in your head is most of what "reading SMILES" means.
+
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
 Lower-case atoms are a claim about electronic structure, not a spelling choice. `c1ccccc1` asserts an aromatic sextet; `C1=CC=CC=C1` asserts alternating double bonds. RDKit treats both as benzene because it re-perceives aromaticity when it reads the string, but toolkits differ, and some older software does not.
@@ -84,7 +160,9 @@ Lower-case atoms are a claim about electronic structure, not a spelling choice. 
 
 ## Reading and writing with RDKit
 
-`Chem.MolFromSmiles` parses a string into a `Mol` object: it works out implicit hydrogens, checks that every valence is possible, and perceives rings and aromaticity. `Chem.MolToSmiles` goes the other way. A molecule is more than its string — it is a queryable object — and the first thing worth asking is how big it is and what it is made of.
+`Chem.MolFromSmiles` turns a string into a `Mol` object. It does four jobs while it reads: it works out how many hydrogens each atom needs, it checks that every valence is possible, it finds the rings, and it decides which atoms are aromatic. `Chem.MolToSmiles` goes the other way, writing an object back out as text.
+
+Once you hold a `Mol`, you have more than a string — you have something you can ask questions of. The first questions worth asking are how big it is and what it is made of.
 
 ```{code-cell} ipython3
 aspirin = Chem.MolFromSmiles("CC(=O)Oc1ccccc1C(=O)O")
@@ -97,7 +175,9 @@ print("back to SMILES:", Chem.MolToSmiles(aspirin))
 
 Thirteen heavy atoms, twenty-one atoms once the eight hydrogens are made explicit, and the formula C₉H₈O₄ with a relative molecular mass near 180 — which is aspirin, so the string parsed as intended. Notice that the SMILES that comes back out is *not* the string that went in: RDKit has rewritten it in its own canonical order. That rewriting is the subject of the next section, and it is the single most useful habit in this chapter.
 
-Hydrogens deserve a moment. RDKit keeps them implicit by default because a graph with explicit hydrogens is three times larger and no more informative for most purposes. `AddHs` makes them real atoms, which you need before generating 3D coordinates (Chapter 6) or counting them in a geometric descriptor; `RemoveHs` puts them away again.
+Hydrogens deserve a moment of their own, because they are the commonest source of confusion for newcomers. RDKit keeps them *implicit* by default: it knows they are there, it counts them, but it does not store them as separate atoms. It does this because a graph with explicit hydrogens is about three times larger while carrying no extra information for most purposes — the hydrogens are implied by the heavy atoms and their bonds.
+
+Two calls switch between the views. `AddHs` makes the hydrogens into real atoms, which you need before generating 3D coordinates (Chapter 6) or computing a descriptor that counts them geometrically. `RemoveHs` puts them away again. The number that appears in a table depends on which view you are in, so when a count looks wrong by a factor of two or three, this is the first thing to check.
 
 Now a more realistic task than a single molecule: a small table of structures, parsed in bulk, with a derived column. This is the shape of nearly every cheminformatics script you will write.
 
@@ -137,7 +217,9 @@ Draw.MolsToGridImage([Chem.MolFromSmiles(s) for s in analgesics.values()],
 
 ## Canonical SMILES: the only safe way to compare strings
 
-A molecule has many valid SMILES, because the walk can start at any atom and take branches in any order. Ethanol is `CCO`, `OCC` and `C(C)O`; all three parse to the same molecule. Comparing raw strings therefore tells you nothing: two different strings may be the same compound, and that is how duplicate rows survive into a dataset.
+One molecule has many valid SMILES. This follows directly from how the string is made: the walk can start at any atom, and at every junction it can take the branches in any order. Ethanol can be written `CCO` if you start at the methyl end, `OCC` if you start at the oxygen, or `C(C)O` if you treat the second carbon as a branch. All three are correct, and all three parse to the same molecule.
+
+The consequence matters more than the fact. **Comparing raw SMILES strings tells you nothing.** Two different strings are often the same compound. If you deduplicate a table by its structure column as it arrived, you will keep both copies, and the compound will be counted twice in everything you do afterwards — every average, every similarity, every model.
 
 ```{code-cell} ipython3
 for s in ["CCO", "OCC", "C(C)O", "[CH3][CH2][OH]"]:
@@ -145,9 +227,29 @@ for s in ["CCO", "OCC", "C(C)O", "[CH3][CH2][OH]"]:
     print(f"{s:>16}  ->  {Chem.MolToSmiles(m)}")
 ```
 
-Every spelling collapses to the same output. A **canonical SMILES** is the one string a toolkit chooses for a structure by numbering the atoms in a reproducible way, so that identical molecules always produce identical text. Two canonical strings agreeing is strong evidence of the same structure; two raw strings disagreeing is evidence of nothing at all.
+Every spelling collapses to the same output. That output is the **canonical SMILES**: the one string a toolkit picks for a structure, chosen by numbering the atoms in a reproducible way before writing the walk. The algorithm does not care which string came in; it always produces the same string out for the same molecule.
 
-The caveat is that *canonical* means canonical within one toolkit and one version. RDKit's canonical SMILES for a molecule need not match another program's, so a canonical SMILES is a key for your own analysis, not a universal identifier. Chapter 2 introduces InChIKey, which is designed for that job.
+So the rule is simple, and the scheme below says it in one picture. Two canonical strings that agree are strong evidence of the same structure. Two raw strings that disagree are evidence of nothing at all.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = scheme(9.6, 4.2, "Why you canonicalise before you compare")
+for y, text, colour in [(78, "CCO", OCEAN), (60, "OCC", CORAL), (42, "C(C)O", SAGE),
+                        (24, "[CH3][CH2][OH]", PLUM)]:
+    box(ax, 17, y, text, w=24, h=12, colour=colour, fontsize=10, bold=True, wrap=18)
+    arrow(ax, (30, y), (44, 51), width=1.4, colour=colour, curve=0.08)
+box(ax, 56, 51, "MolFromSmiles\n+ MolToSmiles", w=20, h=18, colour=INK,
+    fill="#e6eaec", fontsize=9, wrap=18, bold=True)
+box(ax, 84, 51, "CCO", w=20, h=14, colour=INK, fill="#dceaf4", fontsize=12, bold=True)
+arrow(ax, (66.5, 51), (73.5, 51), width=2.0)
+note(ax, "four spellings a chemist might type, all of them correct",
+     (17, 72), (36, 86), colour=INK, wrap=26, align="center")
+note(ax, "one canonical string: safe to compare, safe to use as a join key",
+     (84, 44), (72, 16), colour=INK, wrap=30)
+finish(fig, ax, "Figure 1.3  Canonicalisation is the step that makes string comparison mean something.")
+```
+
+There is one caveat, and it is important enough to state twice in this book. *Canonical* means canonical within one toolkit and one version. RDKit's canonical SMILES for a molecule need not match another program's, so a canonical SMILES is a key for your own analysis, not a universal identifier. Chapter 2 introduces InChIKey, which is designed for that job.
 
 Here is the real task: a compound list that arrived with duplicate structures hiding behind different spellings, as happens whenever two suppliers' catalogues are concatenated.
 
@@ -164,7 +266,9 @@ catalogue["unique_structure"] = catalogue.groupby("canonical").ngroup()
 catalogue
 ```
 
-Eight catalogue entries, five distinct structures. `A-101` and `B-55` are both aspirin, written from opposite ends; `A-102` and `B-57` are both paracetamol; `A-103` and `B-56` are both ethanol. A deduplication that compared the `smiles` column directly would have kept all eight and quietly weighted aspirin twice in every model trained on this table.
+Eight catalogue entries, five distinct structures. Look at which rows pair up. `A-101` and `B-55` are both aspirin, written from opposite ends of the molecule. `A-102` and `B-57` are both paracetamol, differing only in where the brackets fall. `A-103` and `B-56` are both ethanol.
+
+A deduplication that compared the `smiles` column directly would have kept all eight rows. Aspirin would then carry twice the weight of every other compound in any model trained on this table, for no reason other than that two suppliers typed it differently. This is not a rare edge case: it is what happens by default whenever two catalogues are concatenated.
 
 ```{code-cell} ipython3
 dupes = catalogue.groupby("canonical").supplier_id.apply(list)
@@ -181,7 +285,9 @@ Canonicalise on the way in. The first thing a loader should do with a structure 
 
 ## Stereochemistry, and how to lose it
 
-Two molecules with the same connectivity can differ in the arrangement of their atoms in space, and that difference can be the difference between a medicine and a poison. SMILES records it with two notations: `@` and `@@` for tetrahedral centres, and `/` and `\` for the geometry of double bonds. Strings that carry these marks are often called *isomeric* SMILES.
+Two molecules can have exactly the same atoms joined in exactly the same way and still be different compounds, because the atoms are arranged differently in space. That difference is sometimes the difference between a medicine and a poison, so it has to survive every step of a pipeline.
+
+SMILES records it with two notations. `@` and `@@` mark a tetrahedral centre — a carbon with four different groups around it, which can be arranged in two mirror-image ways. `/` and `\` mark the geometry around a double bond, which cannot rotate, so its substituents are locked on the same side or opposite sides. A string carrying either kind of mark is called an *isomeric* SMILES.
 
 ```{code-cell} ipython3
 pairs = {"(S)-alanine": "C[C@H](N)C(=O)O", "(R)-alanine": "C[C@@H](N)C(=O)O",
@@ -207,7 +313,29 @@ print("canonical  :", Chem.MolToSmiles(flat))
 
 The atom is still recognised as a potential stereocentre, but it is marked `?`: the string simply does not say. That is an honest record of an unknown configuration, and it is also what you get when a careless conversion throws stereochemistry away.
 
-Stereochemistry is lost in two common ways, and both are silent. The first is asking for a non-isomeric SMILES; the second is round-tripping through a format that has no place to store it.
+Stereochemistry is lost in two common ways, and both are silent — no error, no warning, just a table that now describes the wrong compound.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = scheme(9.6, 4.0, "Two silent ways to throw stereochemistry away")
+box(ax, 16, 62, "C[C@H](N)C(=O)O\none enantiomer", w=24, h=16, colour=SAGE,
+    fontsize=8.6, wrap=20, bold=True)
+box(ax, 54, 80, "MolToSmiles(m,\nisomericSmiles=False)", w=30, h=14, colour=CORAL,
+    fontsize=8.4, wrap=26)
+box(ax, 54, 44, "save to a format with\nno place for stereo", w=30, h=14,
+    colour=CORAL, fontsize=8.4, wrap=26)
+box(ax, 88, 62, "CC(N)C(=O)O\nboth enantiomers", w=22, h=16, colour=INK,
+    fill="#e6eaec", fontsize=8.6, wrap=20, bold=True)
+arrow(ax, (28.5, 66), (38.5, 78), colour=CORAL, width=1.6, curve=0.1)
+arrow(ax, (28.5, 58), (38.5, 46), colour=CORAL, width=1.6, curve=-0.1)
+arrow(ax, (69.5, 78), (77, 68), colour=CORAL, width=1.6, curve=0.1)
+arrow(ax, (69.5, 46), (77, 56), colour=CORAL, width=1.6, curve=-0.1)
+note(ax, "no error is raised, and nothing downstream can put it back",
+     (88, 53), (72, 20), colour=CORAL, wrap=30)
+finish(fig, ax, "Figure 1.4  Configuration is easy to lose and impossible to recover.")
+```
+
+The first way is asking for a non-isomeric SMILES; the second is round-tripping through a file format that has no place to store configuration.
 
 ```{code-cell} ipython3
 naproxen = Chem.MolFromSmiles(analgesics["naproxen"])
@@ -221,7 +349,9 @@ print("centres kept:", Chem.FindMolChiralCenters(Chem.MolFromSmiles(without),
                                                  useLegacyImplementation=False))
 ```
 
-Naproxen is sold as the single (*S*) enantiomer; its mirror image is hepatotoxic. The `isomericSmiles=False` string describes both at once, which in a drug-discovery dataset is a serious error that no later step can repair. The rule follows: keep isomeric SMILES everywhere, and strip stereochemistry only deliberately, when the model you are about to train genuinely cannot see it.
+Naproxen is sold as the single (*S*) enantiomer; its mirror image is hepatotoxic. The `isomericSmiles=False` string describes both at once. In a drug-discovery dataset that is a serious error, and no later step can repair it, because the information is simply no longer in the file.
+
+The rule that follows is short. Keep isomeric SMILES everywhere, by default, at every step. Strip stereochemistry only deliberately — when you have decided that the model you are about to train genuinely cannot use it, and you have written down that you made that choice.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
@@ -230,7 +360,29 @@ Naproxen is sold as the single (*S*) enantiomer; its mirror image is hepatotoxic
 
 ## The graph underneath
 
-Everything so far has been about text. Underneath, a molecule is a graph: atoms are nodes carrying features (element, charge, aromaticity, hybridisation, hydrogen count) and bonds are edges carrying their own (order, ring membership, stereochemistry). Every descriptor in Module 3 and every graph neural network in Module 5 reads those two tables, so it is worth seeing them plainly once.
+Everything so far has been about text. Now look underneath it.
+
+A molecule, to a toolkit, is a **graph**: a set of nodes joined by edges. The atoms are the nodes, and each one carries a handful of features — which element it is, what charge it has, whether it is aromatic, how it is hybridised, how many hydrogens hang off it. The bonds are the edges, and they carry features too: the bond order, whether the bond is in a ring, and any stereochemistry.
+
+That is the whole data structure. Every descriptor in Module 3 and every graph neural network in Module 5 reads those two tables and nothing else, so it is worth seeing them plainly, once, before anything is computed from them.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = scheme(9.6, 4.4, "What a molecule is, once the text is gone")
+box(ax, 15, 62, "atom table\none row per atom", w=22, h=18, colour=OCEAN, wrap=16,
+    bold=True, fontsize=9.5)
+detail(ax, 15, 48, "element · charge\naromatic? · ring?\nhydrogens · degree", colour=OCEAN)
+box(ax, 44, 62, "bond table\none row per bond", w=22, h=18, colour=CORAL, wrap=16,
+    bold=True, fontsize=9)
+detail(ax, 44, 48, "begin · end\norder · aromatic?\nin a ring? · stereo", colour=CORAL)
+box(ax, 76, 62, "adjacency and distance matrices", w=24, h=18, colour=PLUM,
+    wrap=16, fontsize=9, bold=True)
+detail(ax, 76, 48, "1 if bonded, else 0\nand the bond count\nalong shortest paths", colour=PLUM)
+arrow(ax, (56, 62), (63.5, 62), width=1.8, label="combine")
+bracket(ax, 90, 50, 74, "everything in Modules 3 to 5 is computed from here",
+        colour=INK, wrap=22)
+finish(fig, ax, "Figure 1.5  Two tables and a matrix: the whole of a molecule, as software sees it.")
+```
 
 ```{code-cell} ipython3
 caffeine = Chem.MolFromSmiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C")
@@ -242,7 +394,9 @@ atoms = pd.DataFrame([{
 atoms.head(8)
 ```
 
-Each row is one node of the graph, and each column is a feature a model could use. Atom 0 is an sp³ methyl carbon carrying three hydrogens and belonging to no ring; atoms 1 to 5 are the aromatic five-membered imidazole ring of the purine, every one of them sp², and atom 7 is a carbonyl oxygen with a single neighbour. The bond table is the edge list.
+Each row is one node of the graph, and each column is a feature a model could use. Read a few rows against the structure and the table stops being abstract. Atom 0 is an sp³ methyl carbon: three hydrogens, no ring. Atoms 1 to 5 make up the aromatic five-membered imidazole ring of the purine, every one of them sp² and flagged aromatic. Atom 7 is a carbonyl oxygen with a single neighbour, which is why its degree is 1.
+
+The bond table is the other half: the edge list of the same graph.
 
 ```{code-cell} ipython3
 bonds = pd.DataFrame([{
@@ -277,7 +431,11 @@ plt.tight_layout()
 plt.show()
 ```
 
-The dark diagonal band in the left panel is the chain of the SMILES walk; the isolated bright squares away from it are the ring closures, exactly the bonds that the digits in `Cn1cnc2c1...` created. The right panel shows that no two atoms in caffeine are more than six bonds apart — a compact, fused molecule.
+Both panels repay a slow look, because they show the SMILES walk and the ring closures as two different kinds of mark.
+
+The dark band running down the diagonal of the left panel is the walk itself: atom 0 bonded to atom 1, atom 1 to atom 2, and so on, which is exactly the order the string visits them in. The isolated bright squares far from the diagonal are the ring closures — the bonds created by the matching digits in `Cn1cnc2c1...`, joining atoms that the walk visited at very different times.
+
+The right panel answers a different question: how far apart are two atoms, counted in bonds? Nothing in caffeine is more than six bonds from anything else, which is the signature of a small, compact, fused molecule. A long flexible chain would show a pale band widening steadily away from the diagonal instead.
 
 One more thing the graph gives you free: because the two rings share atoms, the SMILES needed two ring-closure labels, and because RDKit perceives rings rather than trusting the string, it can tell you which atoms belong to which.
 
@@ -299,7 +457,11 @@ SVG(d.GetDrawingText())
 
 ## When strings go wrong
 
-Real structure columns contain mistakes: truncated strings, impossible valences, stray whitespace, empty cells, and compounds written in a different notation altogether. `MolFromSmiles` returns `None` for anything it cannot parse, and because `None` is falsy rather than an exception, the failure propagates quietly until something unrelated breaks. Handling it explicitly is one `if`.
+Real structure columns contain mistakes. Strings get truncated when a spreadsheet column is too narrow. Valences come out impossible when someone edits a string by hand. Cells arrive empty, padded with spaces, or holding a completely different notation.
+
+RDKit's response to all of this is the same: `MolFromSmiles` returns `None`. It does not raise an exception. That design choice is deliberate — it lets you process a million rows without wrapping every one in a `try` — but it has a consequence worth stating plainly. **A failure is silent.** The `None` travels downstream until something unrelated breaks, often several steps later, and the error message when it finally appears will point at the wrong line.
+
+Handling it costs one `if`. The examples below show what passes and what does not.
 
 ```{code-cell} ipython3
 RDLogger.DisableLog("rdApp.*")          # keep the parser's own messages out of the output
@@ -318,9 +480,22 @@ for label, smi in suspect.items():
     print(f"{label:<22} {'parsed: ' + Chem.MolToSmiles(m) if m else 'REJECTED'}")
 ```
 
-Four of the seven are rejected outright, as a chemist would expect: a ring that never closes, a carbon with five bonds, an unbalanced branch and an aromatic nitrogen with two substituents are all impossible. Two of the remaining three are the traps. The leading and trailing spaces are stripped silently, which is convenient but not to be relied on, since a tab or a non-breaking space pasted from a spreadsheet will not be forgiven. More dangerous, the empty string does **not** fail: it parses into a perfectly valid molecule with no atoms at all, whose SMILES is the empty string again. A loop that only checks `if mol is None` will carry that phantom into the dataset, where it becomes a row of zero-valued descriptors.
+Four of the seven are rejected outright, and a chemist would reject the same four: a ring that never closes, a carbon with five bonds, an unbalanced branch, and an aromatic nitrogen carrying two substituents are all impossible structures.
 
-A validation function for a whole column should therefore do four things: reject what is not text at all, report *why* each row failed, canonicalise what survives, and confirm that the canonical form parses back — the round trip that catches the subtler failures. Checking the atom count is what closes the empty-molecule hole found above.
+The interesting cases are the ones that *pass*.
+
+The string with leading and trailing spaces parses fine, because RDKit strips them. That is convenient, and it is also a habit not worth relying on: a tab, or the non-breaking space that arrives when text is pasted out of a spreadsheet or a web page, will not be forgiven.
+
+The empty string is the dangerous one. It does **not** fail. It parses into a perfectly valid molecule that happens to contain no atoms, and writing that molecule back out gives the empty string again. A loop that only checks `if mol is None` will carry this phantom straight into the dataset, where it becomes a row of zero-valued descriptors sitting quietly among the real ones. Counting the atoms is what catches it, and that is the check the validator below adds.
+
+So a validator for a whole column has four jobs, and each one catches a failure the others miss:
+
+1. **Reject what is not text at all** — a `None`, a float, a blank cell.
+2. **Report why each row failed**, rather than returning a bare `None`. A count of failures by reason is what tells you whether you have a data problem or a parsing problem.
+3. **Canonicalise whatever survives**, so the output column is safe to compare and to join on.
+4. **Check that the canonical form parses back**, and that the molecule has at least one atom. The round trip catches the subtle failures, and the atom count closes the empty-string hole found above.
+
+Here is that function, and the messy column it is given.
 
 ```{code-cell} ipython3
 def validate(smiles):
@@ -348,9 +523,13 @@ incoming["note"] = [n for _, n in checked]
 incoming
 ```
 
-Four of the eight rows survive, and the four that failed each failed differently. `X6` is the one to look at twice: `[Na+].[Cl-]` parses perfectly well, because the dot separates disconnected components, so sodium chloride passes every syntactic check while being useless as a drug-like structure. Multi-component records like this are the salts and counter-ions that Chapter 4 strips, and no amount of string validation will catch them — that takes a chemical decision. `X8` is a reminder that a structure column is not always SMILES: an InChI string needs `Chem.MolFromInchi`, which Chapter 2 covers.
+Four of the eight rows survive, and the four failures are each of a different kind — which is exactly why the validator reports a reason instead of a boolean.
 
-A short summary of where the losses came from is the thing to print in a loading script, because a dataset that has quietly halved deserves a second look before anybody trains a model on it.
+`X6` is the row to look at twice. `[Na+].[Cl-]` parses perfectly well: the dot separates two disconnected components, so sodium chloride is a syntactically flawless SMILES. It passes every check the validator makes, and it is still useless as a drug-like structure. Records like this are the salts and counter-ions that Chapter 4 strips, and no amount of *string* validation will ever catch them, because nothing about the string is wrong. Deciding what to do with them is a chemical judgement, not a parsing one.
+
+`X8` is a different reminder: a structure column is not always SMILES. That row holds an InChI string, which needs `Chem.MolFromInchi` instead, and Chapter 2 covers it.
+
+The last thing a loading script should do is say out loud what it threw away. A dataset that has quietly halved deserves a second look before anybody trains a model on it, and the only way anyone notices is if the number is printed where they will see it.
 
 ```{code-cell} ipython3
 summary = incoming.note.value_counts()
@@ -376,6 +555,7 @@ print(f"kept {incoming.canonical.notna().sum()} of {len(incoming)} "
 - Keep isomeric SMILES. `isomericSmiles=False` and stereo-blind formats discard configuration silently, and no later step can recover it.
 - The graph beneath the string — atom table, bond table, adjacency and distance matrices — is what every descriptor and graph model actually consumes.
 - `MolFromSmiles` returns `None`, not an exception, on bad input, and an empty string returns a valid molecule with no atoms. Validate a structure column explicitly, record why each row failed, count the atoms, and check that what you kept still round-trips.
+- A syntactically perfect string can still be the wrong kind of record: `[Na+].[Cl-]` passes every check a parser can make. Some decisions are chemical, not computational.
 ```
 
 ## Exercises
