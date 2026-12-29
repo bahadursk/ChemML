@@ -14,9 +14,44 @@ kernelspec:
 Same data, same split, many more descriptors. This chapter is about what happens when you have more columns than sense.
 ```
 
-Chapter 13 used nine descriptors chosen by hand. RDKit will compute more than two hundred in a second, and the temptation is obvious: throw them all in and let the model decide. The model will indeed decide, but what it decides is not what people assume. With descriptors that measure nearly the same thing, a linear model's coefficients become unstable, change sign between runs, and stop meaning what their names suggest — while the predictions stay perfectly reasonable. The coefficients lie and the forecast holds, which is the single most misunderstood fact in QSAR.
+Chapter 13 used nine descriptors chosen by hand. RDKit computes more than two hundred in a second, and the temptation is obvious: throw them all in and let the model sort it out.
 
-This chapter makes that failure visible, then fixes it two ways: by penalising coefficients (ridge, LASSO, elastic net) and by selecting features. It ends with the rule that matters more than any method here — selection happens *inside* the validation loop, or the score you report is not a score at all.
+The model will sort it out, but not in the way people assume. When several descriptors measure nearly the same thing, a linear model cannot tell which of them deserves the credit. The coefficients become unstable, swing to absurd sizes, cancel each other out, and change between runs — while the predictions stay perfectly sensible.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+# Loads the book's drawing helpers; fetched from GitHub when run outside the repository.
+import sys
+import urllib.request
+from pathlib import Path
+
+_home = next((base for base in [Path.cwd(), *Path.cwd().parents]
+              if (base / "chemml_schemes.py").exists()), None)
+if _home is None:
+    _home = Path.cwd()
+    urllib.request.urlretrieve("https://raw.githubusercontent.com/bahadursk/ChemML/main/"
+                               "book/chemml_schemes.py", _home / "chemml_schemes.py")
+sys.path.insert(0, str(_home))
+import chemml_schemes as cs
+```
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'The thing that breaks, and the thing that does not')
+cs.box(ax, 22, 72, "three columns that all measure size:\nMolWt, ExactMolWt, HeavyAtomMolWt", w=38, h=18, colour=cs.INK, wrap=38, fontsize=9.5, bold=True)
+cs.arrow(ax, (42, 68), (54, 52), colour=cs.CORAL, curve=.1)
+cs.arrow(ax, (42, 76), (54, 84), colour=cs.SAGE, curve=-.1)
+cs.box(ax, 76, 84, "predictions: unchanged (RMSE 1.020 vs 1.022)", w=42, h=14, colour=cs.SAGE, wrap=42, fontsize=9.5)
+cs.icon(ax, 36, 84, "tick", size=3.4, colour=cs.SAGE)
+cs.box(ax, 76, 48, "coefficients: +21.2 and −18.1, both unstable", w=42, h=14, colour=cs.CORAL, wrap=42, fontsize=9.5)
+cs.icon(ax, 36, 48, "cross", size=3.4, colour=cs.CORAL)
+cs.tip(ax, 50, 22, "Collinearity destroys interpretation, not prediction. The moment you write a sentence about a coefficient, it matters.", w=92, wrap=74)
+cs.finish(fig, ax, 'Figure 14.1  The same fit, two very different verdicts.')
+```
+
+That is the single most misunderstood fact in QSAR: the coefficients lie and the forecast holds.
+
+This chapter makes the failure visible, then fixes it two ways: by charging the model for large coefficients (ridge, LASSO, elastic net), and by selecting a subset of descriptors. It ends with the rule that matters more than any method here — selection happens *inside* the validation loop, or the number you report is not a score at all.
 
 ```{code-cell} ipython3
 from pathlib import Path
@@ -71,9 +106,25 @@ print("\nthe five largest descriptor values in the set:")
 print(all_desc.abs().max().sort_values(ascending=False).head(5).to_string())
 ```
 
-One of those numbers is not like the others. `Ipc` is an information-content index whose value grows exponentially with molecular size, and in this set it reaches 1.5 x 10^12 — nine orders of magnitude above every other descriptor. Standardise a column like that and one compound gets a z-score near 20 while everything else sits close to zero, and any linear model will spend its capacity on that single molecule. RDKit's own documentation warns about it, and it is the most common unnoticed landmine in a "just compute all the descriptors" pipeline.
+One of those numbers is not like the others.
 
-The fix is not to delete the column — the quantity is meaningful — but to put it on a scale where it behaves, and to state the rule rather than special-casing one name.
+`Ipc` is an information-content index, and its value grows exponentially with molecular size. In this set it reaches 1.46 × 10¹², which is nine orders of magnitude above the next descriptor on the list.
+
+Standardise a column like that and almost every compound sits at a z-score near zero while one molecule sits at 20. A linear model will then spend most of its capacity accommodating that single compound. Without the fix below, a ridge regression on these data produces errors in the *hundreds* of log units; with it, the same model behaves. One column does that.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 3.8, 'One column on a different planet')
+for k, (name, value, colour) in enumerate([("Ipc", "1 464 000 000 000", cs.CORAL), ("BertzCT", "1 552", "#7b8a94"),
+                                           ("MolWt", "781", "#7b8a94"), ("TPSA", "269", "#7b8a94")]):
+    y = 78 - 15 * k
+    cs.box(ax, 20, y, name, w=22, h=11, colour=colour, bold=True, fontsize=10)
+    ax.text(34, y, value, va="center", fontsize=11, color=colour, fontweight="bold" if k == 0 else "normal")
+cs.icon(ax, 82, 60, "warning", size=7, colour=cs.CORAL, label="log-transform it, or it eats the model")
+cs.finish(fig, ax, 'Figure 14.2  The largest value of each descriptor across the dataset.')
+```
+
+The fix is not to delete the column, because the quantity is meaningful. It is to put it on a scale where it behaves, and to state the rule rather than special-casing one name.
 
 ```{code-cell} ipython3
 def tame(frame, limit=1e6):
@@ -88,7 +139,7 @@ print(f"log-transformed: {transformed}")
 print(f"largest descriptor value now: {all_desc.abs().max().max():.1f}")
 ```
 
-Every later chapter that computes the full descriptor set repeats this step. It matters more than it looks: without it, a ridge regression fitted to a couple of hundred of these compounds produces errors in the *hundreds* of log units, and with it the same model behaves — a difference caused entirely by one column.
+The rule is "anything above a million gets a log", which catches `Ipc` here and will catch whatever plays the same trick on your own data. Every later chapter that computes the full descriptor set repeats this step.
 
 ```{code-cell} ipython3
 y = merged.logS.to_numpy()
@@ -112,7 +163,9 @@ print(f"{(pairs.correlation > 0.95).sum()} descriptor pairs correlate above 0.95
 print(pairs.head(6).round(3).to_string(index=False))
 ```
 
-These are not accidents. `MolWt` and `HeavyAtomMolWt` measure the same thing twice; `Chi` indices of different orders are built from the same connectivity; the `fr_` fragment counts overlap by construction. An ordinary least-squares fit on such columns has no way to divide credit between them, and the arithmetic that distributes it is numerically unstable.
+Eighty-one pairs correlate above 0.95, and six of them correlate at exactly 1.00. These are not accidents of this dataset. `fr_phenol` and `fr_phenol_noOrthoHbond` count the same thing whenever no phenol has an ortho hydrogen bond. `MaxEStateIndex` and `MaxAbsEStateIndex` differ only when the maximum is negative. The `Chi` indices are all built from the same connectivity.
+
+When two columns carry the same information, a least-squares fit has no way to divide the credit between them. Any split that adds up correctly fits equally well, so the arithmetic picks one — and a slightly different sample picks a different one.
 
 ```{code-cell} ipython3
 subset = ["MolLogP", "MolWt", "HeavyAtomMolWt", "ExactMolWt", "TPSA",
@@ -131,7 +184,15 @@ summary = pd.DataFrame({"mean coefficient": boot.mean(), "sd": boot.std(),
 print(summary.round(2).to_string())
 ```
 
-Three columns in that list are molecular weight under three names, and look what the fit does with them: `MolWt` gets +21.2, `ExactMolWt` gets −18.1, and both carry a standard deviation of about 10 across resamplings of the *same* training set. Coefficients ten times larger than any other, cancelling each other out, and unstable — that is the fingerprint of collinearity. The signs flip outright in only a few per cent of resamplings for those two, but `TPSA`, whose coefficient is genuinely near zero once the size terms are present, flips in a quarter of them. A paper reporting "molecular weight increases solubility by 21 units per standard deviation" from this fit would be reporting an artefact of matrix arithmetic.
+Three columns in that list are molecular weight under different names, and look what the fit did with them.
+
+`MolWt` received +21.2. `ExactMolWt` received −18.1. Those are coefficients ten times larger than any other in the model, pointing in opposite directions, and almost exactly cancelling. Both carry a standard deviation near 10 across resamplings of the *same* training set.
+
+That pattern — huge, opposed, unstable — is the fingerprint of collinearity.
+
+The sign-flip column adds a second lesson. Those two weight terms flip sign in only a few per cent of resamplings, because their magnitudes are so large. `TPSA`, whose true coefficient is close to zero once the size terms are present, flips in a quarter of them: with nothing to pin it down, its sign is nearly a coin toss.
+
+A paper reporting "molecular weight increases solubility by 21 units per standard deviation" from this fit would be reporting an artefact of matrix arithmetic, not chemistry.
 
 ```{code-cell} ipython3
 model = make_pipeline(StandardScaler(), LinearRegression()).fit(X_train[subset], y_train)
@@ -152,7 +213,21 @@ And there is the part that surprises people: the predictions barely change. Coll
 
 ## Ridge, LASSO and elastic net
 
-Penalised regression adds a term to the fitting objective that charges the model for large coefficients. Ridge charges the sum of squares, which shrinks correlated coefficients towards each other instead of letting them explode. LASSO charges the sum of absolute values, which drives some coefficients exactly to zero and so performs selection. Elastic net charges a mixture, and is the sensible default when columns are both numerous and correlated.
+If the problem is coefficients growing huge and cancelling, the fix is to charge the model for large coefficients. **Penalised regression** adds exactly such a charge to what the fit is trying to minimise, and the three standard versions differ only in how they charge.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three ways to charge for a large coefficient')
+for k, (name, charge, effect, colour) in enumerate([("ridge", "the sum of the squares", "shrinks correlated coefficients towards each other; keeps every column", cs.OCEAN),
+                                                    ("LASSO", "the sum of the sizes", "drives some coefficients exactly to zero, so it also selects", cs.PLUM),
+                                                    ("elastic net", "a mixture of both", "the sensible default when columns are many and correlated", cs.SAGE)]):
+    y = 80 - 26 * k
+    cs.box(ax, 16, y, name, w=22, h=15, colour=colour, bold=True, fontsize=11)
+    ax.text(29, y + 3.5, f"charges {charge}", va="center", fontsize=9.5, color=colour)
+    ax.text(29, y - 3.5, effect, va="center", fontsize=9.5, color=cs.INK)
+cs.finish(fig, ax, 'Figure 14.3  All three trade a little bias for a lot of stability.')
+```
+
 
 ```{code-cell} ipython3
 scaled = StandardScaler().fit(X_train)
@@ -201,7 +276,11 @@ for label, estimator in candidates.items():
 print(pd.DataFrame(results).set_index("model").round(3).to_string())
 ```
 
-Read the last column alongside the first. Ordinary least squares uses every descriptor; the penalised models use a fraction of them and predict at least as well. The LASSO's selection is also unstable in the same way the coefficients were — change the resampling and it will keep a slightly different set — so treat "the descriptors LASSO kept" as one plausible subset among many, never as the identified causes.
+Read the whole table, not just the error column.
+
+Ordinary least squares scores 0.844 in cross-validation, with a standard deviation of 0.143 across folds. Every penalised model beats it on both counts: ridge reaches 0.707 with a standard deviation of 0.061. The penalty bought accuracy *and* consistency.
+
+LASSO kept 107 of the 199 descriptors and matched ridge's test error with half the columns. But treat that list of 107 as one plausible subset among many, not as the descriptors that matter: resample the training set and LASSO will keep a somewhat different list, for the same reason the coefficients wobbled earlier.
 
 ```{code-cell} ipython3
 lasso = candidates["LASSO (α by CV)"]
@@ -213,7 +292,21 @@ print(chosen.head(10).round(3).to_string())
 
 ## Filter, wrapper and embedded selection
 
-Three families, in increasing order of cost and of danger. A **filter** scores each descriptor against the target on its own and keeps the best — fast, blind to interactions, and prone to keeping ten versions of the same thing. A **wrapper** searches subsets by actually fitting the model (forward selection, backward elimination, recursive elimination) — expensive and very easy to overfit. **Embedded** selection is what LASSO does: the model selects while it fits, which is usually the best value for money.
+There are three families of selection method, in increasing order of cost and of danger.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.4, 'Three families of feature selection')
+for k, (name, how, cost, warn, colour) in enumerate([("filter", "score each descriptor against the target on its own", "cheap", "blind to interactions; keeps ten copies of one idea", cs.OCEAN),
+                                                     ("wrapper", "fit the model on many candidate subsets", "expensive", "very easy to overfit the search itself", cs.CORAL),
+                                                     ("embedded", "the model selects while it fits, as LASSO does", "moderate", "usually the best value for money", cs.SAGE)]):
+    y = 80 - 26 * k
+    cs.box(ax, 15, y, f"{name}\n({cost})", w=22, h=16, colour=colour, bold=True, fontsize=10, wrap=20)
+    ax.text(28, y + 4, how, va="center", fontsize=9.5, color=cs.INK)
+    ax.text(28, y - 4, warn, va="center", fontsize=9.5, color=colour)
+cs.finish(fig, ax, 'Figure 14.4  Filters are fast and crude; wrappers are thorough and dangerous; embedded sits in between.')
+```
+
 
 ```{code-cell} ipython3
 sizes = [5, 10, 20, 40, 80, X_train.shape[1]]
@@ -229,11 +322,37 @@ for k in sizes:
 print(pd.DataFrame(filter_scores).set_index("descriptors kept").round(3).to_string())
 ```
 
-The curve has a minimum, and it is not at the right-hand end: 80 descriptors score 0.751 while all 199 score 0.844, and the standard deviation across folds nearly triples when every column is used. The last columns add variance faster than signal. Where the minimum falls depends on the dataset — here it is 80, elsewhere it may be 8 — so plot this curve for your own data instead of adopting someone else's number. Note also that ridge on all 199 descriptors reached 0.707, better than any of these subsets: shrinking coefficients and discarding columns are alternative ways of spending the same statistical budget.
+The curve has a minimum, and it is not at the right-hand end. Eighty descriptors score 0.751; all 199 score 0.844, and the spread across folds nearly triples. The last hundred columns add variance faster than they add signal.
+
+Where the minimum falls depends on the dataset. Here it is 80; on another set it may be 8. Plot this curve for your own data rather than adopting a number from a paper.
+
+One more comparison is worth making. Ridge on all 199 descriptors reached 0.707, better than any subset here. Shrinking coefficients and discarding columns are two ways of spending the same statistical budget, and on this dataset shrinking spends it better.
 
 ## Selection inside the cross-validation loop
 
-Here is the mistake, and it is everywhere in the literature. Select descriptors using *all* the data, then cross-validate the model on the same data. The selection has already seen the validation folds, so the score it produces is optimistic — sometimes dramatically.
+Here is the mistake, and it is everywhere in the literature.
+
+You select descriptors using all your data. Then you cross-validate a model built on those descriptors, using the same data. It feels careful, because there is a cross-validation in it.
+
+But the selection has already looked at every row, including the ones each fold is about to hold out. The fold is no longer naive, and the score it produces is optimistic.
+
+```{code-cell} ipython3
+:tags: [remove-input]
+fig, ax = cs.scheme(9.6, 4.6, 'Why selecting first inflates the score')
+for y, head, colour, picture in [(72, "WRONG: select once, using every row, then validate", cs.CORAL, "cross"), (30, "RIGHT: select again inside each fold", cs.SAGE, "tick")]:
+    cs.icon(ax, 9, y, picture, size=4.2, colour=colour)
+    cs.box(ax, 44, y + 9, head, w=52, h=13, colour=colour, bold=True, wrap=50, fontsize=10)
+    for k in range(5):
+        x = 24 + k * 13
+        held = (k == 2)
+        cs.box(ax, x, y - 4, "", w=11, h=11, colour=colour if held else "#c9d4da",
+               fill=cs.TINT.get(colour, "#eee") if held else "white", radius=1)
+    ax.text(50, y - 15, "the shaded fold is held out" if y == 30 else "the shaded fold was already used to choose the columns",
+            ha="center", fontsize=9, color=colour)
+cs.finish(fig, ax, 'Figure 14.5  Any step that looks at the target belongs inside the loop.')
+```
+
+The next two cells do it both ways.
 
 ```{code-cell} ipython3
 k = 20
@@ -257,7 +376,11 @@ print(f"honest test-set RMSE       : "
       f"{root_mean_squared_error(y_test, honest_pipeline.predict(X_test)):.3f}")
 ```
 
-With 199 descriptors, 893 compounds and a strong signal, the leak here is invisible: both procedures give 0.895. Do not take that as permission. The size of the leak grows with the number of candidate descriptors, shrinks with the number of compounds, and explodes when the signal is weak — which is exactly the regime where people reach for feature selection in the first place. The next cell puts those conditions together: a hundred compounds, five hundred descriptors, and no signal at all.
+Both procedures gave 0.895. With 199 descriptors, 893 compounds and a strong signal, the leak is invisible.
+
+Do not take that as permission. The leak grows with the number of candidate descriptors, shrinks with the number of compounds, and explodes when the signal is weak — which is exactly the situation in which people reach for feature selection.
+
+The next cell puts all three conditions together: a hundred compounds, five hundred random descriptors, and a target that has been shuffled so that no relationship exists at all.
 
 ```{code-cell} ipython3
 small = 100                            # a realistically small QSAR set
@@ -279,7 +402,13 @@ print(f"  selection outside the loop : CV RMSE {leaky_noise.mean():.3f}")
 print(f"  selection inside the loop  : CV RMSE {honest_noise.mean():.3f}")
 ```
 
-There is no signal in that data at all — the target was shuffled, and the columns are random numbers. Selecting twenty columns out of five hundred before validating produces a model that beats predicting the mean, from nothing. Done correctly, the same procedure scores worse than the mean, which is the truth. Any preprocessing step that uses the target — selection, scaling to the target, imputing from it, balancing classes, choosing a transformation — belongs inside the pipeline, not before it.
+Look at those two numbers against the baseline. Predicting the mean gives an RMSE of 2.01.
+
+Selecting twenty columns before validating gives 1.52 — apparently a quarter better than the mean, built entirely out of random numbers and a shuffled target. The twenty columns were chosen because they happened to correlate with the noise, and the folds then rewarded them for it.
+
+Done correctly, the same procedure gives 2.45, worse than the mean. That is the truth: there is nothing here to learn.
+
+The rule follows. Any step that looks at the target — selection, scaling to it, imputing from it, balancing classes, choosing a transformation — belongs inside the pipeline, never before it.
 
 ```{admonition} ⚗️ Chemistry note
 :class: chem-note
