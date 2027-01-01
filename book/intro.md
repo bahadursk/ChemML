@@ -70,7 +70,7 @@ Chemists, materials scientists, pharmacologists and data scientists who work wit
 
 ## Citing the book
 
-> Sk, B. (2026). *Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery*. Zenodo.
+> Sk, B. (2027). *Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery*. Zenodo.
 
 The DOI and a `CITATION.cff` file are in the [GitHub repository](https://github.com/bahadursk/ChemML).
 

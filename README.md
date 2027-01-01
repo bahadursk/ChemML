@@ -40,7 +40,7 @@ Code: MIT ([LICENSE](LICENSE)). Text, figures and cover art: CC BY 4.0 ([LICENSE
 
 ## How to cite
 
-> Sk, B. (2026). *Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery*. Zenodo.
+> Sk, B. (2027). *Molecules into Models: Cheminformatics and Machine Learning for Molecular Discovery*. Zenodo.
 
 See [`CITATION.cff`](CITATION.cff), or the "Cite this repository" button on GitHub. Each GitHub release is archived on Zenodo, which mints the DOI.
 

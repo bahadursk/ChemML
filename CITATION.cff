@@ -13,8 +13,8 @@ authors:
     given-names: "Bahadur"
     orcid: "https://orcid.org/0000-0002-7098-5429"
     affiliation: "Koneru Lakshmaiah Education Foundation (Deemed to be University), Green Fields, Vaddeswaram, Guntur District, Andhra Pradesh 522302, India"
-version: "0.1"
-date-released: "2026-12-23"
+version: "1.0.0"
+date-released: "2027-01-01"
 license: CC-BY-4.0
 repository-code: "https://github.com/bahadursk/ChemML"
 url: "https://bahadursk.github.io/ChemML/"

@@ -33,4 +33,4 @@ I used an AI assistant to help draft text, code and illustrations. I checked eve
 Then do the thing that actually teaches: change a number, break the code deliberately, and work out why the output moved.
 
 *Dr. Bahadur Sk*<br>
-*Koneru Lakshmaiah Education Foundation (KL Deemed to be University), 2026*
+*Koneru Lakshmaiah Education Foundation (KL Deemed to be University), 2027*
