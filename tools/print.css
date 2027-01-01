@@ -1,0 +1,73 @@
+/* Print styles for the KDP paperback interior of "Molecules into Models".
+   Trim 7.5 x 9.25 in; margins are set by tools/print_pdf.js. */
+@page { size: 7.5in 9.25in; }
+
+html { font-size: 10pt; }
+body {
+  font-family: "DejaVu Serif", Georgia, serif;
+  font-size: 9.6pt;
+  line-height: 1.38;
+  color: #10212b;
+  margin: 0;
+  text-align: justify;
+  hyphens: auto;
+}
+section.book-page { break-before: page; }
+section.book-page:first-of-type { break-before: avoid; }
+
+h1, h2, h3, h4 { font-family: "DejaVu Sans", Helvetica, Arial, sans-serif; color: #0b5d8a; line-height: 1.2; text-align: left; }
+h1 { font-size: 19pt; margin: 0 0 14pt; break-after: avoid; }
+h2 { font-size: 13.5pt; margin: 16pt 0 6pt; break-after: avoid; }
+h3 { font-size: 11pt; margin: 12pt 0 4pt; break-after: avoid; }
+h4 { font-size: 10pt; margin: 10pt 0 4pt; break-after: avoid; }
+p { margin: 0 0 6pt; orphans: 2; widows: 2; }
+ul, ol { margin: 0 0 6pt 0; padding-left: 16pt; }
+li { margin-bottom: 2pt; }
+strong { color: #10212b; }
+
+/* code */
+pre, code, kbd { font-family: "DejaVu Sans Mono", "Courier New", monospace; }
+code { font-size: 8.4pt; }
+div.highlight, pre {
+  font-size: 7.8pt; line-height: 1.26; background: #f5f3ef;
+  border-left: 2pt solid #b7c0c5; padding: 4pt 5pt; margin: 4pt 0 7pt;
+  white-space: pre-wrap; word-break: break-word; text-align: left;
+  break-inside: avoid-page;
+}
+div.cell { break-inside: avoid-page; margin-bottom: 7pt; }
+div.cell_output pre, div.output pre { background: #ffffff; border-left: 2pt solid #ef6a4c; }
+div.cell_output, div.output { font-size: 7.6pt; }
+
+/* figures and images */
+img { max-width: 100%; height: auto; }
+figure, .cell_output img, div.figure { break-inside: avoid-page; margin: 6pt auto; text-align: center; }
+figcaption, .caption { font-size: 8.2pt; color: #4a5a63; text-align: center; }
+table { border-collapse: collapse; font-size: 7.8pt; width: 100%; break-inside: avoid-page; }
+th, td { border: 0.5pt solid #c8d0d5; padding: 2pt 3pt; text-align: left; }
+thead th { background: #eef2f4; }
+
+/* admonitions */
+div.admonition, aside.admonition {
+  border: 0.75pt solid #b7c0c5; border-left: 3pt solid #0b5d8a;
+  padding: 5pt 7pt; margin: 8pt 0; background: #fbfaf7;
+  break-inside: avoid-page; font-size: 9pt; text-align: left;
+}
+div.admonition > .admonition-title, aside.admonition > .admonition-title {
+  font-family: "DejaVu Sans", Helvetica, sans-serif; font-weight: bold;
+  font-size: 9pt; margin: 0 0 3pt; color: #0b5d8a;
+}
+div.admonition.warning, aside.admonition.warning { border-left-color: #ef6a4c; }
+div.admonition.tip, aside.admonition.tip { border-left-color: #5a9e6f; }
+
+a { color: #0b5d8a; text-decoration: none; }
+hr { border: 0; border-top: 0.5pt solid #c8d0d5; margin: 10pt 0; }
+.sd-card, .sd-card-body { border: 0.5pt solid #c8d0d5; padding: 4pt; margin: 6pt 0; }
+
+/* front matter */
+.title-page { text-align: center; padding-top: 2.4in; }
+.title-page .big-title { font-size: 30pt; color: #0b5d8a; margin-bottom: 10pt; text-align: center; }
+.title-page .big-sub { font-family: "DejaVu Sans", Helvetica, sans-serif; font-size: 13pt; color: #4a5a63; text-align: center; margin-bottom: 48pt; }
+.title-page .big-author { font-family: "DejaVu Sans", Helvetica, sans-serif; font-size: 14pt; text-align: center; }
+.copyright-page { font-size: 8.6pt; padding-top: 2.6in; text-align: left; }
+.copyright-page p { margin-bottom: 8pt; }
+.interactive-note { color: #4a5a63; }
